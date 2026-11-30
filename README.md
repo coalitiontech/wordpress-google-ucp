@@ -1,0 +1,101 @@
+# Coalition Google UCP for WooCommerce
+
+A custom WordPress plugin that integrates Google Universal Commerce
+Protocol (UCP) with WooCommerce for AI-driven checkout and order management.
+
+## Features
+
+- UCP discovery profile
+- Checkout session management
+- Google Pay and Stripe payment integration
+- Shipping and tax calculations
+- API authentication
+- RSA key generation and webhook signing
+- Order lifecycle webhooks
+- Automatic webhook retries
+- WooCommerce HPOS compatibility
+- Admin settings and diagnostics
+- Sandbox and Production environments
+
+## Requirements
+
+- PHP 8.1+
+- WordPress 6.4+
+- WooCommerce 8.0+
+- WooCommerce Stripe Payment Gateway
+- OpenSSL, JSON and mbstring PHP extensions
+- HTTPS for production
+
+## Installation
+
+1. Clone or download the repository.
+2. Place the plugin folder in `/wp-content/plugins/`.
+3. Activate the plugin from WordPress Admin > Plugins.
+4. Navigate to WooCommerce > Google UCP.
+
+## Configuration
+
+Configure the following settings:
+
+- Environment (Sandbox or Production)
+- UCP Protocol Version (2026-04-08)
+- Google Partner ID
+- UCP Bearer API Key
+- Google Pay Merchant ID
+- Session expiration
+- Privacy Policy URL
+- Terms of Service URL
+
+Save the settings.
+
+## Discovery Endpoint
+
+```
+https://yourdomain.com/.well-known/ucp
+```
+
+Alternative REST endpoint:
+
+```
+https://yourdomain.com/wp-json/ucp/v1/discovery
+```
+
+Server rewrite configuration may be required for the
+`.well-known/ucp` endpoint.
+
+## API Endpoints
+
+Base URL: `/wp-json/ucp/v1`
+
+| Method | Endpoint | Description |
+|---|---|---|
+| GET | /discovery | Discovery profile |
+| POST | /checkout-sessions | Create session |
+| GET | /checkout-sessions/{id} | Retrieve session |
+| PATCH | /checkout-sessions/{id} | Update session |
+| POST | /checkout-sessions/{id}/complete | Complete checkout |
+| POST | /checkout-sessions/{id}/cancel | Cancel checkout |
+
+Checkout endpoints require Bearer token authentication.
+
+## Plugin Structure
+
+```
+coalition-google-ucp/
+├── admin/
+├── includes/
+├── tests/
+├── coalition-google-ucp.php
+└── README.md
+```
+
+## Testing
+
+Run the local verification tests from the plugin directory:
+
+```bash
+php tests/test-local-ucp.php
+```
+
+End-to-end checkout and payment processing should be verified
+in the sandbox environment.
