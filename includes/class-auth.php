@@ -1,0 +1,234 @@
+<?php
+/**
+ * Authentication, Security, and Cryptographic Key Management (JWK).
+ *
+ * @package Coalition\GoogleUCP
+ */
+
+namespace Coalition\GoogleUCP;
+
+defined( 'ABSPATH' ) || exit;
+
+class Auth {
+
+	/**
+	 * Option key for JWK key pairs.
+	 */
+	public const KEYS_OPTION = 'cucp_jwk_keys';
+
+	/**
+	 * Verify if HTTPS is enforced according to environment.
+	 *
+	 * @return bool
+	 */
+	public function is_https_compliant(): bool {
+		$settings = get_option( 'cucp_settings', [] );
+		$is_production = isset( $settings['environment'] ) && 'production' === $settings['environment'];
+
+		if ( $is_production && ! is_ssl() ) {
+			return false;
+		}
+
+		return true;
+	}
+
+	/**
+	 * Validate REST API Bearer token for UCP endpoints.
+	 *
+	 * @param \WP_REST_Request $request
+	 * @return true|\WP_Error
+	 */
+	public function validate_rest_request( \WP_REST_Request $request ) {
+		// Enforce HTTPS in production.
+		if ( ! $this->is_https_compliant() ) {
+			return new \WP_Error(
+				'cucp_ssl_required',
+				__( 'HTTPS is strictly required for UCP endpoints in production mode.', 'coalition-google-ucp' ),
+				[ 'status' => 403 ]
+			);
+		}
+
+		$auth_header = $request->get_header( 'authorization' );
+		if ( empty( $auth_header ) ) {
+			return new \WP_Error(
+				'cucp_unauthorized',
+				__( 'Missing Authorization header with Bearer token.', 'coalition-google-ucp' ),
+				[ 'status' => 401 ]
+			);
+		}
+
+		if ( ! preg_match( '/Bearer\s+(.*)$/i', $auth_header, $matches ) ) {
+			return new \WP_Error(
+				'cucp_malformed_auth',
+				__( 'Malformed Authorization header. Format: Bearer <token>', 'coalition-google-ucp' ),
+				[ 'status' => 401 ]
+			);
+		}
+
+		$token = trim( $matches[1] );
+		$settings = get_option( 'cucp_settings', [] );
+		$configured_key = $settings['api_key'] ?? '';
+
+		if ( empty( $configured_key ) || ! hash_equals( (string) $configured_key, $token ) ) {
+			// Allow OAuth 2.0 or custom token validation hook.
+			$is_valid = apply_filters( 'cucp_validate_bearer_token', false, $token, $request );
+			if ( ! $is_valid ) {
+				return new \WP_Error(
+					'cucp_invalid_token',
+					__( 'Invalid or expired Bearer token.', 'coalition-google-ucp' ),
+					[ 'status' => 401 ]
+				);
+			}
+		}
+
+		return true;
+	}
+
+	/**
+	 * Ensure RSA/JWK keys are generated and persisted.
+	 */
+	public static function ensure_keys(): void {
+		$keys = get_option( self::KEYS_OPTION, [] );
+		if ( empty( $keys['private_key'] ) || empty( $keys['public_key'] ) ) {
+			self::generate_and_save_keypair();
+		}
+	}
+
+	/**
+	 * Generate an RSA 2048 keypair and store it.
+	 *
+	 * @return bool
+	 */
+	public static function generate_and_save_keypair(): bool {
+		$config = [
+			'digest_alg'       => 'sha256',
+			'private_key_bits' => 2048,
+			'private_key_type' => OPENSSL_KEYTYPE_RSA,
+		];
+
+		$res = openssl_pkey_new( $config );
+		if ( ! $res ) {
+			return false;
+		}
+
+		openssl_pkey_export( $res, $private_key );
+		$key_details = openssl_pkey_get_details( $res );
+
+		if ( empty( $private_key ) || empty( $key_details['key'] ) ) {
+			return false;
+		}
+
+		$kid = 'cucp-' . substr( md5( $key_details['key'] ), 0, 12 );
+
+		$keys_data = [
+			'kid'         => $kid,
+			'private_key' => $private_key,
+			'public_key'  => $key_details['key'],
+			'rsa_details' => [
+				'n' => self::base64url_encode( $key_details['rsa']['n'] ),
+				'e' => self::base64url_encode( $key_details['rsa']['e'] ),
+			],
+			'created_at'  => current_time( 'mysql' ),
+		];
+
+		update_option( self::KEYS_OPTION, $keys_data );
+		return true;
+	}
+
+	/**
+	 * Retrieve public JWKs array for discovery.
+	 *
+	 * @return array
+	 */
+	public function get_public_jwks(): array {
+		self::ensure_keys();
+		$keys = get_option( self::KEYS_OPTION, [] );
+
+		if ( empty( $keys['kid'] ) || empty( $keys['rsa_details'] ) ) {
+			return [];
+		}
+
+		return [
+			'keys' => [
+				[
+					'kty' => 'RSA',
+					'use' => 'sig',
+					'alg' => 'RS256',
+					'kid' => $keys['kid'],
+					'n'   => $keys['rsa_details']['n'],
+					'e'   => $keys['rsa_details']['e'],
+				],
+			],
+		];
+	}
+
+	/**
+	 * Sign payload using private RSA key (RS256).
+	 *
+	 * @param string $payload
+	 * @return string Base64url-encoded signature or empty string on failure.
+	 */
+	public function sign_payload( string $payload ): string {
+		self::ensure_keys();
+		$keys = get_option( self::KEYS_OPTION, [] );
+
+		if ( empty( $keys['private_key'] ) ) {
+			return '';
+		}
+
+		$private_key = openssl_pkey_get_private( $keys['private_key'] );
+		if ( ! $private_key ) {
+			return '';
+		}
+
+		$signature = '';
+		$success = openssl_sign( $payload, $signature, $private_key, OPENSSL_ALGO_SHA256 );
+
+		if ( ! $success ) {
+			return '';
+		}
+
+		return self::base64url_encode( $signature );
+	}
+
+	/**
+	 * Retrieve active Key ID (kid).
+	 *
+	 * @return string
+	 */
+	public function get_kid(): string {
+		self::ensure_keys();
+		$keys = get_option( self::KEYS_OPTION, [] );
+		return $keys['kid'] ?? 'cucp-default';
+	}
+
+	/**
+	 * Attach legal links (Privacy Policy and Terms of Service) to session payload.
+	 *
+	 * @param array $payload
+	 * @return array
+	 */
+	public function attach_legal_links( array $payload ): array {
+		$settings = get_option( 'cucp_settings', [] );
+
+		$privacy_url = ! empty( $settings['privacy_policy_url'] ) ? $settings['privacy_policy_url'] : get_privacy_policy_url();
+		$terms_url   = ! empty( $settings['terms_of_service_url'] ) ? $settings['terms_of_service_url'] : wc_get_page_permalink( 'terms' );
+
+		$payload['legal'] = [
+			'privacy_policy_url'   => esc_url_raw( $privacy_url ),
+			'terms_of_service_url' => esc_url_raw( $terms_url ),
+		];
+
+		return $payload;
+	}
+
+	/**
+	 * Base64URL encoder without padding.
+	 *
+	 * @param string $data
+	 * @return string
+	 */
+	public static function base64url_encode( string $data ): string {
+		return rtrim( strtr( base64_encode( $data ), '+/', '-_' ), '=' );
+	}
+}

@@ -1,0 +1,340 @@
+<?php
+/**
+ * Admin Diagnostics, Health Checks, and Logs UI.
+ *
+ * @package Coalition\GoogleUCP\Admin
+ */
+
+namespace Coalition\GoogleUCP\Admin;
+
+use Coalition\GoogleUCP\Discovery;
+use Coalition\GoogleUCP\Auth;
+use Coalition\GoogleUCP\OrderWebhooks;
+
+defined( 'ABSPATH' ) || exit;
+
+class Diagnostics {
+
+	private Discovery $discovery;
+	private Auth $auth;
+
+	/**
+	 * Constructor.
+	 *
+	 * @param Discovery $discovery
+	 * @param Auth      $auth
+	 */
+	public function __construct( Discovery $discovery, Auth $auth ) {
+		$this->discovery = $discovery;
+		$this->auth      = $auth;
+
+		add_action( 'cucp_render_diagnostics_tab', [ $this, 'render' ] );
+		add_action( 'admin_init', [ $this, 'handle_log_actions' ] );
+	}
+
+	/**
+	 * Handle manual retry or clearing of webhook logs.
+	 */
+	public function handle_log_actions(): void {
+		if ( ! current_user_can( 'manage_woocommerce' ) ) {
+			return;
+		}
+
+		// Manual Retry Action.
+		if ( isset( $_GET['cucp_retry_event'] ) && check_admin_referer( 'cucp_retry_' . $_GET['cucp_retry_event'] ) ) {
+			$event_id = sanitize_text_field( wp_unslash( $_GET['cucp_retry_event'] ) );
+
+			if ( function_exists( 'as_schedule_single_action' ) ) {
+				as_schedule_single_action( time(), OrderWebhooks::ACTION_HOOK, [ 'event_id' => $event_id, 'attempt' => 1 ] );
+				add_settings_error( 'cucp_messages', 'cucp_retried', sprintf( __( 'Webhook event %s re-queued for immediate dispatch.', 'coalition-google-ucp' ), esc_html( $event_id ) ), 'updated' );
+			}
+		}
+
+		// Flush Rewrite Rules Action.
+		if ( isset( $_POST['cucp_flush_rewrites'] ) && check_admin_referer( 'cucp_flush_rewrites_action', 'cucp_flush_rewrites_nonce' ) ) {
+			flush_rewrite_rules();
+			add_settings_error( 'cucp_messages', 'cucp_flushed', __( 'WordPress rewrite rules flushed successfully.', 'coalition-google-ucp' ), 'updated' );
+		}
+	}
+
+	/**
+	 * Render the Diagnostics & Logs tab.
+	 */
+	public function render(): void {
+		$health_checks = $this->run_health_checks();
+		$profile_data  = $this->discovery->get_profile_data();
+		?>
+		<div class="cucp-diagnostics-container">
+			<h2><?php esc_html_e( 'System Health Checks', 'coalition-google-ucp' ); ?></h2>
+			<table class="widefat striped" style="max-width: 900px; margin-bottom: 30px;">
+				<thead>
+					<tr>
+						<th><?php esc_html_e( 'Component', 'coalition-google-ucp' ); ?></th>
+						<th><?php esc_html_e( 'Status', 'coalition-google-ucp' ); ?></th>
+						<th><?php esc_html_e( 'Details', 'coalition-google-ucp' ); ?></th>
+					</tr>
+				</thead>
+				<tbody>
+					<?php foreach ( $health_checks as $check ) : ?>
+						<tr>
+							<td><strong><?php echo esc_html( $check['label'] ); ?></strong></td>
+							<td>
+								<?php if ( 'ok' === $check['status'] ) : ?>
+									<span class="dashicons dashicons-yes-alt" style="color: #46b450;"></span> <strong style="color: #46b450;"><?php esc_html_e( 'Pass', 'coalition-google-ucp' ); ?></strong>
+								<?php elseif ( 'warning' === $check['status'] ) : ?>
+									<span class="dashicons dashicons-warning" style="color: #ffb900;"></span> <strong style="color: #ffb900;"><?php esc_html_e( 'Notice', 'coalition-google-ucp' ); ?></strong>
+								<?php else : ?>
+									<span class="dashicons dashicons-dismiss" style="color: #dc3232;"></span> <strong style="color: #dc3232;"><?php esc_html_e( 'Fail', 'coalition-google-ucp' ); ?></strong>
+								<?php endif; ?>
+							</td>
+							<td><?php echo wp_kses_post( $check['message'] ); ?></td>
+						</tr>
+					<?php endforeach; ?>
+				</tbody>
+			</table>
+
+			<div style="margin-bottom: 30px;">
+				<form method="post" action="" style="display: inline-block;">
+					<?php wp_nonce_field( 'cucp_flush_rewrites_action', 'cucp_flush_rewrites_nonce' ); ?>
+					<?php submit_button( __( 'Flush Rewrite Rules', 'coalition-google-ucp' ), 'secondary', 'cucp_flush_rewrites', false ); ?>
+				</form>
+				<a href="<?php echo esc_url( home_url( '/.well-known/ucp' ) ); ?>" target="_blank" class="button button-secondary" style="margin-left: 10px;">
+					<?php esc_html_e( 'Open /.well-known/ucp In New Tab', 'coalition-google-ucp' ); ?> &rarr;
+				</a>
+			</div>
+
+			<h2><?php esc_html_e( 'Live /.well-known/ucp Profile Output', 'coalition-google-ucp' ); ?></h2>
+			<pre style="background: #f0f0f1; padding: 15px; border-radius: 4px; overflow-x: auto; max-width: 900px;"><?php echo esc_html( wp_json_encode( $profile_data, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES ) ); ?></pre>
+
+			<hr style="margin: 30px 0;" />
+
+			<h2><?php esc_html_e( 'Active Checkout Sessions (Recent 10)', 'coalition-google-ucp' ); ?></h2>
+			<?php $this->render_recent_sessions(); ?>
+
+			<hr style="margin: 30px 0;" />
+
+			<h2><?php esc_html_e( 'Outbound Order Webhook Logs (Recent 20)', 'coalition-google-ucp' ); ?></h2>
+			<?php $this->render_webhook_logs(); ?>
+		</div>
+		<?php
+	}
+
+	/**
+	 * Run and compile system health checks.
+	 *
+	 * @return array
+	 */
+	private function run_health_checks(): array {
+		$checks = [];
+		$settings = get_option( Settings::OPTION_NAME, [] );
+
+		// 1. SSL / HTTPS.
+		$is_production = ( $settings['environment'] ?? 'sandbox' ) === 'production';
+		$is_ssl = is_ssl();
+		if ( $is_ssl ) {
+			$checks[] = [
+				'label'   => __( 'SSL / HTTPS', 'coalition-google-ucp' ),
+				'status'  => 'ok',
+				'message' => __( 'Site is loaded over secure HTTPS.', 'coalition-google-ucp' ),
+			];
+		} elseif ( $is_production ) {
+			$checks[] = [
+				'label'   => __( 'SSL / HTTPS', 'coalition-google-ucp' ),
+				'status'  => 'fail',
+				'message' => __( 'HTTPS is required in Production mode. Endpoint requests will be rejected.', 'coalition-google-ucp' ),
+			];
+		} else {
+			$checks[] = [
+				'label'   => __( 'SSL / HTTPS', 'coalition-google-ucp' ),
+				'status'  => 'warning',
+				'message' => __( 'HTTP detected in Sandbox mode. Allowed for local testing, but HTTPS is mandatory for live production.', 'coalition-google-ucp' ),
+			];
+		}
+
+		// 2. WooCommerce HPOS.
+		$hpos_enabled = class_exists( \Automattic\WooCommerce\Utilities\OrderUtil::class ) && \Automattic\WooCommerce\Utilities\OrderUtil::custom_orders_table_usage_is_enabled();
+		$checks[] = [
+			'label'   => __( 'WooCommerce HPOS', 'coalition-google-ucp' ),
+			'status'  => $hpos_enabled ? 'ok' : 'warning',
+			'message' => $hpos_enabled ? __( 'High-Performance Order Storage (HPOS) active.', 'coalition-google-ucp' ) : __( 'HPOS is not active or in legacy post mode.', 'coalition-google-ucp' ),
+		];
+
+		// 3. Cryptographic Keys.
+		$keys = get_option( Auth::KEYS_OPTION, [] );
+		$has_keys = ! empty( $keys['private_key'] ) && ! empty( $keys['rsa_details'] );
+		$checks[] = [
+			'label'   => __( 'JWK RSA Keypair', 'coalition-google-ucp' ),
+			'status'  => $has_keys ? 'ok' : 'fail',
+			'message' => $has_keys ? sprintf( __( 'Keys ready. Active Key ID: <code>%s</code>', 'coalition-google-ucp' ), esc_html( $keys['kid'] ?? '' ) ) : __( 'Keys not initialized.', 'coalition-google-ucp' ),
+		];
+
+		// 4. Action Scheduler.
+		$has_as = function_exists( 'as_schedule_single_action' );
+		$checks[] = [
+			'label'   => __( 'Action Scheduler', 'coalition-google-ucp' ),
+			'status'  => $has_as ? 'ok' : 'fail',
+			'message' => $has_as ? __( 'Action Scheduler is operational for async webhooks.', 'coalition-google-ucp' ) : __( 'Action Scheduler functions missing.', 'coalition-google-ucp' ),
+		];
+
+		// 5. Payment Gateway (Stripe).
+		$stripe_active = class_exists( '\WC_Gateway_Stripe' );
+		$checks[] = [
+			'label'   => __( 'WooCommerce Stripe Gateway', 'coalition-google-ucp' ),
+			'status'  => $stripe_active ? 'ok' : 'warning',
+			'message' => $stripe_active ? __( 'WooCommerce Stripe plugin detected.', 'coalition-google-ucp' ) : __( 'Stripe gateway not detected; sandbox simulation fallback will be used.', 'coalition-google-ucp' ),
+		];
+
+		return $checks;
+	}
+
+	/**
+	 * Render recent checkout sessions table.
+	 */
+	private function render_recent_sessions(): void {
+		global $wpdb;
+
+		$table_sessions = $wpdb->prefix . 'cucp_sessions';
+		$sessions = $wpdb->get_results(
+			$wpdb->prepare( "SELECT * FROM {$table_sessions} ORDER BY id DESC LIMIT %d", 10 ), // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+			ARRAY_A
+		);
+
+		if ( empty( $sessions ) ) {
+			echo '<p>' . esc_html__( 'No checkout sessions created yet.', 'coalition-google-ucp' ) . '</p>';
+			return;
+		}
+
+		?>
+		<table class="widefat striped" style="max-width: 1000px;">
+			<thead>
+				<tr>
+					<th><?php esc_html_e( 'Session ID', 'coalition-google-ucp' ); ?></th>
+					<th><?php esc_html_e( 'Status', 'coalition-google-ucp' ); ?></th>
+					<th><?php esc_html_e( 'WC Order ID', 'coalition-google-ucp' ); ?></th>
+					<th><?php esc_html_e( 'Created / Expires', 'coalition-google-ucp' ); ?></th>
+					<th><?php esc_html_e( 'Payload', 'coalition-google-ucp' ); ?></th>
+				</tr>
+			</thead>
+			<tbody>
+				<?php foreach ( $sessions as $sess ) :
+					$decoded_payload = json_decode( $sess['payload'] );
+				?>
+					<tr>
+						<td><code><?php echo esc_html( $sess['session_id'] ); ?></code></td>
+						<td><span class="cucp-badge cucp-status-<?php echo esc_attr( $sess['status'] ); ?>"><?php echo esc_html( strtoupper( $sess['status'] ) ); ?></span></td>
+						<td>
+							<?php if ( ! empty( $sess['wc_order_id'] ) ) : ?>
+								<a href="<?php echo esc_url( get_edit_post_link( $sess['wc_order_id'] ) ); ?>">#<?php echo esc_html( $sess['wc_order_id'] ); ?></a>
+							<?php else : ?>
+								&mdash;
+							<?php endif; ?>
+						</td>
+						<td>
+							<small><?php echo esc_html( $sess['created_at'] ); ?><br />&rarr; <?php echo esc_html( $sess['expires_at'] ); ?></small>
+						</td>
+						<td>
+							<details>
+								<summary style="cursor: pointer; color: #2271b1; font-weight: 500;"><?php esc_html_e( 'View JSON', 'coalition-google-ucp' ); ?></summary>
+								<pre style="max-height: 200px; max-width: 380px; overflow: auto; background: #fff; padding: 8px; border: 1px solid #ccd0d4; font-size: 11px; margin-top: 5px;"><?php echo esc_html( wp_json_encode( $decoded_payload, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES ) ); ?></pre>
+							</details>
+						</td>
+					</tr>
+				<?php endforeach; ?>
+			</tbody>
+		</table>
+		<?php
+	}
+
+	/**
+	 * Render recent webhook logs table with search support.
+	 */
+	private function render_webhook_logs(): void {
+		global $wpdb;
+
+		$table_logs   = $wpdb->prefix . 'cucp_webhook_logs';
+		$search_query = isset( $_GET['cucp_search'] ) ? sanitize_text_field( wp_unslash( $_GET['cucp_search'] ) ) : '';
+
+		if ( ! empty( $search_query ) ) {
+			$wildcard = '%' . $wpdb->esc_like( $search_query ) . '%';
+			$order_id_num = is_numeric( $search_query ) ? absint( $search_query ) : 0;
+			$logs = $wpdb->get_results(
+				$wpdb->prepare(
+					"SELECT * FROM {$table_logs} WHERE event_id LIKE %s OR idempotency_key LIKE %s OR wc_order_id = %d ORDER BY id DESC LIMIT %d", // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+					$wildcard,
+					$wildcard,
+					$order_id_num,
+					50
+				),
+				ARRAY_A
+			);
+		} else {
+			$logs = $wpdb->get_results(
+				$wpdb->prepare( "SELECT * FROM {$table_logs} ORDER BY id DESC LIMIT %d", 20 ), // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+				ARRAY_A
+			);
+		}
+
+		?>
+		<form method="get" action="" style="margin-bottom: 15px;">
+			<input type="hidden" name="page" value="<?php echo esc_attr( Settings::MENU_SLUG ); ?>" />
+			<input type="hidden" name="tab" value="diagnostics" />
+			<input type="search" name="cucp_search" value="<?php echo esc_attr( $search_query ); ?>" placeholder="<?php esc_attr_e( 'Search by Event ID, Idempotency Key, or Order #...', 'coalition-google-ucp' ); ?>" class="regular-text" style="width: 320px;" />
+			<button type="submit" class="button button-secondary"><?php esc_html_e( 'Search Webhook Logs', 'coalition-google-ucp' ); ?></button>
+			<?php if ( ! empty( $search_query ) ) : ?>
+				<a href="<?php echo esc_url( admin_url( 'admin.php?page=' . Settings::MENU_SLUG . '&tab=diagnostics' ) ); ?>" class="button button-link" style="margin-left: 8px;">
+					<?php esc_html_e( 'Clear Filter', 'coalition-google-ucp' ); ?>
+				</a>
+			<?php endif; ?>
+		</form>
+
+		<?php if ( empty( $logs ) ) : ?>
+			<p><?php echo ! empty( $search_query ) ? esc_html__( 'No webhook logs found matching your search query.', 'coalition-google-ucp' ) : esc_html__( 'No outbound webhook events dispatched yet.', 'coalition-google-ucp' ); ?></p>
+		<?php else : ?>
+			<table class="widefat striped" style="max-width: 1100px;">
+				<thead>
+					<tr>
+						<th><?php esc_html_e( 'Event ID', 'coalition-google-ucp' ); ?></th>
+						<th><?php esc_html_e( 'Type', 'coalition-google-ucp' ); ?></th>
+						<th><?php esc_html_e( 'Idempotency Key', 'coalition-google-ucp' ); ?></th>
+						<th><?php esc_html_e( 'Order', 'coalition-google-ucp' ); ?></th>
+						<th><?php esc_html_e( 'HTTP Status', 'coalition-google-ucp' ); ?></th>
+						<th><?php esc_html_e( 'Attempts', 'coalition-google-ucp' ); ?></th>
+						<th><?php esc_html_e( 'Last Updated', 'coalition-google-ucp' ); ?></th>
+						<th><?php esc_html_e( 'Actions', 'coalition-google-ucp' ); ?></th>
+					</tr>
+				</thead>
+				<tbody>
+					<?php foreach ( $logs as $log ) :
+						$retry_url = wp_nonce_url(
+							admin_url( 'admin.php?page=' . Settings::MENU_SLUG . '&tab=diagnostics&cucp_retry_event=' . urlencode( $log['event_id'] ) ),
+							'cucp_retry_' . $log['event_id']
+						);
+						$is_success = ( (int) $log['http_status'] >= 200 && (int) $log['http_status'] < 300 );
+					?>
+						<tr>
+							<td><code><?php echo esc_html( $log['event_id'] ); ?></code></td>
+							<td><strong><?php echo esc_html( $log['event_type'] ); ?></strong></td>
+							<td><code style="font-size: 11px;"><?php echo esc_html( $log['idempotency_key'] ); ?></code></td>
+							<td>#<?php echo esc_html( $log['wc_order_id'] ); ?></td>
+							<td>
+								<?php if ( $is_success ) : ?>
+									<span style="color: #46b450; font-weight: bold;"><?php echo esc_html( $log['http_status'] ); ?></span>
+								<?php else : ?>
+									<span style="color: #dc3232; font-weight: bold;"><?php echo esc_html( $log['http_status'] ?: 'FAILED' ); ?></span>
+								<?php endif; ?>
+							</td>
+							<td><?php echo esc_html( $log['attempts'] ); ?></td>
+							<td><?php echo esc_html( $log['updated_at'] ); ?></td>
+							<td>
+								<a href="<?php echo esc_url( $retry_url ); ?>" class="button button-small">
+									<?php esc_html_e( 'Retry Now', 'coalition-google-ucp' ); ?>
+								</a>
+							</td>
+						</tr>
+					<?php endforeach; ?>
+				</tbody>
+			</table>
+		<?php endif; ?>
+		<?php
+	}
+}
