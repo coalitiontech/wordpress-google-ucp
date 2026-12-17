@@ -8,9 +8,9 @@
  * Author URI: https://coalitiontechnologies.com
  * Text Domain: coalition-google-ucp
  * Domain Path: /languages
- * Requires at least: 6.4
- * Requires PHP: 8.1
- * WC requires at least: 8.5
+ * Requires at least: 6.5
+ * Requires PHP: 8.2
+ * WC requires at least: 9.0
  * WC tested up to: 9.3
  *
  * @package Coalition\GoogleUCP
@@ -161,24 +161,24 @@ final class Plugin {
 	private function check_system_requirements(): bool {
 		global $wp_version;
 
-		// 1. PHP 8.1+ check.
-		if ( version_compare( PHP_VERSION, '8.1', '<' ) ) {
+		// 1. PHP 8.2+ check.
+		if ( version_compare( PHP_VERSION, '8.2', '<' ) ) {
 			add_action( 'admin_notices', function() {
 				?>
 				<div class="notice notice-error">
-					<p><?php esc_html_e( 'Coalition Google UCP requires PHP 8.1 or higher. Please upgrade your PHP runtime.', 'coalition-google-ucp' ); ?></p>
+					<p><?php esc_html_e( 'Coalition Google UCP requires PHP 8.2 or higher. Please upgrade your PHP runtime.', 'coalition-google-ucp' ); ?></p>
 				</div>
 				<?php
 			} );
 			return false;
 		}
 
-		// 2. WordPress 6.4+ check.
-		if ( version_compare( $wp_version, '6.4', '<' ) ) {
+		// 2. WordPress 6.5+ check.
+		if ( version_compare( $wp_version, '6.5', '<' ) ) {
 			add_action( 'admin_notices', function() {
 				?>
 				<div class="notice notice-error">
-					<p><?php esc_html_e( 'Coalition Google UCP requires WordPress 6.4 or higher.', 'coalition-google-ucp' ); ?></p>
+					<p><?php esc_html_e( 'Coalition Google UCP requires WordPress 6.5 or higher.', 'coalition-google-ucp' ); ?></p>
 				</div>
 				<?php
 			} );

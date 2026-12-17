@@ -105,7 +105,7 @@ just additions.
 | 8 Admin | Settings save handler resets keys missing from POST | Wrong | admin/class-settings.php (handle_form_actions) | https://developer.wordpress.org/plugins/settings/settings-api/ | Fragile. The handler rebuilds *every* key from `$_POST`, so any form that omits a field silently resets it to its default (checkboxes become `no`). The Feed tab works around it with hidden inputs, and `sandbox_mode` had to be added there too. Fix in the settings rework (rank 14): per-tab option groups via the Settings API. |
 | 7 Testing | Old baseline: 3 of 5 tests failed | Done | tests/bootstrap.php, includes/class-auth.php | n/a | Cause was the environment (Windows CLI PHP cannot find `openssl.cnf`), not the plugin. Fixed 2026-12-18 through config: `Auth::openssl_options()` adds `config` when the `CUCP_OPENSSL_CONFIG` constant is defined; the test bootstrap finds `openssl.cnf` automatically. (A runtime `putenv('OPENSSL_CONF')` does not work: OpenSSL reads it at PHP start.) The old standalone script is deleted; all its tests were ported. |
 | 3 Order | Webhooks for simulated orders | Partial | class-order-webhooks.php:55-58 | https://developers.google.com/merchant/ucp/guides/overview/order-lifecycle | Unchanged by decision. Orders from the simulated adapter carry `_cucp_session_id`, so they still count as UCP orders and webhooks are sent to Google for fake orders. Decide in the webhook rework (rank 11): skip when `_cucp_simulated_payment` = yes. |
-| Hygiene | Naming and layout vs AGENTS.md | Done | all | AGENTS.md | `cucp` prefix and `includes/` + `admin/` layout kept; AGENTS.md now matches. Remaining: no Composer dev tooling, header minimums (WP 6.4, WC 8.5) differ from AGENTS.md (WP 6.5, WC 9.0), `Requires Plugins` header absent, `languages/` folder absent. |
+| Hygiene | Naming and layout vs AGENTS.md | Done | all | AGENTS.md | `cucp` prefix and `includes/` + `admin/` layout kept; AGENTS.md now matches. Header minimums aligned 2026-12-18: PHP 8.2, WP 6.5, WC 9.0 (header and runtime check). Remaining: `Requires Plugins` header absent, `languages/` folder absent, runtime check does not enforce the WooCommerce minimum (only that WooCommerce is active). |
 
 ## 3. Bugs and spec violations (most severe first)
 
@@ -250,9 +250,12 @@ Commands (run from the plugin folder; Composer dev tools only, no runtime depend
 | Command | What it does | Result today |
 |---|---|---|
 | `composer test` | PHPUnit 9.6 + WP_UnitTestCase (WordPress 7.2, WooCommerce 10.8.1, this plugin) | 27 tests, 138 assertions, 1 skipped (B19), 0 failures |
-| `composer lint` | PHPCS with WordPress-Extra + WordPress-Docs + PHPCompatibilityWP (PHP 8.1+, minimum WP 6.5) | exit 0: 0 errors, 139 warnings |
+| `composer lint` | PHPCS with WordPress-Extra + WordPress-Docs + PHPCompatibilityWP (PHP 8.2+, minimum WP 6.5) | exit 0: 0 errors, 139 warnings |
 | `composer analyse` | PHPStan level 5 with WordPress and WooCommerce stubs | exit 0: 19 errors in `phpstan-baseline.neon` |
 | `composer lint:fix` | `phpcbf` auto-fix. Rewrites files; review the diff. Not run. | n/a |
+
+**PHP versions.** Minimum is **PHP 8.2** (8.1 is end-of-life; raised 2026-12-18). Develop and test on **PHP 8.4**. Plan: raise the minimum to **PHP 8.3 in early 2027**.
+Results on PHP 8.4.28 (2026-12-18): tests, lint and PHPStan all pass unchanged; no deprecations, even with deprecations turned into failures; `openssl.cnf` is still found by the bootstrap (bare PHP 8.4 still needs it). With Xdebug in `develop` mode the runs are very slow (test 303 s, lint 256 s, analyse 40 s) against about 15 s for the tests with Xdebug off.
 
 **Test environment.**
 - Test database `ucp_test` on the same MySQL server as the site (MySQL 9.7, port 3306). The site database `ucp` is never touched. The test config aborts unless the DB name ends in `_test`, because the WP test suite drops all tables.

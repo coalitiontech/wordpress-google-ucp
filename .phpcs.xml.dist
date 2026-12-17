@@ -17,7 +17,7 @@
 	<arg name="parallel" value="8"/>
 
 	<rule ref="WordPress-Extra">
-		<!-- Project style: short array syntax [ ] (PHP 8.1+; the production code already uses it). -->
+		<!-- Project style: short array syntax [ ] (PHP 8.2+; the production code already uses it). -->
 		<exclude name="Universal.Arrays.DisallowShortArraySyntax"/>
 	</rule>
 	<rule ref="WordPress-Docs"/>
@@ -74,8 +74,8 @@
 	<!-- Warnings are reported but do not make `composer lint` fail. -->
 	<config name="ignore_warnings_on_exit" value="1"/>
 
-	<!-- PHP 8.1+ (plugin minimum). -->
-	<config name="testVersion" value="8.1-"/>
+	<!-- PHP 8.2+ (plugin minimum). -->
+	<config name="testVersion" value="8.2-"/>
 	<rule ref="PHPCompatibilityWP"/>
 
 	<!-- Minimum supported WordPress (matches AGENTS.md). -->
