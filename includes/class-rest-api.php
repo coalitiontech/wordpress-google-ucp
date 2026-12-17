@@ -185,6 +185,7 @@ class RestApi {
 	 *
 	 * @param \WP_REST_Request $request
 	 * @return \WP_REST_Response|\WP_Error
+	 * @throws \Throwable Re-thrown after logging; the session claim is kept.
 	 */
 	public function complete_session( \WP_REST_Request $request ) {
 		$session_id = sanitize_text_field( $request->get_param( 'id' ) );

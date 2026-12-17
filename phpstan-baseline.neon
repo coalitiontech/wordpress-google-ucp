@@ -49,12 +49,6 @@ parameters:
 			path: includes/class-payment-handler.php
 
 		-
-			message: '#^Property Coalition\\GoogleUCP\\RestApi\:\:\$logger is never read, only written\.$#'
-			identifier: property.onlyWritten
-			count: 1
-			path: includes/class-rest-api.php
-
-		-
 			message: '#^Binary operation "/" between string and 100 results in an error\.$#'
 			identifier: binaryOp.invalid
 			count: 1
