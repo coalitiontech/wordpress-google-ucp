@@ -198,16 +198,35 @@ class RestApi {
 		if ( SessionManager::STATUS_COMPLETED === $session['status'] ) {
 			return new \WP_Error( 'cucp_already_completed', __( 'This session has already been completed.', 'coalition-google-ucp' ), [ 'status' => 400 ] );
 		}
+		if ( SessionManager::STATUS_CANCELED === $session['status'] ) {
+			return new \WP_Error( 'cucp_session_closed', __( 'This session has been canceled.', 'coalition-google-ucp' ), [ 'status' => 400 ] );
+		}
+
+		// Atomic claim: only one request may run payment + order creation for a session.
+		$previous_status = (string) $session['status'];
+		if ( SessionManager::STATUS_COMPLETE_IN_PROGRESS === $previous_status
+			|| ! $this->session_manager->claim_for_completion( $session_id, $previous_status ) ) {
+			$this->logger->warning( 'Concurrent or repeated /complete rejected', [ 'session_id' => $session_id ] );
+			return new \WP_Error( 'cucp_complete_in_progress', __( 'This session is already being completed.', 'coalition-google-ucp' ), [ 'status' => 409 ] );
+		}
 
 		// Delegate payment processing and order creation to PaymentHandler.
-		$completion_result = $this->payment_handler->process_payment_and_create_order( $session, $body );
+		try {
+			$completion_result = $this->payment_handler->process_payment_and_create_order( $session, $body );
+		} catch ( \Throwable $e ) {
+			// Unknown outcome: keep the claim (do not allow a second charge) and log for review.
+			$this->logger->error( 'Exception during /complete; session left in complete_in_progress', [ 'session_id' => $session_id ] );
+			throw $e;
+		}
 
 		if ( is_wp_error( $completion_result ) ) {
+			$this->session_manager->release_completion_claim( $session_id, $previous_status );
 			return $completion_result;
 		}
 
 		// Payment declined or failed: Google requires HTTP 200 + messages[] for payment errors.
 		if ( ! empty( $completion_result['is_payment_error'] ) ) {
+			$this->session_manager->release_completion_claim( $session_id, $previous_status );
 			return new \WP_REST_Response( $completion_result['payload'], 200 );
 		}
 

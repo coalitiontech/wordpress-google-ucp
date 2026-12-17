@@ -17,6 +17,7 @@ class SessionManager {
 	public const STATUS_INCOMPLETE        = 'incomplete';
 	public const STATUS_READY_FOR_PAYMENT = 'ready_for_payment';
 	public const STATUS_READY_FOR_COMPLETE= 'ready_for_complete';
+	public const STATUS_COMPLETE_IN_PROGRESS = 'complete_in_progress';
 	public const STATUS_COMPLETED         = 'completed';
 	public const STATUS_CANCELED          = 'canceled';
 	public const STATUS_ERROR             = 'error';
@@ -162,7 +163,7 @@ class SessionManager {
 		}
 
 		// Immutable states.
-		if ( in_array( $current['status'], [ self::STATUS_COMPLETED, self::STATUS_CANCELED ], true ) ) {
+		if ( in_array( $current['status'], [ self::STATUS_COMPLETED, self::STATUS_CANCELED, self::STATUS_COMPLETE_IN_PROGRESS ], true ) ) {
 			return new \WP_Error(
 				'cucp_session_closed',
 				sprintf( __( 'Session is already %s and cannot be modified.', 'coalition-google-ucp' ), $current['status'] ),
@@ -216,6 +217,60 @@ class SessionManager {
 	}
 
 	/**
+	 * Atomically claim a session for completion (payment + order creation).
+	 *
+	 * One UPDATE moves the row to complete_in_progress only if it is not already completed,
+	 * canceled or in progress. MySQL row locking makes exactly one concurrent caller win, so a
+	 * repeated or parallel POST /complete can never charge twice (security finding S3).
+	 *
+	 * @param string $session_id Session UUID.
+	 * @param string $from_status The status read by the caller (restored on release).
+	 * @return bool True if this caller owns the completion.
+	 */
+	public function claim_for_completion( string $session_id, string $from_status ): bool {
+		global $wpdb;
+
+		$table_name = $wpdb->prefix . 'cucp_sessions';
+		$updated    = $wpdb->query(
+			$wpdb->prepare(
+				"UPDATE {$table_name} SET status = %s, updated_at = %s WHERE session_id = %s AND status = %s AND status NOT IN (%s, %s, %s)", // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+				self::STATUS_COMPLETE_IN_PROGRESS,
+				current_time( 'mysql' ),
+				$session_id,
+				$from_status,
+				self::STATUS_COMPLETED,
+				self::STATUS_CANCELED,
+				self::STATUS_COMPLETE_IN_PROGRESS
+			)
+		);
+
+		return 1 === $updated;
+	}
+
+	/**
+	 * Release a completion claim after a payment error, so the buyer can retry.
+	 *
+	 * Only touches a row that is still complete_in_progress.
+	 *
+	 * @param string $session_id Session UUID.
+	 * @param string $to_status  Status to restore.
+	 */
+	public function release_completion_claim( string $session_id, string $to_status ): void {
+		global $wpdb;
+
+		$table_name = $wpdb->prefix . 'cucp_sessions';
+		$wpdb->query(
+			$wpdb->prepare(
+				"UPDATE {$table_name} SET status = %s, updated_at = %s WHERE session_id = %s AND status = %s", // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+				$to_status,
+				current_time( 'mysql' ),
+				$session_id,
+				self::STATUS_COMPLETE_IN_PROGRESS
+			)
+		);
+	}
+
+	/**
 	 * Mark session completed and record order ID.
 	 *
 	 * @param string $session_id
@@ -265,7 +320,7 @@ class SessionManager {
 			return $session;
 		}
 
-		if ( self::STATUS_COMPLETED === $session['status'] ) {
+		if ( in_array( $session['status'], [ self::STATUS_COMPLETED, self::STATUS_COMPLETE_IN_PROGRESS ], true ) ) {
 			return new \WP_Error( 'cucp_cannot_cancel', __( 'Completed sessions cannot be canceled.', 'coalition-google-ucp' ), [ 'status' => 400 ] );
 		}
 
