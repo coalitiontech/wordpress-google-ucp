@@ -95,23 +95,43 @@ class Auth {
 	}
 
 	/**
+	 * Add the OpenSSL config file to an options array, if one is configured.
+	 *
+	 * Some Windows PHP builds (XAMPP/WAMP CLI) cannot find openssl.cnf, so openssl_pkey_new()
+	 * fails. Define CUCP_OPENSSL_CONFIG (in wp-config.php, or the test bootstrap) with the
+	 * full path to openssl.cnf to fix that. Nothing changes when the constant is not defined.
+	 *
+	 * @param array $options openssl_* options.
+	 * @return array
+	 */
+	public static function openssl_options( array $options = [] ): array {
+		if ( defined( 'CUCP_OPENSSL_CONFIG' ) && is_string( CUCP_OPENSSL_CONFIG ) && is_readable( CUCP_OPENSSL_CONFIG ) ) {
+			$options['config'] = CUCP_OPENSSL_CONFIG;
+		}
+		return $options;
+	}
+
+	/**
 	 * Generate an RSA 2048 keypair and store it.
+	 *
+	 * NOTE: RS256 is not what Google/UCP requires. The auth rework must switch to ES256
+	 * (EC P-256) and reuse openssl_options().
 	 *
 	 * @return bool
 	 */
 	public static function generate_and_save_keypair(): bool {
-		$config = [
+		$config = self::openssl_options( [
 			'digest_alg'       => 'sha256',
 			'private_key_bits' => 2048,
 			'private_key_type' => OPENSSL_KEYTYPE_RSA,
-		];
+		] );
 
 		$res = openssl_pkey_new( $config );
 		if ( ! $res ) {
 			return false;
 		}
 
-		openssl_pkey_export( $res, $private_key );
+		openssl_pkey_export( $res, $private_key, null, self::openssl_options() );
 		$key_details = openssl_pkey_get_details( $res );
 
 		if ( empty( $private_key ) || empty( $key_details['key'] ) ) {

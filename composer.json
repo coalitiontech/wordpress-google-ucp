@@ -1,0 +1,43 @@
+{
+	"name": "coalition/google-ucp",
+	"description": "Coalition Google UCP: Google Universal Commerce Protocol for WooCommerce (dev tooling only; no runtime dependencies).",
+	"type": "wordpress-plugin",
+	"license": "GPL-2.0-or-later",
+	"require": {
+		"php": ">=8.1"
+	},
+	"require-dev": {
+		"dealerdirect/phpcodesniffer-composer-installer": "^1.0",
+		"php-stubs/woocommerce-stubs": "^10.8",
+		"phpcompatibility/phpcompatibility-wp": "^2.1",
+		"phpstan/extension-installer": "^1.4",
+		"phpstan/phpstan": "^2.1",
+		"phpunit/phpunit": "^9.6",
+		"szepeviktor/phpstan-wordpress": "^2.0",
+		"wp-coding-standards/wpcs": "^3.1",
+		"wp-phpunit/wp-phpunit": "^7.2",
+		"yoast/phpunit-polyfills": "^2.0 || ^3.0"
+	},
+	"config": {
+		"platform": {
+			"php": "8.1.99"
+		},
+		"sort-packages": true,
+		"allow-plugins": {
+			"dealerdirect/phpcodesniffer-composer-installer": true,
+			"phpstan/extension-installer": true
+		}
+	},
+	"scripts": {
+		"test": "phpunit",
+		"lint": "phpcs",
+		"lint:fix": "phpcbf",
+		"analyse": "phpstan analyse --memory-limit=1G"
+	},
+	"scripts-descriptions": {
+		"test": "Run the PHPUnit suite (WP_UnitTestCase; needs the ucp_test database).",
+		"lint": "PHPCS with WordPress Coding Standards.",
+		"lint:fix": "Auto-fix PHPCS violations (rewrites files; review the diff).",
+		"analyse": "PHPStan static analysis."
+	}
+}

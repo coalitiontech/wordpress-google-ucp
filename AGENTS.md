@@ -62,9 +62,9 @@ developers.google.com/merchant/ucp require it.
 4. **Test first, where practical:** write failing PHPUnit tests from the spec.
 5. **Implement:** keep the code small and focused. Follow the architecture below.
 6. **Verify:**
-   - `composer test` (PHPUnit / WP_UnitTestCase)
+   - `composer test` (PHPUnit / WP_UnitTestCase; needs the `ucp_test` database, see Testing)
    - `composer lint` (PHPCS with WordPress Coding Standards)
-   - `composer analyse` (PHPStan)
+   - `composer analyse` (PHPStan; new problems fail, old ones are in `phpstan-baseline.neon`)
    - ucp-schema validation on the profile and responses
    - conformance suite against local/staging, if endpoints changed
 7. **Document:** update `docs/ucp-status.md` (status, file:line, reference),
@@ -97,7 +97,9 @@ includes/
    maps Coalition\GoogleUCP\SomeName to includes/class-some-name.php, and
    Coalition\GoogleUCP\Admin\X to admin/class-x.php)
 admin/                          settings page, diagnostics
-tests/                          tests (currently a standalone script; PHPUnit to be added)
+tests/phpunit/                  PHPUnit tests (test-*.php) + shared base case and fakes
+tests/bootstrap.php             loads WordPress (wp-phpunit), WooCommerce and the plugin
+tests/wp-tests-config.php       test DB config (name must end with _test)
 docs/                           ucp-status.md, architecture notes
 ```
 
@@ -115,6 +117,18 @@ docs/                           ucp-status.md, architecture notes
   (constants: `CUCP_`; classes: namespace `Coalition\GoogleUCP`).
 - All user-facing strings translatable with the text domain `coalition-google-ucp`.
 - Keep functions small; add docblocks to public methods.
+
+## Testing
+
+- `composer install`, then `composer test`. Real WordPress + WooCommerce + the plugin, in the
+  dedicated database `ucp_test` (the site database is never used; the suite drops all tables).
+- Create it once: `CREATE DATABASE ucp_test CHARACTER SET utf8mb4;` on the same MySQL server as the site.
+- Windows (XAMPP/WAMP): if OpenSSL cannot find `openssl.cnf`, key generation fails. The test
+  bootstrap finds it automatically; on a real Windows host define `CUCP_OPENSSL_CONFIG` in wp-config.php.
+- Tests extend `Cucp_Test_Case` (helpers: settings, fake gateways, real REST dispatch). Add REST-level
+  tests for every endpoint change; do not mock WooCommerce.
+- Lint and static-analysis debt is tracked in `.phpcs.xml.dist` and `phpstan-baseline.neon`:
+  do not add to the baseline; fix new findings.
 
 ## Security checklist (every change)
 

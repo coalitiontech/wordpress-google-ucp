@@ -91,10 +91,11 @@ coalition-google-ucp/
 
 ## Testing
 
-Run the local verification tests from the plugin directory:
-
 ```bash
-php tests/test-local-ucp.php
+composer install
+composer test      # PHPUnit + WP_UnitTestCase (needs the ucp_test database, see AGENTS.md)
+composer lint      # PHPCS (WordPress Coding Standards)
+composer analyse   # PHPStan
 ```
 
 End-to-end checkout and payment processing should be verified

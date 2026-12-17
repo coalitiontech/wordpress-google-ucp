@@ -39,7 +39,7 @@ just additions.
 | 1 Discovery | Profile body shape (`ucp.version`, `services`, `capabilities` map, `payment_handlers` map, `signing_keys[]`) | Wrong | class-discovery.php:122-136 | https://ucp.dev/2026-04-08/specification/overview/ | Plugin emits flat `version`, `partner_id`, `capabilities` as string list, `service.base_url`, `keys`. Spec nests all under `ucp` and uses versioned objects with `spec`/`schema` URLs. Google will not parse it. |
 | 1 Discovery | Capability names (`dev.ucp.shopping.checkout`, `.fulfillment`, `.discount`) | Wrong | class-discovery.php:92-98 | same | Short names `checkout`, `order`, `cart`, `identity_linking` (last two are out of scope and must be removed). `fulfillment` is declared always but is a checkout extension, not core. `order` is declared with no endpoint. |
 | 1 Discovery | `payment_handlers` | Wrong | class-discovery.php:101-110 | https://developers.google.com/merchant/ucp/guides/overview/ucp-profile | Wrong structure (spec: map keyed by handler namespace with `id`, `version`, `available_instruments`, `config`). Hardcoded Stripe, networks, auth methods. |
-| 1 Discovery | `signing_keys` JWK published | Wrong | class-auth.php:143-163 | https://ucp.dev/2026-04-08/specification/signatures/ | Published under `keys.keys[]`, RSA/RS256. Spec baseline is EC P-256 / ES256 (or Ed25519), in `signing_keys[]`. |
+| 1 Discovery | `signing_keys` JWK published | Wrong | class-auth.php:143-163 | https://ucp.dev/2026-04-08/specification/signatures/ | Published under `keys.keys[]`, RSA/RS256. Spec baseline is EC P-256 / ES256 (or Ed25519), in `signing_keys[]`. **RS256 must become ES256 (EC P-256) in the auth rework (rank 4)**; reuse `Auth::openssl_options()` for the EC key. `tests/phpunit/test-auth.php` and `test-discovery.php` are characterization tests of today's RSA/RS256 and profile shape and are replaced in ranks 4 and 7. |
 | 1 Discovery | `supported_versions` map + server-selects negotiation | Missing | none | https://ucp.dev/2026-04-08/specification/overview/ | Single free-text version setting (settings.php:60). No negotiation, no `UCP-Agent` version handling. |
 | 1 Discovery | Validates with ucp-schema | Missing | none | https://github.com/Universal-Commerce-Protocol/ucp-schema | Never run. It would fail today. |
 | 2 Checkout | Create / get / update / complete / cancel routes | Done | class-rest-api.php:54-106 | https://ucp.dev/2026-04-08/specification/checkout-rest/ | Paths and verbs match. Update accepts POST/PUT/PATCH (broader than spec PUT). |
@@ -90,7 +90,7 @@ just additions.
 | 6 Merchant Center | ID mapping (feed ID to checkout ID) | Partial | class-session-manager.php:312-348; settings.php:334-351 | same | Setting exists: id / sku / meta key. Nothing verifies that the IDs match what the existing Google feed plugin emits. |
 | 6 Merchant Center | Per-product / category eligibility | Missing | none | same | Every in-stock product is purchasable; subscriptions, bookings, etc. are not excluded. |
 | 6 Merchant Center | SLOs (p95 create ≤4 s, update ≤5 s, complete ≤10 s) | Not measured | none | same | No timing, no metrics. Tax/shipping cached 10 min via transient. |
-| 7 Testing | PHPUnit / WP_UnitTestCase | Missing | tests/test-local-ucp.php | https://make.wordpress.org/cli/handbook/misc/plugin-unit-tests/ | Only a standalone mock script that re-defines WP functions; not run by this audit. No `composer.json`, no phpcs, no phpstan. Its docblock points to a different plugin path. |
+| 7 Testing | PHPUnit / WP_UnitTestCase | Partial | tests/phpunit/ (27 tests) | https://make.wordpress.org/cli/handbook/misc/plugin-unit-tests/ | Done 2026-12-18 (branch chore/test-tooling): real WordPress 7.2 + WooCommerce 10.8 + plugin, test DB `ucp_test`. Covers auth keys, discovery (characterization), sessions, payment handler, REST `/complete`. Still missing: tax, shipping, signatures (RFC 9421), idempotency, webhooks, feed, settings. |
 | 7 Testing | ucp-schema in CI; conformance suite | Missing | none | https://github.com/Universal-Commerce-Protocol/conformance | Not run. Result: 0 of N (cannot pass until profile shape is fixed). |
 | 7 Testing | Logging and monitoring | Partial | class-logger.php | n/a | WC logger only; no viewer for it, no alerting. |
 | 8 Admin | Menu under WooCommerce, caps | Done | settings.php:31-38 | https://developer.wordpress.org/plugins/settings/settings-api/ | |
@@ -103,7 +103,7 @@ just additions.
 | 8 Admin | Dashboard tabs per AGENTS.md | Partial | settings.php:135-145 | AGENTS.md | Present: General, Feed (mapping only), Diagnostics. Missing: Overview, Capabilities (checkout/fulfillment/discount/order only), Products, Checkout, Payments, Security, Webhooks, MC feed, Tools. |
 | 4 WC mapping | Unknown `handler_id` falls back to Stripe | Partial | class-payment-handler.php (resolve_adapter) | https://developers.google.com/merchant/ucp/guides/overview/native-checkout | Deferred. An unknown or unsupported handler silently uses Stripe. Should return `payment_ineligible`. Fix in the payment-handler rework (rank 10). |
 | 8 Admin | Settings save handler resets keys missing from POST | Wrong | admin/class-settings.php (handle_form_actions) | https://developer.wordpress.org/plugins/settings/settings-api/ | Fragile. The handler rebuilds *every* key from `$_POST`, so any form that omits a field silently resets it to its default (checkboxes become `no`). The Feed tab works around it with hidden inputs, and `sandbox_mode` had to be added there too. Fix in the settings rework (rank 14): per-tab option groups via the Settings API. |
-| 7 Testing | Baseline test run (before the mock fix) | Partial | tests/test-local-ucp.php | n/a | 2 of 5 passed: tests 1-3 (RSA keypair, RS256 signing, discovery) failed. Cause is the environment, not the plugin: Windows CLI PHP's OpenSSL cannot find `openssl.cnf`, so `openssl_pkey_new()` returns false. With `OPENSSL_CONF=/e/wamp64_main/bin/apache/apache2.4.71/conf/openssl.cnf` all pass. Tests 1-3 test behaviour that will be replaced (RSA/RS256 to ES256, profile shape), so fix the env first. |
+| 7 Testing | Old baseline: 3 of 5 tests failed | Done | tests/bootstrap.php, includes/class-auth.php | n/a | Cause was the environment (Windows CLI PHP cannot find `openssl.cnf`), not the plugin. Fixed 2026-12-18 through config: `Auth::openssl_options()` adds `config` when the `CUCP_OPENSSL_CONFIG` constant is defined; the test bootstrap finds `openssl.cnf` automatically. (A runtime `putenv('OPENSSL_CONF')` does not work: OpenSSL reads it at PHP start.) The old standalone script is deleted; all its tests were ported. |
 | 3 Order | Webhooks for simulated orders | Partial | class-order-webhooks.php:55-58 | https://developers.google.com/merchant/ucp/guides/overview/order-lifecycle | Unchanged by decision. Orders from the simulated adapter carry `_cucp_session_id`, so they still count as UCP orders and webhooks are sent to Google for fake orders. Decide in the webhook rework (rank 11): skip when `_cucp_simulated_payment` = yes. |
 | Hygiene | Naming and layout vs AGENTS.md | Done | all | AGENTS.md | `cucp` prefix and `includes/` + `admin/` layout kept; AGENTS.md now matches. Remaining: no Composer dev tooling, header minimums (WP 6.4, WC 8.5) differ from AGENTS.md (WP 6.5, WC 9.0), `Requires Plugins` header absent, `languages/` folder absent. |
 
@@ -126,7 +126,8 @@ just additions.
 15. **B15. HPOS order links in admin** use `get_edit_post_link` (diagnostics.php:227).
 16. **B16. Webhook `attempts` default/insert mismatch; retry button always sends `attempt=1`** (order-webhooks.php:275; diagnostics.php:48).
 17. **B17. `PUT` and `POST` share the update route**; README documents PATCH, code accepts all three.
-18. **B18. Test script header and usage path** point to `coalition-google-ucp/` and Homebrew PHP; folder is `wordpress-google-ucp`. Nothing under `tests/` is wired to a runner.
+19. **B19. Unknown or out-of-stock item is a fatal error** (found by the new tests and PHPStan, 2026-12-18). `SessionManager::resolve_line_items()` is declared `: array` but returns a `WP_Error` (session-manager.php:351,359). PHP throws a `TypeError`, so an agent that sends a bad `item.id` gets HTTP 500 instead of a UCP `messages[]` error. Affects create and update. One-line fix (return type `array|\WP_Error`) plus the callers' error handling (is_wp_error on update ignores errors, B12). The test is skipped in `tests/phpunit/test-session-manager.php` until fixed.
+18. **B18. Test script header and usage path** point to `coalition-google-ucp/` and Homebrew PHP: FIXED 2026-12-18 (script replaced by the PHPUnit suite).
 
 ## 4. Security findings (ranked)
 
@@ -158,7 +159,7 @@ Order is by launch risk: money safety first, then what Google needs to call you 
 | Rank | Item | Effort |
 |------|------|--------|
 | 1 | ~~Remove the mock-payment path~~ **Done 2026-12-18** (S2/B2) | done |
-| 2 | Test tooling: Composer dev deps, PHPUnit (WP_UnitTestCase), PHPCS, PHPStan; port the standalone script | 2 d |
+| 2 | ~~Test tooling~~ **Done 2026-12-18** (see section 11) | done |
 | 3 | Request auth per Google: `X-API-Key` and OAuth 2.0 bearer, constant-time compare, rate limiting on failures, secrets out of the HTML | 2–3 d |
 | 4 | EC P-256 (ES256) signing key, JWK in `signing_keys[]`, key stored encrypted or in a wp-config constant (not autoloaded), rotation | 2–3 d |
 | 5 | Inbound RFC 9421 verification (Content-Digest, `UCP-Agent`, profile fetch + key cache) with a configurable enforcement level | 4–5 d |
@@ -228,7 +229,7 @@ Proposed final structure (option names keep the `cucp_` prefix): the AGENTS.md t
 
 ## 9. Next step
 
-Rank 2 of the re-ranked plan: test tooling (Composer dev deps, PHPUnit, PHPCS, PHPStan). Ask before starting. Rank 3 (request auth) is the other candidate.
+Rank 3 of the re-ranked plan: request auth per Google (`X-API-Key` and OAuth 2.0 bearer, rate limiting, secrets out of the HTML). Candidates in parallel: fix B19 (one line). Ask before starting.
 
 ## 10. Change log
 
@@ -241,3 +242,33 @@ Rank 2 of the re-ranked plan: test tooling (Composer dev deps, PHPUnit, PHPCS, P
 - Setting `sandbox_mode` (default `no`; absent counts as off), General tab checkbox with help text; blocked in Production (save forces it off with an error; the runtime check ignores it; a red notice and a Diagnostics failure show). While on in a non-production environment: a persistent warning notice on every admin screen for users with `manage_woocommerce`, plus a Diagnostics warning row. Simulated orders get meta `_cucp_simulated_payment`, an order note, and the payment title "Google Pay (UCP) - SIMULATED, NOT CHARGED".
 - Tests (tests/test-local-ucp.php): TEST 5 rewritten; TESTS 6-13 added (no gateway, key absent, `handler_id` "simulated", sandbox on, sandbox + production, decline token, real gateway wins, technical failure). Result: 13 of 13 with `OPENSSL_CONF` set; 10 of 13 without it (tests 1-3, environment issue above). Putting the old mock behaviour back makes tests 6, 7, 8 and 10 fail.
 - Not changed: REST route behavior beyond the payment-error check, the unknown-handler fallback (deferred), webhooks for simulated orders (deferred).
+
+## 11. Tooling baseline (2026-12-18, branch `chore/test-tooling`)
+
+Commands (run from the plugin folder; Composer dev tools only, no runtime dependencies):
+
+| Command | What it does | Result today |
+|---|---|---|
+| `composer test` | PHPUnit 9.6 + WP_UnitTestCase (WordPress 7.2, WooCommerce 10.8.1, this plugin) | 27 tests, 138 assertions, 1 skipped (B19), 0 failures |
+| `composer lint` | PHPCS with WordPress-Extra + WordPress-Docs + PHPCompatibilityWP (PHP 8.1+, minimum WP 6.5) | exit 0: 0 errors, 139 warnings |
+| `composer analyse` | PHPStan level 5 with WordPress and WooCommerce stubs | exit 0: 19 errors in `phpstan-baseline.neon` |
+| `composer lint:fix` | `phpcbf` auto-fix. Rewrites files; review the diff. Not run. | n/a |
+
+**Test environment.**
+- Test database `ucp_test` on the same MySQL server as the site (MySQL 9.7, port 3306). The site database `ucp` is never touched. The test config aborts unless the DB name ends in `_test`, because the WP test suite drops all tables.
+- Your machine has two servers: MySQL 9.7 on 3306 (site and other projects) and MariaDB 11.4 on 3307 (the default of the `mysql` CLI client). Use `-P3306` with the CLI to see `ucp_test`.
+- Overrides: `CUCP_TEST_DB_NAME|USER|PASSWORD|HOST`, `CUCP_WP_ABSPATH` (WordPress folder; default is this site), `CUCP_WC_PATH` (WooCommerce folder), `CUCP_OPENSSL_CONFIG`.
+- Tests block outbound HTTP and WooCommerce log files.
+
+**Lint debt.** Raw run on today's code: 454 violations in the production code (249 errors, 205 warnings). `.phpcs.xml.dist` (marked TRACKED DEBT):
+- Disabled as formatting only (about 280 violations, mostly auto-fixable): statement/array alignment, multi-line call layout, function declaration/operator/parenthesis spacing, embedded PHP, line endings.
+- Demoted to warnings (139 remain, visible): doc comments (about 100), translators comments, short ternaries, one-object-per-file, unused parameter, reserved parameter name, admin GET reads without nonce (5, review in the settings rework), `urlencode`.
+- False positives configured: `manage_woocommerce` capability, base64url for JWK.
+- Short array syntax `[ ]` is allowed project-wide. The test files are fully clean.
+
+**PHPStan baseline (19).** 8 are real bugs or risks, the rest are noise or missing stubs:
+- Real: `resolve_line_items()` returns `WP_Error` from an `: array` method (3, B19), `is_wp_error()` on an array (2, B12/B19), `/` on a string in coupon math (1), `set_total()` given a float (1), `wp_get_attachment_image_url()` given a string (1).
+- Missing stubs: `WC_Stripe_API` and `WC_Stripe_Helper` unknown (2, the Stripe plugin has no stubs here).
+- Unused or always-true code: `Diagnostics::$auth` and `RestApi::$logger` never read (2), always-true conditions (6), `Logger::$wc_logger` type (1), always-false `if` in the main file (1).
+
+**Not done.** CI, coverage, fixing lint or PHPStan findings.
