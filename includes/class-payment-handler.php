@@ -22,6 +22,13 @@ interface PaymentAdapterInterface {
 	public function get_id(): string;
 
 	/**
+	 * Whether the adapter can really process payments right now (gateway installed and loaded).
+	 *
+	 * @return bool
+	 */
+	public function is_available(): bool;
+
+	/**
 	 * Charge the payment token for a given amount.
 	 *
 	 * @param string    $token       Payment credential token (e.g. Stripe token / Google Pay cryptogram).
@@ -43,11 +50,20 @@ class StripePaymentAdapter implements PaymentAdapterInterface {
 		return 'stripe';
 	}
 
+	public function is_available(): bool {
+		return class_exists( '\WC_Stripe_API' ) && class_exists( '\WC_Gateway_Stripe' );
+	}
+
 	public function charge( string $token, float $amount, string $currency, \WC_Order $order, array $extra_params = [] ): array {
-		// Verify if WC_Gateway_Stripe is available.
-		if ( ! class_exists( '\WC_Stripe_API' ) || ! class_exists( '\WC_Gateway_Stripe' ) ) {
-			// Fallback mock charge if gateway is in test mode or sandbox without live stripe keys.
-			return $this->handle_sandbox_or_mock_charge( $token, $amount, $currency, $order );
+		// Never simulate a charge here. Callers check is_available() first; this is a safety net.
+		if ( ! $this->is_available() ) {
+			return [
+				'success'       => false,
+				'transaction_id'=> '',
+				'error_code'    => 'gateway_unavailable',
+				'error_message' => __( 'The payment gateway is not available.', 'coalition-google-ucp' ),
+				'is_decline'    => false,
+			];
 		}
 
 		try {
@@ -102,12 +118,27 @@ class StripePaymentAdapter implements PaymentAdapterInterface {
 			];
 		}
 	}
+}
 
-	/**
-	 * Handle sandbox test tokens.
-	 */
-	private function handle_sandbox_or_mock_charge( string $token, float $amount, string $currency, \WC_Order $order ): array {
-		// If test token simulates a decline:
+/**
+ * Simulated payment adapter. TEST ONLY: it never contacts a gateway and never charges anyone.
+ *
+ * It is not registered as a normal adapter, so an agent cannot select it through `handler_id`.
+ * PaymentHandler uses it only when the "sandbox mode" setting is on (and the environment is not
+ * production) and no real gateway is available.
+ */
+class SimulatedPaymentAdapter implements PaymentAdapterInterface {
+
+	public function get_id(): string {
+		return 'simulated';
+	}
+
+	public function is_available(): bool {
+		return true;
+	}
+
+	public function charge( string $token, float $amount, string $currency, \WC_Order $order, array $extra_params = [] ): array {
+		// A token containing "declined" simulates a card decline.
 		if ( 'tok_chargeDeclined' === $token || str_contains( $token, 'declined' ) ) {
 			return [
 				'success'       => false,
@@ -118,11 +149,9 @@ class StripePaymentAdapter implements PaymentAdapterInterface {
 			];
 		}
 
-		// Successful sandbox authorization.
-		$mock_tx_id = 'cucp_mock_' . bin2hex( random_bytes( 8 ) );
 		return [
 			'success'       => true,
-			'transaction_id'=> $mock_tx_id,
+			'transaction_id'=> 'cucp_sim_' . bin2hex( random_bytes( 8 ) ),
 			'error_code'    => '',
 			'error_message' => '',
 			'is_decline'    => false,
@@ -179,6 +208,70 @@ class PaymentHandler {
 	}
 
 	/**
+	 * Whether simulated (fake) payments are allowed: "sandbox mode" is on and the environment
+	 * is not production. Production always blocks it.
+	 *
+	 * @return bool
+	 */
+	public static function is_sandbox_mode_active(): bool {
+		$settings = get_option( 'cucp_settings', [] );
+		return isset( $settings['sandbox_mode'] ) && 'yes' === $settings['sandbox_mode']
+			&& 'production' !== ( $settings['environment'] ?? 'sandbox' );
+	}
+
+	/**
+	 * Pick the adapter that will really process this payment.
+	 *
+	 * Returns the requested real adapter if it is available. Otherwise returns the simulated
+	 * adapter only when sandbox mode is active. Otherwise null (no payment can be processed).
+	 *
+	 * @param string $handler_id Payment handler id sent by the agent.
+	 * @return PaymentAdapterInterface|null
+	 */
+	private function resolve_adapter( string $handler_id ): ?PaymentAdapterInterface {
+		// Unknown handler ids fall back to Stripe (to be reworked: see docs/ucp-status.md).
+		$adapter = $this->get_adapter( $handler_id ) ?? $this->get_adapter( 'stripe' );
+
+		if ( $adapter && $adapter->is_available() ) {
+			return $adapter;
+		}
+
+		if ( self::is_sandbox_mode_active() ) {
+			return new SimulatedPaymentAdapter();
+		}
+
+		return null;
+	}
+
+	/**
+	 * Build a UCP error response (HTTP 200 + messages[]) for payment errors.
+	 *
+	 * @param string $code     UCP/Google error code (payment_declined, payment_failed, ...).
+	 * @param string $content  Human-readable message (must not leak internals).
+	 * @param string $severity recoverable | unrecoverable.
+	 * @return array
+	 */
+	private function build_payment_error_payload( string $code, string $content, string $severity ): array {
+		$settings = get_option( 'cucp_settings', [] );
+
+		return [
+			'ucp'      => [
+				'version' => ! empty( $settings['ucp_version'] ) ? $settings['ucp_version'] : '2026-04-08',
+				'status'  => 'error',
+			],
+			'messages' => [
+				[
+					'type'     => 'error',
+					'code'     => $code,
+					'path'     => '$.payment.instruments[0]',
+					'content'  => $content,
+					'severity' => $severity,
+				],
+			],
+		];
+	}
+
+	/**
 	 * Process payment credential and create the WooCommerce Order (HPOS compatible).
 	 *
 	 * @param array $session
@@ -210,10 +303,22 @@ class PaymentHandler {
 			);
 		}
 
-		$adapter = $this->get_adapter( $handler_id );
-		if ( ! $adapter ) {
-			// Fallback to default stripe adapter.
-			$adapter = $this->get_adapter( 'stripe' );
+		// Resolve the adapter BEFORE creating an order, so a missing gateway leaves no orphan order.
+		$adapter = $this->resolve_adapter( (string) $handler_id );
+		if ( null === $adapter ) {
+			$this->logger->error( 'No payment gateway available to complete checkout (sandbox mode is off)', [
+				'session_id' => $session['id'] ?? '',
+				'handler_id' => (string) $handler_id,
+			] );
+
+			return [
+				'is_payment_error' => true,
+				'payload'          => $this->build_payment_error_payload(
+					'payment_failed',
+					__( 'Payment could not be processed.', 'coalition-google-ucp' ),
+					'unrecoverable'
+				),
+			];
 		}
 
 		// 1. Create WooCommerce Order in 'pending' state.
@@ -241,18 +346,25 @@ class PaymentHandler {
 
 			$order->update_status( 'failed', sprintf( __( 'Google UCP payment failed: %s', 'coalition-google-ucp' ), $charge_result['error_message'] ) );
 
-			// Return structured decline payload so Google UI prompts the user to select another card.
+			// HTTP 200 + messages[]: a decline is recoverable (buyer picks another payment method);
+			// a technical failure (no decision from the bank/gateway) is payment_failed.
+			if ( ! empty( $charge_result['is_decline'] ) ) {
+				$payload = $this->build_payment_error_payload(
+					'payment_declined',
+					__( 'Payment was declined by the issuer. Try a different payment method or contact your bank.', 'coalition-google-ucp' ),
+					'recoverable'
+				);
+			} else {
+				$payload = $this->build_payment_error_payload(
+					'payment_failed',
+					__( 'Payment could not be processed.', 'coalition-google-ucp' ),
+					'unrecoverable'
+				);
+			}
+
 			return [
-				'is_decline' => true,
-				'payload'    => [
-					'status' => SessionManager::STATUS_ERROR,
-					'error'  => [
-						'code'        => 'PAYMENT_DECLINED',
-						'message'     => $charge_result['error_message'] ?: __( 'The payment method was declined.', 'coalition-google-ucp' ),
-						'recoverable' => true,
-						'action'      => 'SELECT_NEW_PAYMENT_METHOD',
-					],
-				],
+				'is_payment_error' => true,
+				'payload'          => $payload,
 			];
 		}
 
@@ -261,6 +373,13 @@ class PaymentHandler {
 		$order->add_order_note( sprintf( __( 'Google UCP payment authorized via %s. Transaction ID: %s', 'coalition-google-ucp' ), $adapter->get_id(), $charge_result['transaction_id'] ) );
 		$order->update_meta_data( '_cucp_session_id', $session['id'] );
 		$order->update_meta_data( '_cucp_payment_handler', $adapter->get_id() );
+		if ( $adapter instanceof SimulatedPaymentAdapter ) {
+			// TEST ONLY: no real charge happened. Make that obvious on the order.
+			$order->update_meta_data( '_cucp_simulated_payment', 'yes' );
+			$order->set_payment_method_title( 'Google Pay (UCP) - SIMULATED, NOT CHARGED' );
+			$order->add_order_note( __( 'SIMULATED PAYMENT: no card was charged (Google UCP sandbox mode).', 'coalition-google-ucp' ) );
+			$this->logger->warning( 'Simulated payment used (sandbox mode)', [ 'session_id' => $session['id'] ?? '' ] );
+		}
 		$order->save();
 
 		$this->logger->info( 'Order successfully completed via UCP', [
@@ -270,7 +389,7 @@ class PaymentHandler {
 		] );
 
 		return [
-			'is_decline'   => false,
+			'is_payment_error' => false,
 			'order_id'     => $order->get_id(),
 			'order_number' => $order->get_order_number(),
 			'order_url'    => $order->get_checkout_order_received_url(),

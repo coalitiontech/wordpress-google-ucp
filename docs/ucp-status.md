@@ -1,0 +1,243 @@
+# UCP Status Tracker: Coalition Google UCP
+
+Audit date: 2026-12-18 · Plugin v1.0.0 (commit `2a6f52c`) · Target UCP `2026-04-08`
+Audit only. No code was changed by the audit. Line numbers refer to the files as audited.
+
+**Scope (updated 2026-12-18):** Google UCP only (Gemini / AI Mode via Merchant Center). Catalog, AP2, MCP, A2A, identity linking, loyalty and cart are **Out of scope**: remove them from the profile and settings, do not build. The existing `cucp` prefix and `includes/` layout are kept; AGENTS.md and UCP_AUDIT_PROMPT.md were updated to match. Google's profile and checkout guides list identity linking as an optional extension and cart as a separate capability; neither is required for checkout.
+
+Status values: Done · Partial · Missing · Wrong · Blocked · Out of scope
+
+Spec pages actually opened for this audit (fetched 2026-12-18):
+ucp.dev/llms-full.txt, ucp.dev/2026-04-08/specification/{overview,checkout-rest,signatures},
+developers.google.com/merchant/ucp/{latest-updates, guides/overview/error-codes,
+guides/overview/authentication, guides/overview/order-lifecycle,
+implementation/2026-04-08/native-checkout-api}, support.google.com/merchants/answer/17251586.
+NOT verified: `ucp.dev/latest/...` returned an empty page (moved or unavailable), so the
+2026-04-08 vs 2026-08-25 diff is not checked. Fulfillment, discount, cart, catalog, identity
+linking, AP2, MCP and the Merchant Center feed/SLO pages were not opened; rows that depend
+on them say "not verified".
+
+## 1. Summary (plain language)
+
+The plugin is a working prototype, not yet a UCP-compliant integration. It has the right
+building blocks: a custom session table, a discovery URL, a checkout flow, order creation
+through WooCommerce, order webhooks through Action Scheduler, and a basic admin page. But the
+data it sends and receives does not follow the 2026-04-08 spec. The discovery profile has the
+wrong shape, money is sent as decimals instead of whole minor units, errors use the wrong
+format, and statuses do not match. The security layer Google requires (RFC 9421 signatures,
+ES256 keys, idempotency) is missing, and the order webhook goes to the wrong URL with a
+non-standard signature. Several items would let an agent change prices or reuse a session
+unsafely. There is no Merchant Center feed, no rate limiting, no CI, and no PHPUnit suite.
+A rough estimate is 35–45% of a Google-ready build. Most of what exists needs rework, not
+just additions.
+
+## 2. Status table
+
+| Area | Requirement | Status | Evidence (file:line) | Reference URL | Notes |
+|------|-------------|--------|----------------------|---------------|-------|
+| 1 Discovery | `/.well-known/ucp` served, public, JSON | Partial | includes/class-discovery.php:39,58-68,142-156 | https://ucp.dev/2026-04-08/specification/overview/ | Rewrite + URI fallback work. HTTPS not enforced here (only for REST, auth.php:28). README claims `/ucp/v1/discovery` REST route; it is not registered. |
+| 1 Discovery | Profile body shape (`ucp.version`, `services`, `capabilities` map, `payment_handlers` map, `signing_keys[]`) | Wrong | class-discovery.php:122-136 | https://ucp.dev/2026-04-08/specification/overview/ | Plugin emits flat `version`, `partner_id`, `capabilities` as string list, `service.base_url`, `keys`. Spec nests all under `ucp` and uses versioned objects with `spec`/`schema` URLs. Google will not parse it. |
+| 1 Discovery | Capability names (`dev.ucp.shopping.checkout`, `.fulfillment`, `.discount`) | Wrong | class-discovery.php:92-98 | same | Short names `checkout`, `order`, `cart`, `identity_linking` (last two are out of scope and must be removed). `fulfillment` is declared always but is a checkout extension, not core. `order` is declared with no endpoint. |
+| 1 Discovery | `payment_handlers` | Wrong | class-discovery.php:101-110 | https://developers.google.com/merchant/ucp/guides/overview/ucp-profile | Wrong structure (spec: map keyed by handler namespace with `id`, `version`, `available_instruments`, `config`). Hardcoded Stripe, networks, auth methods. |
+| 1 Discovery | `signing_keys` JWK published | Wrong | class-auth.php:143-163 | https://ucp.dev/2026-04-08/specification/signatures/ | Published under `keys.keys[]`, RSA/RS256. Spec baseline is EC P-256 / ES256 (or Ed25519), in `signing_keys[]`. |
+| 1 Discovery | `supported_versions` map + server-selects negotiation | Missing | none | https://ucp.dev/2026-04-08/specification/overview/ | Single free-text version setting (settings.php:60). No negotiation, no `UCP-Agent` version handling. |
+| 1 Discovery | Validates with ucp-schema | Missing | none | https://github.com/Universal-Commerce-Protocol/ucp-schema | Never run. It would fail today. |
+| 2 Checkout | Create / get / update / complete / cancel routes | Done | class-rest-api.php:54-106 | https://ucp.dev/2026-04-08/specification/checkout-rest/ | Paths and verbs match. Update accepts POST/PUT/PATCH (broader than spec PUT). |
+| 2 Checkout | Request shape `line_items[].item.id` | Wrong | class-session-manager.php:319 | same | Reads `item_id` or `id` at top level. Spec sends `{ "item": {"id": ..}, "quantity": n }`. Real agents' items are not found. |
+| 2 Checkout | Status lifecycle | Wrong | class-session-manager.php:17-22,459-468 | same | Uses `ready_for_payment` and `error` (not in spec). Missing `requires_escalation`, `complete_in_progress`. |
+| 2 Checkout | Amounts in minor units, totals as typed array | Wrong | class-session-manager.php:366-379,475-482 | same | Floats in major units, flat `totals` object. Spec: integer minor units, `totals: [{type, amount}]`. Sample: `"price": 2500`. |
+| 2 Checkout | RFC 3339 dates | Partial | class-session-manager.php:67-70 | same | DB uses `current_time('mysql')` (site-local, not RFC 3339). `expires_at` is built with gmdate but compared with the local time in DB. No `expires_at` is returned in the payload. |
+| 2 Checkout | Business errors: HTTP 200 + `messages[]` with Google codes | Wrong | class-session-manager.php:75,351-362; class-rest-api.php:118,187 | https://developers.google.com/merchant/ucp/guides/overview/error-codes | Out of stock, invalid item, empty cart return 400 WP_Error (`cucp_out_of_stock`). Google requires 200 + `messages[]` with `out_of_stock`, `item_unavailable`, etc. No `messages[]` anywhere. |
+| 2 Checkout | Payment decline / failure response | Done | class-payment-handler.php (build_payment_error_payload, decline branch) | https://developers.google.com/merchant/ucp/guides/overview/error-codes | Fixed 2026-12-18: HTTP 200 + `ucp.status=error` + `messages[]`; `payment_declined` (recoverable) for declines, `payment_failed` (unrecoverable) for technical failures / no gateway. Path `$.payment.instruments[0]`. Rest of the checkout payload still to be rewritten (rank 8). |
+| 2 Checkout | Idempotency on POST/PUT | Missing | none | https://ucp.dev/2026-04-08/specification/checkout-rest/ | Header is never read. Double POST /complete can double-charge (see Security S3). |
+| 2 Checkout | Update with bad line items | Wrong | class-session-manager.php:189-194 | same | Resolve errors are silently ignored; stale items kept, success returned. |
+| 2 Checkout | Buyer / `ucp` envelope in responses | Missing | class-rest-api.php:126,144 | same | No `ucp:{version,status}` object, no `buyer`, no `links` (legal is a custom `legal` key). |
+| 3 Fulfillment | Shipping options, zip-only estimates | Partial | class-session-manager.php:495-583 | https://ucp.dev/2026-04-08/specification/fulfillment/ | Uses WC zones, but only the first-matching zone's static `cost`. Ignores package/weight/cart-based rates, free-shipping minimums, shipping classes, tax on shipping. Falls back to **free "Standard Shipping"** when no zone matches (lines 564-572). Not the spec's fulfillment extension shape (not verified in detail). |
+| 3 Discount | Promo codes | Partial | class-session-manager.php:403-417 | https://ucp.dev/2026-04-08/specification/discount/ | Hand-rolled math; ignores min spend, usage limits, per-user limits, product/category restrictions, free shipping, exclusions. `is_valid()` is called on a coupon with no cart context. No spec-shaped discount response or error codes (`discount_code_invalid`...). |
+| 3 Cart | Cart capability + transfer | Out of scope | settings.php:67 only a toggle | https://developers.google.com/merchant/ucp/guides/overview/cart-overview | Remove the `enable_cart` toggle and the `cart` entry from the profile (discovery.php:93-95, settings.php:67,248, activator.php:108). Currently advertises a capability that is not implemented. |
+| 3 Catalog | Search/lookup | Out of scope | none | https://ucp.dev | Not declared; keep it out. |
+| 3 Order | Signed order webhooks | Wrong | class-order-webhooks.php:325-350 | https://developers.google.com/merchant/ucp/guides/overview/order-lifecycle | Wrong URL (`sandbox.google.com` / `commerce.googleapis.com`; Google documents `shoppingdataintegration.googleapis.com/v1/webhooks/partners/{PARTNER_ID}/events/order?key=API_KEY`). Custom `X-UCP-Signature`; spec needs RFC 9421 (`Content-Digest`, `UCP-Agent`, `Signature-Input`, `Signature`) plus `Webhook-Id` and `Webhook-Timestamp`. |
+| 3 Order | Webhook event/payload shapes | Partial | class-order-webhooks.php:215-247 | same | Events are plausible but custom; payload not checked against the order schema. `woocommerce_order_status_disputed` is not a core WC hook; `cucp_order_returned/disputed` have no emitter. |
+| 3 Order | Webhook retries | Partial | class-order-webhooks.php:382-399 | same | Backoff on 5xx/timeout OK, max 5 hard-coded. 4xx not retried (correct). `attempts` column defaults to 1 but insert passes 0. Failed-after-max is never flagged. |
+| 3 Order | `ORDER_CREATED` fires on `processing` only | Partial | class-order-webhooks.php:31 | same | Digital/virtual orders go straight to `completed`, skipping creation; `on-hold` orders never announce. |
+| 3 Identity | OAuth 2.0 identity linking | Out of scope | class-discovery.php:96 (toggle only) | https://developers.google.com/merchant/ucp/guides/overview/identity-linking | Remove the `enable_identity` toggle and profile entry (discovery.php:96-98, settings.php:68,252). Note: Google lists OAuth 2.0 as its *recommended API auth method* (Authentication guide); that is request auth (Security row), separate from the identity-linking capability. |
+| 3 Loyalty | Loyalty | Out of scope | none | https://developers.google.com/merchant/ucp/guides/overview/loyalty | Optional. |
+| 3 AP2 | AP2 mandate | Out of scope | none | https://www.rfc-editor.org/rfc/rfc8785 | Optional; not declared. |
+| 3 MCP | MCP / A2A transport | Out of scope | none | https://developers.google.com/merchant/ucp/guides/overview/mcp-transport | REST only. |
+| 4 WC mapping | Simple vs variable; concrete variation IDs | Partial | class-session-manager.php:318-348 | https://developer.woocommerce.com/docs/ | Accepts any ID incl. variable *parents* (no variation attributes, price may be a range). No variation check, no `variant_option`. Custom-meta lookup uses `WP_Query` (variations may not be found with `post_status=publish`). |
+| 4 WC mapping | Sessions in custom table | Done | class-activator.php:42-57; session-manager.php:89-101 | same | Good. |
+| 4 WC mapping | Tax from WC engine | Wrong | class-session-manager.php:447-454,509-521 | same | Sums `find_rates` % and applies to (subtotal+shipping). Ignores tax classes, compound/shipping-tax flags, price-includes-tax. Cached by `(int)$subtotal`, so different carts with the same rounded subtotal reuse the same rate/shipping options. |
+| 4 WC mapping | Shipping from WC engine | Partial | class-session-manager.php:524-561 | same | See Fulfillment row. |
+| 4 WC mapping | Stock validation on create/update/complete | Partial | class-session-manager.php:358-364 | same | Only `is_in_stock()` at resolve time. Quantity vs stock/backorders/limit-per-order not checked; nothing at complete. |
+| 4 WC mapping | **Price recalculated from WC, never from agent** | Partial | class-session-manager.php:366; payment-handler.php:299-304 | same | Unit price from WC at resolve, good. But the order is built with `subtotal/total` from the stored payload, and `calculate_totals()` then runs on top. Totals charged come from stored session (OK), but stored prices are stale: no re-price at complete. `wc_get_price_to_display` returns tax-inclusive/exclusive per store setting, mixing tax modes. |
+| 4 WC mapping | Orders via `wc_create_order()`, session ID in meta | Done | class-payment-handler.php:288,262-263,363 | same | HPOS-safe CRUD. Created *before* payment, left as `failed` on decline (clutter). Session ID saved with `_cucp_` meta. |
+| 4 WC mapping | HPOS declared and tested | Partial | coalition-google-ucp.php:33-38 | same | Declared. Not tested. Diagnostics (diagnostics.php:227) uses `get_edit_post_link` for order links, wrong under HPOS. |
+| 4 WC mapping | Charge via gateway API | Wrong | class-payment-handler.php (StripePaymentAdapter) | https://developers.google.com/merchant/ucp/guides/overview/native-checkout | Still calls the legacy Stripe `charges` API with `source` = Google Pay token (needs PaymentIntents / PaymentMethod, 3DS): rank 10. The always-succeeding mock fallback is **removed** (see S2). |
+| 4 WC mapping | Coupon / email / guest defaults | Partial | class-payment-handler.php:329 | same | Missing buyer email becomes `guest@ucp.google.com`. Order completes without a real contact. |
+| 5 Security | RFC 9421 verify inbound (ES256), Content-Digest | Missing | none | https://ucp.dev/2026-04-08/specification/signatures/ | No signature verification at all. |
+| 5 Security | Sign outbound responses/webhooks | Wrong | class-auth.php:171-192; webhooks.php:336-343 | same | RS256 over body, custom header. Spec: ES256/EdDSA, RFC 9421, `alg` not in Signature-Input. |
+| 5 Security | `UCP-Agent` parsing, platform profile fetch, key cache/rotation | Missing | none | same | Not read. |
+| 5 Security | Idempotency/replay protection | Missing | none | https://ucp.dev/2026-04-08/specification/checkout-rest/ | Nothing stored. No timestamp/nonce check. |
+| 5 Security | Auth: API key (`X-API-Key`), OAuth bearer, mTLS | Partial | class-auth.php:41-85 | https://developers.google.com/merchant/ucp/guides/overview/authentication | Only `Authorization: Bearer <static key>`. Google's API-key method sends `X-API-Key`, so it is rejected 401. OAuth only via a filter. No mTLS. |
+| 5 Security | Never trust agent prices/totals/stock | Partial | see Woo mapping | n/a | Agent never supplies prices; see WC rows. |
+| 5 Security | Admin hardening (caps, nonces, sanitize, escape) | Partial | settings.php:44-50,92 | https://developer.wordpress.org/apis/security/ | Caps + nonces present. Several gaps: see Security findings S5-S9. |
+| 5 Security | Secrets at rest | Wrong | class-auth.php:134; settings.php:215 | same | Private key and API key plain in `wp_options`. API key printed in the HTML. |
+| 5 Security | No PII in logs | Partial | class-logger.php:52-65 | same | No masking layer. Current log calls carry IDs only, but webhook table stores full payloads and `response_body` unredacted. No retention. |
+| 5 Security | Rate limiting; WAF notes | Missing | none | https://developers.google.com/merchant/ucp/guides/overview/network-and-waf | None, and no docs. |
+| 5 Security | PCI scope | Partial | class-payment-handler.php | same | Raw card not handled (token only). Tokens are not logged. Good. Sandbox mock accepts anything. |
+| 6 Merchant Center | Supplementary feed (generator, URL, schedule) | Missing | none; settings.php:306 "Feed" tab is ID mapping only | https://developers.google.com/merchant/ucp/guides/overview/merchant-center | No feed generator at all. |
+| 6 Merchant Center | `native_commerce(checkout_eligibility)`, `merchant_item_id`, `consumer_notice`, `variant_option` | Missing | none | https://support.google.com/merchants/answer/17251586 | Attribute confirmed on Google's help page (`native_commerce` group with `checkout_eligibility` boolean). Others not opened. |
+| 6 Merchant Center | ID mapping (feed ID to checkout ID) | Partial | class-session-manager.php:312-348; settings.php:334-351 | same | Setting exists: id / sku / meta key. Nothing verifies that the IDs match what the existing Google feed plugin emits. |
+| 6 Merchant Center | Per-product / category eligibility | Missing | none | same | Every in-stock product is purchasable; subscriptions, bookings, etc. are not excluded. |
+| 6 Merchant Center | SLOs (p95 create ≤4 s, update ≤5 s, complete ≤10 s) | Not measured | none | same | No timing, no metrics. Tax/shipping cached 10 min via transient. |
+| 7 Testing | PHPUnit / WP_UnitTestCase | Missing | tests/test-local-ucp.php | https://make.wordpress.org/cli/handbook/misc/plugin-unit-tests/ | Only a standalone mock script that re-defines WP functions; not run by this audit. No `composer.json`, no phpcs, no phpstan. Its docblock points to a different plugin path. |
+| 7 Testing | ucp-schema in CI; conformance suite | Missing | none | https://github.com/Universal-Commerce-Protocol/conformance | Not run. Result: 0 of N (cannot pass until profile shape is fixed). |
+| 7 Testing | Logging and monitoring | Partial | class-logger.php | n/a | WC logger only; no viewer for it, no alerting. |
+| 8 Admin | Menu under WooCommerce, caps | Done | settings.php:31-38 | https://developer.wordpress.org/plugins/settings/settings-api/ | |
+| 8 Admin | Settings API / one option group per tab | Wrong | settings.php:44-89,313-331 | same | Custom `$_POST` handling, one option array for everything. Not the Settings API. 3 tabs vs 11 in AGENTS.md. |
+| 8 Admin | Sanitize / validate / help text with reference links | Partial | settings.php:53-71 | same | Sanitizing present; no validation of `environment`, `ucp_version`, `product_id_mapping` (any string accepted). No reference links. |
+| 8 Admin | Feed tab re-posts secrets as hidden fields | Wrong | settings.php:315-330 | same | API key echoed in plain HTML in a hidden input; a stale value on the Feed tab can overwrite changes. |
+| 8 Admin | Cache invalidation on save | Missing | settings.php:87 | same | Rate/tax transients (`cucp_rate_*`) never cleared on settings or WC changes. |
+| 8 Admin | Export/import, uninstall cleanup, multisite | Missing | none | same | No `uninstall.php`. No import/export. |
+| 8 Admin | i18n | Partial | all | https://developer.wordpress.org/plugins/internationalization/ | Text domain used; `Domain Path: /languages` declared, folder absent; a few inline JS strings are not translated (settings.php:216-218). `load_plugin_textdomain` never called. |
+| 8 Admin | Dashboard tabs per AGENTS.md | Partial | settings.php:135-145 | AGENTS.md | Present: General, Feed (mapping only), Diagnostics. Missing: Overview, Capabilities (checkout/fulfillment/discount/order only), Products, Checkout, Payments, Security, Webhooks, MC feed, Tools. |
+| 4 WC mapping | Unknown `handler_id` falls back to Stripe | Partial | class-payment-handler.php (resolve_adapter) | https://developers.google.com/merchant/ucp/guides/overview/native-checkout | Deferred. An unknown or unsupported handler silently uses Stripe. Should return `payment_ineligible`. Fix in the payment-handler rework (rank 10). |
+| 8 Admin | Settings save handler resets keys missing from POST | Wrong | admin/class-settings.php (handle_form_actions) | https://developer.wordpress.org/plugins/settings/settings-api/ | Fragile. The handler rebuilds *every* key from `$_POST`, so any form that omits a field silently resets it to its default (checkboxes become `no`). The Feed tab works around it with hidden inputs, and `sandbox_mode` had to be added there too. Fix in the settings rework (rank 14): per-tab option groups via the Settings API. |
+| 7 Testing | Baseline test run (before the mock fix) | Partial | tests/test-local-ucp.php | n/a | 2 of 5 passed: tests 1-3 (RSA keypair, RS256 signing, discovery) failed. Cause is the environment, not the plugin: Windows CLI PHP's OpenSSL cannot find `openssl.cnf`, so `openssl_pkey_new()` returns false. With `OPENSSL_CONF=/e/wamp64_main/bin/apache/apache2.4.71/conf/openssl.cnf` all pass. Tests 1-3 test behaviour that will be replaced (RSA/RS256 to ES256, profile shape), so fix the env first. |
+| 3 Order | Webhooks for simulated orders | Partial | class-order-webhooks.php:55-58 | https://developers.google.com/merchant/ucp/guides/overview/order-lifecycle | Unchanged by decision. Orders from the simulated adapter carry `_cucp_session_id`, so they still count as UCP orders and webhooks are sent to Google for fake orders. Decide in the webhook rework (rank 11): skip when `_cucp_simulated_payment` = yes. |
+| Hygiene | Naming and layout vs AGENTS.md | Done | all | AGENTS.md | `cucp` prefix and `includes/` + `admin/` layout kept; AGENTS.md now matches. Remaining: no Composer dev tooling, header minimums (WP 6.4, WC 8.5) differ from AGENTS.md (WP 6.5, WC 9.0), `Requires Plugins` header absent, `languages/` folder absent. |
+
+## 3. Bugs and spec violations (most severe first)
+
+1. **B1. Discovery profile is not UCP** (class-discovery.php:122-136). No platform can parse the profile, so nothing else will be called.
+2. **B2. Mock payment always succeeds: FIXED 2026-12-18.** The mock is removed from the Stripe adapter. With no gateway, `/complete` returns HTTP 200 + `payment_failed`, and no order is created. A simulated adapter runs only when the `sandbox_mode` setting is on, the environment is not Production, and no real gateway is available (see section 10).
+3. **B3. Money is floats in major units** (session-manager.php:366-482, payment-handler.php:226). Spec requires integer minor units. Rounding errors plus wrong totals on the wire.
+4. **B4. Line-item request shape** (session-manager.php:319). `item.id` is never read, so real agent calls return "Product not found" (400).
+5. **B5. Business errors return HTTP 4xx and no `messages[]`** (rest-api, session-manager). Violates Google's error-code guide and risks marking the endpoint unhealthy.
+6. **B6. Order webhook endpoint and signature are wrong** (order-webhooks.php:325-343). Events will never be accepted by Google.
+7. **B7. Stale or mixed prices.** Prices captured at session create (price-to-display, tax-mode-dependent) are charged at complete with no re-check (session-manager.php:366, payment-handler.php:226,299). A price/stock change between create and complete is ignored.
+8. **B8. Tax and shipping calculation**: summed rates, no tax classes, cache key rounds subtotal and ignores items (session-manager.php:500). Wrong amounts and cross-cart leakage.
+9. **B9. Free fallback shipping** when no zone matches (session-manager.php:564-572). Ships anywhere for free, including countries the store does not serve.
+10. **B10. Cart / identity linking advertised but not implemented** (discovery.php:93-98). Resolution: remove (out of scope).
+11. **B11. Session expiry mixes timezones** (session-manager.php:67,70,132): `current_time('mysql')` is local, `expires_at` is UTC and compared with `strtotime()` + `time()`. Early or late expiry on non-UTC sites.
+12. **B12. Update silently ignores invalid line items** (session-manager.php:189-194).
+13. **B13. Declined payment leaves orphan `failed` orders and the session stays reusable** (payment-handler.php:242). `complete` creates a fresh order on every retry.
+14. **B14. `cancel_session` cannot find an order** to cancel: `order_id` is only added after completion and completed sessions are rejected (session-manager.php:266-280), so the stock-release code is dead.
+15. **B15. HPOS order links in admin** use `get_edit_post_link` (diagnostics.php:227).
+16. **B16. Webhook `attempts` default/insert mismatch; retry button always sends `attempt=1`** (order-webhooks.php:275; diagnostics.php:48).
+17. **B17. `PUT` and `POST` share the update route**; README documents PATCH, code accepts all three.
+18. **B18. Test script header and usage path** point to `coalition-google-ucp/` and Homebrew PHP; folder is `wordpress-google-ucp`. Nothing under `tests/` is wired to a runner.
+
+## 4. Security findings (ranked)
+
+| # | Severity | Finding | Evidence |
+|---|----------|---------|----------|
+| S1 | Critical | **No request signature verification.** Authentication is one static shared token; nobody checks RFC 9421 signatures, Content-Digest or `UCP-Agent`. No replay protection. | class-auth.php:41-85 |
+| S2 | Critical | **Mock charge path marked orders paid: FIXED 2026-12-18.** See section 10. | class-payment-handler.php |
+| S3 | High | **No idempotency or locking on `/complete`.** Concurrent or repeated calls each create an order and charge; the "already completed" check is a read-then-write race. | class-rest-api.php:181-205 |
+| S4 | High | **Private signing key stored plain in `wp_options` with autoload on.** Loaded into memory on every request and included in DB dumps/backups; also exposed via any option-read bug. | class-auth.php:134 |
+| S5 | High | **API key rendered in page HTML** (password input `value=`, plus hidden inputs on the Feed tab), so it ends up in browser autofill and can be copied by anything with DOM access. Stored plain. No rotation record. | settings.php:215,318 |
+| S6 | High | **API key issued at activation and compared as the only secret; no rate limit** on failed attempts. Brute force is only bounded by network. | class-auth.php:72; class-activator.php:104 |
+| S7 | Medium | **Static CSRF-like exposure in retry link**: `check_admin_referer( 'cucp_retry_' . $_GET[..] )` uses unsanitized input in the nonce action (diagnostics.php:44). Low impact, but it should be sanitized first. | class-diagnostics.php:44 |
+| S8 | Medium | **Settings page saves on any `admin_init` request carrying the POST field** and re-posts secrets as hidden inputs; no whitelist validation of `environment` (any string) which also decides whether HTTPS is enforced. | settings.php:50-71 |
+| S9 | Medium | **HTTPS is enforced only when `environment` = production, and only for REST.** Discovery and sandbox accept HTTP; default environment is sandbox (activator:101), so a fresh install accepts HTTP bearer tokens. | class-auth.php:24-33 |
+| S10 | Medium | **Session IDs/PII.** Full payload (addresses, email) stored in `payload` with 24 h TTL; no purge cron for expired sessions; webhook logs hold full payloads and responses forever. | class-activator.php:42; webhooks.php:276 |
+| S11 | Medium | **Webhook target host is filterable** (`cucp_order_webhook_url`) while the request carries a signed body; acceptable if filtered by trusted code, but there is no allow-list. | class-order-webhooks.php:328 |
+| S12 | Low | **`Access-Control-Allow-Origin: *` and public cache on discovery** is fine for a public profile, but the profile also exposes `partner_id` and the Google Pay merchant ID. | class-discovery.php:89,149 |
+| S13 | Low | **No uninstall cleanup of keys/tables/options.** | none |
+| S14 | Low | **Error messages leak internals** (`$e->getMessage()` returned to the caller). | class-payment-handler.php:369 |
+
+SQL: all queries use `$wpdb->prepare()` or `$wpdb->insert/update`; no `eval`. Positive findings.
+
+## 5. Remaining work: re-ranked for Google launch (Google UCP only)
+
+Order is by launch risk: money safety first, then what Google needs to call you at all, then completeness. One item at a time, only when asked.
+
+**Phase 1: must-have for Google launch (about 4–6 weeks)**
+
+| Rank | Item | Effort |
+|------|------|--------|
+| 1 | ~~Remove the mock-payment path~~ **Done 2026-12-18** (S2/B2) | done |
+| 2 | Test tooling: Composer dev deps, PHPUnit (WP_UnitTestCase), PHPCS, PHPStan; port the standalone script | 2 d |
+| 3 | Request auth per Google: `X-API-Key` and OAuth 2.0 bearer, constant-time compare, rate limiting on failures, secrets out of the HTML | 2–3 d |
+| 4 | EC P-256 (ES256) signing key, JWK in `signing_keys[]`, key stored encrypted or in a wp-config constant (not autoloaded), rotation | 2–3 d |
+| 5 | Inbound RFC 9421 verification (Content-Digest, `UCP-Agent`, profile fetch + key cache) with a configurable enforcement level | 4–5 d |
+| 6 | Idempotency table + replay window; per-session lock on `/complete` (S3) | 2 d |
+| 7 | Profile to the 2026-04-08 shape (`ucp.version`, `services`, capabilities map: checkout/fulfillment/discount, `payment_handlers` incl. Google Pay, `signing_keys`); remove cart/identity; ucp-schema validation | 3 d |
+| 8 | Checkout payload rewrite: `item.id`, minor units, `totals[]`, spec statuses, `messages[]` with Google codes, HTTP 200 for business errors, `ucp` envelope | 4–5 d |
+| 9 | Price, tax, shipping, coupons via WooCommerce engines; stock at create/update/complete; re-price at complete; no free fallback shipping | 5–6 d |
+| 10 | Real Google Pay token handling with the store's gateway (Stripe PaymentIntents or other chosen PSP) | 3–4 d |
+| 11 | Order webhooks: Google endpoint, RFC 9421 signing, `Webhook-Id`/`Webhook-Timestamp`, retry/timeouts as settings | 2–3 d |
+| 12 | Variation handling + product eligibility (type/category/product) | 2–3 d |
+| 13 | Merchant Center supplementary feed (`native_commerce`, scheduled, protected URL) | 4–5 d |
+| 14 | Admin restructure to the AGENTS.md tabs on the Settings API; remove out-of-scope toggles | 4–5 d |
+| 15 | Log PII masking, retention cron, uninstall cleanup | 1–2 d |
+| 16 | Conformance + SLO run on staging, fixes | 3–4 d |
+
+**Phase 2: nice to have:** settings export/import, multisite, health/analytics dashboard, tax-inclusive edge cases.
+
+Dropped from the earlier plan (out of scope): cart, identity linking, loyalty, catalog, MCP/A2A, AP2, plugin restructure/rename.
+
+## 6. Open questions
+
+1. Which existing Google feed plugin is on the store, and what ID format does it emit (product ID, SKU, `woocommerce_gpf_`-style, variation IDs)? Required before the feed and the ID mapping can be finished.
+2. Which Google auth method will you use, API key (`X-API-Key`) or OAuth 2.0 (Google recommends OAuth)? Decides Phase 1 item 4.
+3. Which PSP is the real target (Stripe, PayPal, others)? Google Pay handler config in the profile depends on it.
+4. Are subscription, bookable or personalised products sold? They must be marked ineligible.
+5. 2026-04-08 vs 2026-08-25: not compared (latest page unavailable at audit time). Google's updates page mentions a grocery guide for 2026-08-25 and mandatory `Webhook-Id`/`Webhook-Timestamp` headers on the order webhook since June 2026. Re-check the schema diff before coding.
+6. Spec still moving: Google's updates page shows changes in each month of 2026 (promo codes, risk signals, loyalty, webhook ack/retry rules). Pin the version and re-audit before launch.
+
+## 7. Sample supplementary feed rows
+
+The plugin has no feed yet. These are *proposed* rows for the supplementary data source. Product IDs are placeholders: they must equal the IDs in the primary feed (open question 1). Only `native_commerce` was confirmed against Google's help page; `merchant_item_id`, `variant_option`, `consumer_notice` and the exact column names were **not** verified and must be checked against the attribute spec before use.
+
+| id | native_commerce[checkout_eligibility] | merchant_item_id | variant_option | consumer_notice | Product | Check |
+|----|----|----|----|----|----|----|
+| 101 | TRUE | | | | Simple product, in stock | OK once `id` matches primary feed. |
+| 202-red-M | TRUE | 202-red-M | color:Red; size:M | | Variation of a variable product | Needs the variation ID (not parent 202) in `id`; only needed `merchant_item_id` if the checkout ID differs from the feed ID. |
+| 202 | FALSE | | | | Variable parent | Parent is not buyable; set FALSE or omit (plugin currently accepts it, B-row "Simple vs variable"). |
+| 303 | FALSE | | | | Subscription product | Ineligible; omit or FALSE. |
+| 404 | TRUE | | | notice_type=prop_65; notice_message=... | Product requiring a California Prop 65 notice | Message escaped for CSV/XML. |
+
+## 8. Settings map: hardcoded values that should be settings
+
+| Hardcoded value | Where | Target tab | Suggested setting |
+|---|---|---|---|
+| Capabilities always on: checkout/fulfillment/order | discovery.php:92 | Capabilities | Toggles for checkout, fulfillment, discount, order only (remove cart/identity toggles) |
+| Payment handler (Stripe, networks, auth methods, `google_pay`) | discovery.php:101-110 | Payments | Handler list, gateway mapping, networks |
+| Stripe as default adapter and fallback | payment-handler.php:156,216 | Payments | Selected gateway; no silent fallback |
+| Mock/sandbox payment mode | payment-handler.php:109 | Payments / Tools | "Test mode only" switch, off in production |
+| Session TTL default 24 (limit 1–72) | session-manager.php:27; settings.php:64 | Checkout | TTL minutes |
+| Shipping fallback "Standard Shipping", 0.00, "3-5 business days" | session-manager.php:564 | Checkout | Disable fallback or set cost/text |
+| Rate cache 600 s | session-manager.php:580 | General | Cache TTLs |
+| Discovery cache `max-age=3600` | discovery.php:148 | General | Profile TTL |
+| Webhook hosts / path | webhooks.php:327-331 | Webhooks | Endpoint URL, API key |
+| Webhook timeout 10 s, max attempts 5, backoff 30 s | webhooks.php:15,345,386 | Webhooks | Timeout, retries, base delay |
+| Event subscriptions (all events always on) | webhooks.php:31-43 | Webhooks | Per-event toggles |
+| Allowed countries/currencies | session-manager.php:496-498 default `US` | Checkout | Allowed lists |
+| Order status on completion (WC default) | payment-handler.php:260 | Checkout | Status mapping |
+| Guest email `guest@ucp.google.com` | payment-handler.php:329 | Checkout | Require real email |
+| `unit_price` rounding to 2 dp | session-manager.php:374 | derived | Use currency decimals |
+| Rate limits, idempotency retention, IP allow-list | none | Security | New settings |
+| Signature enforcement level, allowed platform profiles | none | Security | New settings |
+| Log level / retention / PII masking | logger.php:41 (debug only) | Logs | Level, retention, masking |
+| Feed URL/format/schedule | none | Merchant Center feed | New settings |
+| Statement descriptor `substr(blogname,0,22)` | payment-handler.php:60 | Payments | Descriptor |
+
+Proposed final structure (option names keep the `cucp_` prefix): the AGENTS.md tabs (Overview · General · Capabilities · Products & eligibility · Checkout · Payments · Security · Webhooks · Merchant Center feed · Logs & debugging · Tools). One option group per tab (`cucp_general`, `cucp_checkout`, ...) registered through the Settings API, each field with `sanitize_callback`, a default, and help text linking to its reference.
+
+## 9. Next step
+
+Rank 2 of the re-ranked plan: test tooling (Composer dev deps, PHPUnit, PHPCS, PHPStan). Ask before starting. Rank 3 (request auth) is the other candidate.
+
+## 10. Change log
+
+### 2026-12-18: mock-payment path removed (S2 / B2)
+
+- `StripePaymentAdapter` no longer simulates anything; with no Stripe classes it reports `gateway_unavailable` (non-decline). New `is_available()` on `PaymentAdapterInterface` (breaking for third-party adapters, acceptable pre-release).
+- New `SimulatedPaymentAdapter` (test only). It is not registered, so an agent cannot select it with `handler_id`.
+- `PaymentHandler` resolves the adapter **before** creating an order: real adapter if available; simulated only if `sandbox_mode` = yes and environment is not production; otherwise `payment_failed` (HTTP 200, `messages[]`, unrecoverable) and no order is created. The reason goes to the log (no token, no PII); the response text is generic.
+- Declines now return `messages[]` with `payment_declined` (recoverable) instead of the custom `error{}` object. REST layer checks `is_payment_error`.
+- Setting `sandbox_mode` (default `no`; absent counts as off), General tab checkbox with help text; blocked in Production (save forces it off with an error; the runtime check ignores it; a red notice and a Diagnostics failure show). While on in a non-production environment: a persistent warning notice on every admin screen for users with `manage_woocommerce`, plus a Diagnostics warning row. Simulated orders get meta `_cucp_simulated_payment`, an order note, and the payment title "Google Pay (UCP) - SIMULATED, NOT CHARGED".
+- Tests (tests/test-local-ucp.php): TEST 5 rewritten; TESTS 6-13 added (no gateway, key absent, `handler_id` "simulated", sandbox on, sandbox + production, decline token, real gateway wins, technical failure). Result: 13 of 13 with `OPENSSL_CONF` set; 10 of 13 without it (tests 1-3, environment issue above). Putting the old mock behaviour back makes tests 6, 7, 8 and 10 fail.
+- Not changed: REST route behavior beyond the payment-error check, the unknown-handler fallback (deferred), webhooks for simulated orders (deferred).

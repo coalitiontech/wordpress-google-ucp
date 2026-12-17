@@ -57,7 +57,7 @@ spl_autoload_register( function( $class ) {
 	$file_name = 'class-' . $kebab . '.php';
 
 	// Co-located interface and adapter classes within class-payment-handler.php.
-	if ( in_array( $raw_class, [ 'PaymentAdapterInterface', 'StripePaymentAdapter' ], true ) ) {
+	if ( in_array( $raw_class, [ 'PaymentAdapterInterface', 'StripePaymentAdapter', 'SimulatedPaymentAdapter' ], true ) ) {
 		$file_name = 'class-payment-handler.php';
 	}
 

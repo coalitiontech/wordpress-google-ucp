@@ -10,6 +10,7 @@ namespace Coalition\GoogleUCP\Admin;
 use Coalition\GoogleUCP\Discovery;
 use Coalition\GoogleUCP\Auth;
 use Coalition\GoogleUCP\OrderWebhooks;
+use Coalition\GoogleUCP\PaymentHandler;
 
 defined( 'ABSPATH' ) || exit;
 
@@ -183,6 +184,28 @@ class Diagnostics {
 			'status'  => $stripe_active ? 'ok' : 'warning',
 			'message' => $stripe_active ? __( 'WooCommerce Stripe plugin detected.', 'coalition-google-ucp' ) : __( 'Stripe gateway not detected; sandbox simulation fallback will be used.', 'coalition-google-ucp' ),
 		];
+
+		// 6. Sandbox mode (simulated payments).
+		$sandbox_flag = ( $settings['sandbox_mode'] ?? 'no' ) === 'yes';
+		if ( $sandbox_flag && $is_production ) {
+			$checks[] = [
+				'label'   => __( 'Sandbox mode', 'coalition-google-ucp' ),
+				'status'  => 'fail',
+				'message' => __( 'Sandbox mode is on but the environment is Production; simulated payments are blocked. Turn it off.', 'coalition-google-ucp' ),
+			];
+		} elseif ( PaymentHandler::is_sandbox_mode_active() ) {
+			$checks[] = [
+				'label'   => __( 'Sandbox mode', 'coalition-google-ucp' ),
+				'status'  => 'warning',
+				'message' => __( 'ON: when no real gateway is available, payments are simulated and orders are marked paid without charging. Test only.', 'coalition-google-ucp' ),
+			];
+		} else {
+			$checks[] = [
+				'label'   => __( 'Sandbox mode', 'coalition-google-ucp' ),
+				'status'  => 'ok',
+				'message' => __( 'Off: /complete fails with payment_failed if no real gateway is available.', 'coalition-google-ucp' ),
+			];
+		}
 
 		return $checks;
 	}

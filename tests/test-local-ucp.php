@@ -123,6 +123,45 @@ if ( ! class_exists( 'WC_Shipping_Zones' ) ) {
 	}
 }
 
+function do_action( $tag, ...$args ) {}
+function is_wp_error( $thing ) {
+	return false;
+}
+function sanitize_email( $str ) {
+	return trim( (string) $str );
+}
+
+// Test double for a WooCommerce order: records what the plugin does to it.
+$GLOBALS['orders_created'] = 0;
+$GLOBALS['last_order']     = null;
+class FakeWcOrder extends WC_Order {
+	public array $meta  = [];
+	public array $notes = [];
+	public string $status = 'pending';
+	public string $payment_title = '';
+	public string $transaction_id = '';
+	public function get_id() { return 777; }
+	public function set_address( $a, $type = 'billing' ) {}
+	public function set_currency( $c ) {}
+	public function calculate_totals() {}
+	public function set_payment_method( $m ) {}
+	public function set_payment_method_title( $t ) { $this->payment_title = $t; }
+	public function update_meta_data( $k, $v ) { $this->meta[ $k ] = $v; }
+	public function save() {}
+	public function update_status( $s, $note = '' ) { $this->status = $s; }
+	public function payment_complete( $tx = '' ) { $this->status = 'processing'; $this->transaction_id = $tx; }
+	public function add_order_note( $n ) { $this->notes[] = $n; }
+	public function get_checkout_order_received_url() { return 'https://example.local/order-received/777/'; }
+}
+function wc_create_order() {
+	$GLOBALS['orders_created']++;
+	$GLOBALS['last_order'] = new FakeWcOrder();
+	return $GLOBALS['last_order'];
+}
+
+// Logger that records instead of writing to the PHP error log.
+// (Defined after the real Logger is loaded below.)
+
 // Load plugin components.
 require_once dirname( __DIR__ ) . '/includes/class-logger.php';
 require_once dirname( __DIR__ ) . '/includes/class-auth.php';
@@ -134,6 +173,71 @@ use Coalition\GoogleUCP\Auth;
 use Coalition\GoogleUCP\Discovery;
 use Coalition\GoogleUCP\SessionManager;
 use Coalition\GoogleUCP\StripePaymentAdapter;
+use Coalition\GoogleUCP\SimulatedPaymentAdapter;
+use Coalition\GoogleUCP\PaymentHandler;
+use Coalition\GoogleUCP\PaymentAdapterInterface;
+
+class QuietLogger extends Coalition\GoogleUCP\Logger {
+	public array $entries = [];
+	public function log( string $level, string $message, array $context = [] ): void {
+		$this->entries[] = [ $level, $message, $context ];
+	}
+}
+
+/** Real-gateway stand-in: available and always succeeds. */
+class FakeRealAdapter implements PaymentAdapterInterface {
+	public int $charges = 0;
+	public function get_id(): string { return 'stripe'; }
+	public function is_available(): bool { return true; }
+	public function charge( string $token, float $amount, string $currency, \WC_Order $order, array $extra_params = [] ): array {
+		$this->charges++;
+		return [ 'success' => true, 'transaction_id' => 'ch_real_1', 'error_code' => '', 'error_message' => '', 'is_decline' => false ];
+	}
+}
+
+/** Gateway that is available but fails technically (no bank decision). */
+class FakeBrokenAdapter extends FakeRealAdapter {
+	public function charge( string $token, float $amount, string $currency, \WC_Order $order, array $extra_params = [] ): array {
+		return [ 'success' => false, 'transaction_id' => '', 'error_code' => 'timeout', 'error_message' => 'gateway timeout', 'is_decline' => false ];
+	}
+}
+
+function set_ucp_settings( array $overrides ): void {
+	$base = $GLOBALS['mock_options']['cucp_settings'];
+	unset( $base['sandbox_mode'] );
+	$GLOBALS['mock_options']['cucp_settings'] = array_merge( $base, $overrides );
+}
+
+function sample_session( string $handler = 'stripe', string $token = 'tok_ok' ): array {
+	return [
+		'id'         => 'sess-1',
+		'line_items' => [],
+		'currency'   => 'USD',
+		'totals'     => [ 'grand_total' => 50.00 ],
+		'payment'    => [ 'instruments' => [ [ 'handler_id' => $handler, 'credential' => [ 'token' => $token ] ] ] ],
+	];
+}
+
+/** Run /complete logic against a fresh handler; returns [ result, order-count ]. */
+function complete_with( ?PaymentAdapterInterface $adapter, array $session, ?QuietLogger &$logger = null ): array {
+	$GLOBALS['orders_created'] = 0;
+	$GLOBALS['last_order']     = null;
+	$logger  = new QuietLogger();
+	$handler = new PaymentHandler( $logger );
+	if ( $adapter ) {
+		$handler->register_adapter( $adapter );
+	}
+	$result = $handler->process_payment_and_create_order( $session, [] );
+	return [ $result, $GLOBALS['orders_created'] ];
+}
+
+function is_payment_failed_payload( array $r ): bool {
+	return ! empty( $r['is_payment_error'] )
+		&& 'error' === ( $r['payload']['ucp']['status'] ?? '' )
+		&& 'payment_failed' === ( $r['payload']['messages'][0]['code'] ?? '' )
+		&& 'unrecoverable' === ( $r['payload']['messages'][0]['severity'] ?? '' )
+		&& 'error' === ( $r['payload']['messages'][0]['type'] ?? '' );
+}
 
 echo "\n" . str_repeat( '=', 65 ) . "\n";
 echo "   COALITION GOOGLE UCP — LOCAL OFFLINE VERIFICATION RUNNER\n";
@@ -243,20 +347,110 @@ run_test( 'Session State Machine & Totals Logic', function() {
 } );
 
 // ---------------------------------------------------------
-// TEST 5: Payment Soft Decline Behavior (HTTP 200 payload)
+// TEST 5: Stripe adapter never simulates a charge
 // ---------------------------------------------------------
-run_test( 'Payment Soft-Decline Error Structure', function() {
+run_test( 'Stripe adapter: no gateway => unavailable, no mock', function() {
 	$adapter = new StripePaymentAdapter();
+	$result  = $adapter->charge( 'tok_ok', 50.00, 'USD', new \WC_Order() );
+	$declined_token = $adapter->charge( 'tok_chargeDeclined', 50.00, 'USD', new \WC_Order() );
 
-	// Mock WC_Order instance.
-	$mock_order = new \WC_Order();
+	return false === $adapter->is_available()
+		&& false === $result['success'] && false === $result['is_decline'] && 'gateway_unavailable' === $result['error_code']
+		&& '' === $result['transaction_id']
+		&& 'gateway_unavailable' === $declined_token['error_code'];
+} );
 
-	// Charge with decline simulation token.
-	$result = $adapter->charge( 'tok_chargeDeclined', 50.00, 'USD', $mock_order );
+// ---------------------------------------------------------
+// TEST 6: No gateway + sandbox mode OFF => payment_failed, no order
+// ---------------------------------------------------------
+run_test( 'No gateway, sandbox off => 200 payment_failed, no order', function() {
+	set_ucp_settings( [ 'environment' => 'sandbox', 'sandbox_mode' => 'no' ] );
+	[ $r, $orders ] = complete_with( null, sample_session(), $logger );
+	$logged_error = ! empty( array_filter( $logger->entries, fn( $e ) => 'error' === $e[0] ) );
+	$no_token_leak = ! str_contains( wp_json_encode( $logger->entries ), 'tok_ok' );
+	return is_payment_failed_payload( $r ) && 0 === $orders && $logged_error && $no_token_leak
+		&& ! isset( $r['order_id'] );
+} );
 
-	return ( false === $result['success'] ) &&
-	       ( true === $result['is_decline'] ) &&
-	       ( 'card_declined' === $result['error_code'] );
+// ---------------------------------------------------------
+// TEST 7: Setting missing entirely (old installs) behaves as OFF
+// ---------------------------------------------------------
+run_test( 'sandbox_mode key absent => treated as off', function() {
+	set_ucp_settings( [ 'environment' => 'sandbox' ] );
+	[ $r, $orders ] = complete_with( null, sample_session() );
+	return is_payment_failed_payload( $r ) && 0 === $orders && false === PaymentHandler::is_sandbox_mode_active();
+} );
+
+// ---------------------------------------------------------
+// TEST 8: Agent cannot pick the simulated adapter via handler_id
+// ---------------------------------------------------------
+run_test( 'handler_id "simulated" is not selectable', function() {
+	set_ucp_settings( [ 'environment' => 'sandbox', 'sandbox_mode' => 'no' ] );
+	[ $r, $orders ] = complete_with( null, sample_session( 'simulated' ) );
+	return is_payment_failed_payload( $r ) && 0 === $orders;
+} );
+
+// ---------------------------------------------------------
+// TEST 9: Sandbox mode ON (sandbox env), no gateway => simulated success, flagged
+// ---------------------------------------------------------
+run_test( 'Sandbox on + no gateway => simulated, order flagged', function() {
+	set_ucp_settings( [ 'environment' => 'sandbox', 'sandbox_mode' => 'yes' ] );
+	[ $r, $orders ] = complete_with( null, sample_session(), $logger );
+	$o = $GLOBALS['last_order'];
+	return empty( $r['is_payment_error'] ) && 1 === $orders && 777 === $r['order_id']
+		&& 'yes' === ( $o->meta['_cucp_simulated_payment'] ?? '' )
+		&& 'simulated' === ( $o->meta['_cucp_payment_handler'] ?? '' )
+		&& str_starts_with( $o->transaction_id, 'cucp_sim_' )
+		&& str_contains( $o->payment_title, 'SIMULATED' )
+		&& ! empty( array_filter( $o->notes, fn( $n ) => str_contains( $n, 'SIMULATED PAYMENT' ) ) )
+		&& ! empty( array_filter( $logger->entries, fn( $e ) => 'warning' === $e[0] ) );
+} );
+
+// ---------------------------------------------------------
+// TEST 10: Sandbox mode ON but Production => blocked
+// ---------------------------------------------------------
+run_test( 'Sandbox on + Production => blocked, payment_failed', function() {
+	set_ucp_settings( [ 'environment' => 'production', 'sandbox_mode' => 'yes' ] );
+	[ $r, $orders ] = complete_with( null, sample_session() );
+	return false === PaymentHandler::is_sandbox_mode_active() && is_payment_failed_payload( $r ) && 0 === $orders;
+} );
+
+// ---------------------------------------------------------
+// TEST 11: Simulated decline token => payment_declined (recoverable), HTTP-200 shape
+// ---------------------------------------------------------
+run_test( 'Sandbox decline token => payment_declined messages[]', function() {
+	set_ucp_settings( [ 'environment' => 'sandbox', 'sandbox_mode' => 'yes' ] );
+	[ $r, $orders ] = complete_with( null, sample_session( 'stripe', 'tok_chargeDeclined' ) );
+	$m = $r['payload']['messages'][0] ?? [];
+	return ! empty( $r['is_payment_error'] )
+		&& 'error' === ( $r['payload']['ucp']['status'] ?? '' )
+		&& 'payment_declined' === ( $m['code'] ?? '' ) && 'recoverable' === ( $m['severity'] ?? '' )
+		&& '$.payment.instruments[0]' === ( $m['path'] ?? '' )
+		&& ! isset( $r['payload']['error'] )
+		&& 'failed' === $GLOBALS['last_order']->status;
+} );
+
+// ---------------------------------------------------------
+// TEST 12: A real, available gateway is always used (even with sandbox mode on)
+// ---------------------------------------------------------
+run_test( 'Real gateway available => used, not simulated', function() {
+	set_ucp_settings( [ 'environment' => 'sandbox', 'sandbox_mode' => 'yes' ] );
+	$real = new FakeRealAdapter();
+	[ $r, $orders ] = complete_with( $real, sample_session() );
+	$o = $GLOBALS['last_order'];
+	return empty( $r['is_payment_error'] ) && 1 === $real->charges && 1 === $orders
+		&& 'ch_real_1' === $o->transaction_id
+		&& ! isset( $o->meta['_cucp_simulated_payment'] )
+		&& 'stripe' === ( $o->meta['_cucp_payment_handler'] ?? '' );
+} );
+
+// ---------------------------------------------------------
+// TEST 13: Gateway technical failure (no bank decision) => payment_failed
+// ---------------------------------------------------------
+run_test( 'Gateway technical failure => payment_failed (not decline)', function() {
+	set_ucp_settings( [ 'environment' => 'sandbox', 'sandbox_mode' => 'no' ] );
+	[ $r, ] = complete_with( new FakeBrokenAdapter(), sample_session() );
+	return is_payment_failed_payload( $r ) && ! str_contains( wp_json_encode( $r ), 'gateway timeout' );
 } );
 
 // ---------------------------------------------------------

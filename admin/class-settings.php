@@ -8,6 +8,7 @@
 namespace Coalition\GoogleUCP\Admin;
 
 use Coalition\GoogleUCP\Auth;
+use Coalition\GoogleUCP\PaymentHandler;
 
 defined( 'ABSPATH' ) || exit;
 
@@ -22,6 +23,38 @@ class Settings {
 	public function __construct() {
 		add_action( 'admin_menu', [ $this, 'register_admin_menu' ], 99 );
 		add_action( 'admin_init', [ $this, 'handle_form_actions' ] );
+		add_action( 'admin_notices', [ $this, 'render_sandbox_notice' ] );
+	}
+
+	/**
+	 * Persistent warning on every admin screen while simulated payments are on.
+	 */
+	public function render_sandbox_notice(): void {
+		if ( ! current_user_can( 'manage_woocommerce' ) ) {
+			return;
+		}
+
+		$settings = get_option( self::OPTION_NAME, [] );
+		if ( empty( $settings['sandbox_mode'] ) || 'yes' !== $settings['sandbox_mode'] ) {
+			return;
+		}
+
+		if ( 'production' === ( $settings['environment'] ?? 'sandbox' ) ) {
+			?>
+			<div class="notice notice-error">
+				<p><strong><?php esc_html_e( 'Google UCP: simulated payments are blocked.', 'coalition-google-ucp' ); ?></strong>
+				<?php esc_html_e( 'Sandbox mode is switched on but the environment is Production, so it is ignored. Turn sandbox mode off.', 'coalition-google-ucp' ); ?></p>
+			</div>
+			<?php
+			return;
+		}
+
+		?>
+		<div class="notice notice-warning">
+			<p><strong><?php esc_html_e( 'Google UCP sandbox mode is ON.', 'coalition-google-ucp' ); ?></strong>
+			<?php esc_html_e( 'When no real payment gateway is available, checkouts are simulated: no card is charged, but orders are marked as paid. For testing only. Turn it off before going live.', 'coalition-google-ucp' ); ?></p>
+		</div>
+		<?php
 	}
 
 	/**
@@ -69,7 +102,14 @@ class Settings {
 				'privacy_policy_url'  => $privacy_url,
 				'terms_of_service_url'=> $terms_url,
 				'debug_logging'       => ! empty( $_POST['debug_logging'] ) ? 'yes' : 'no',
+				'sandbox_mode'        => ! empty( $_POST['sandbox_mode'] ) ? 'yes' : 'no',
 			];
+
+			// Simulated payments are never allowed in production.
+			if ( 'production' === $environment && 'yes' === $sanitized['sandbox_mode'] ) {
+				$sanitized['sandbox_mode'] = 'no';
+				add_settings_error( 'cucp_messages', 'cucp_sandbox_blocked', __( 'Sandbox mode (simulated payments) cannot be enabled in Production. It was turned off.', 'coalition-google-ucp' ), 'error' );
+			}
 
 			// Production pre-flight validation warnings.
 			if ( 'production' === $environment ) {
@@ -173,6 +213,7 @@ class Settings {
 		$privacy_url       = $settings['privacy_policy_url'] ?? get_privacy_policy_url();
 		$terms_url         = $settings['terms_of_service_url'] ?? wc_get_page_permalink( 'terms' );
 		$debug_logging     = ( $settings['debug_logging'] ?? 'yes' ) === 'yes';
+		$sandbox_mode      = ( $settings['sandbox_mode'] ?? 'no' ) === 'yes';
 
 		$keys_info = get_option( Auth::KEYS_OPTION, [] );
 		$kid = $keys_info['kid'] ?? __( 'None', 'coalition-google-ucp' );
@@ -271,6 +312,17 @@ class Settings {
 				</tr>
 
 				<tr>
+					<th scope="row"><?php esc_html_e( 'Sandbox mode', 'coalition-google-ucp' ); ?></th>
+					<td>
+						<label for="sandbox_mode">
+							<input name="sandbox_mode" type="checkbox" id="sandbox_mode" value="1" <?php checked( $sandbox_mode ); ?> />
+							<?php esc_html_e( 'Simulate payments when no real gateway is available (TEST ONLY)', 'coalition-google-ucp' ); ?>
+						</label>
+						<p class="description"><?php esc_html_e( 'Off by default. When on and no payment gateway (e.g. Stripe) is available, /complete skips the charge and marks the order as paid without taking money. When off, /complete returns a UCP payment_failed error instead. Not allowed in Production; the environment above must be Sandbox. A real gateway is always used when available.', 'coalition-google-ucp' ); ?></p>
+					</td>
+				</tr>
+
+				<tr>
 					<th scope="row"><?php esc_html_e( 'Logging', 'coalition-google-ucp' ); ?></th>
 					<td>
 						<label for="debug_logging">
@@ -327,6 +379,9 @@ class Settings {
 			<?php endif; ?>
 			<?php if ( ! empty( $settings['debug_logging'] ) && 'yes' === $settings['debug_logging'] ) : ?>
 				<input type="hidden" name="debug_logging" value="1" />
+			<?php endif; ?>
+			<?php if ( ! empty( $settings['sandbox_mode'] ) && 'yes' === $settings['sandbox_mode'] ) : ?>
+				<input type="hidden" name="sandbox_mode" value="1" />
 			<?php endif; ?>
 
 			<table class="form-table" role="presentation">

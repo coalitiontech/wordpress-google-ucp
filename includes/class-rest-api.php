@@ -194,9 +194,8 @@ class RestApi {
 			return $completion_result;
 		}
 
-		// Check if payment was declined (Soft Decline per Section 4).
-		// When declined, PaymentHandler returns a structured error payload with HTTP 200.
-		if ( ! empty( $completion_result['is_decline'] ) ) {
+		// Payment declined or failed: Google requires HTTP 200 + messages[] for payment errors.
+		if ( ! empty( $completion_result['is_payment_error'] ) ) {
 			return new \WP_REST_Response( $completion_result['payload'], 200 );
 		}
 
