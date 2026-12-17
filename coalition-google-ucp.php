@@ -139,6 +139,9 @@ final class Plugin {
 			return;
 		}
 
+		// One-time upgrade: plain-text API key in cucp_settings becomes a hash in cucp_security.
+		Secrets::maybe_migrate();
+
 		$this->logger          = new Logger();
 		$this->auth            = new Auth();
 		$this->discovery       = new Discovery( $this->auth );

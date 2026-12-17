@@ -33,9 +33,17 @@ class Auth {
 	}
 
 	/**
-	 * Validate REST API Bearer token for UCP endpoints.
+	 * Authenticate a UCP REST request (permission_callback).
 	 *
-	 * @param \WP_REST_Request $request
+	 * Google's API-key method: the platform sends the shared secret in the X-API-Key header.
+	 * The key is compared in constant time against a stored hash (Secrets). The old
+	 * "Authorization: Bearer <api key>" form is no longer accepted.
+	 * https://developers.google.com/merchant/ucp/guides/overview/authentication
+	 *
+	 * Deferred (post-launch, see docs/ucp-status.md): OAuth 2.0 bearer tokens, RFC 9421 request
+	 * signatures, failed-auth rate limiting.
+	 *
+	 * @param \WP_REST_Request $request Request.
 	 * @return true|\WP_Error
 	 */
 	public function validate_rest_request( \WP_REST_Request $request ) {
@@ -48,37 +56,30 @@ class Auth {
 			);
 		}
 
-		$auth_header = $request->get_header( 'authorization' );
-		if ( empty( $auth_header ) ) {
+		if ( ! Secrets::has_api_key() ) {
+			// Fail closed: with no key configured nobody can call the endpoints.
 			return new \WP_Error(
 				'cucp_unauthorized',
-				__( 'Missing Authorization header with Bearer token.', 'coalition-google-ucp' ),
+				__( 'UCP API key is not configured on this store.', 'coalition-google-ucp' ),
 				[ 'status' => 401 ]
 			);
 		}
 
-		if ( ! preg_match( '/Bearer\s+(.*)$/i', $auth_header, $matches ) ) {
+		$api_key = trim( (string) $request->get_header( 'x_api_key' ) );
+		if ( '' === $api_key ) {
 			return new \WP_Error(
-				'cucp_malformed_auth',
-				__( 'Malformed Authorization header. Format: Bearer <token>', 'coalition-google-ucp' ),
+				'cucp_unauthorized',
+				__( 'Missing X-API-Key header.', 'coalition-google-ucp' ),
 				[ 'status' => 401 ]
 			);
 		}
 
-		$token = trim( $matches[1] );
-		$settings = get_option( 'cucp_settings', [] );
-		$configured_key = $settings['api_key'] ?? '';
-
-		if ( empty( $configured_key ) || ! hash_equals( (string) $configured_key, $token ) ) {
-			// Allow OAuth 2.0 or custom token validation hook.
-			$is_valid = apply_filters( 'cucp_validate_bearer_token', false, $token, $request );
-			if ( ! $is_valid ) {
-				return new \WP_Error(
-					'cucp_invalid_token',
-					__( 'Invalid or expired Bearer token.', 'coalition-google-ucp' ),
-					[ 'status' => 401 ]
-				);
-			}
+		if ( ! Secrets::verify_api_key( $api_key ) ) {
+			return new \WP_Error(
+				'cucp_unauthorized',
+				__( 'Invalid API key.', 'coalition-google-ucp' ),
+				[ 'status' => 401 ]
+			);
 		}
 
 		return true;

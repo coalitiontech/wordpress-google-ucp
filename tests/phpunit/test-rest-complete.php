@@ -3,7 +3,7 @@
  * REST-level tests for POST /ucp/v1/checkout-sessions/{id}/complete.
  *
  * Requests go through the real REST server: route registration, the permission_callback (Bearer
- * key), the controller, PaymentHandler and a real checkout-session row.
+ * X-API-Key), the controller, PaymentHandler and a real checkout-session row.
  *
  * Google requires payment errors as HTTP 200 + messages[] (never 4xx/5xx).
  * https://developers.google.com/merchant/ucp/guides/overview/error-codes
@@ -129,7 +129,7 @@ class Test_Rest_Complete extends Cucp_Test_Case {
 		$this->assertSame( 'ch_real_1', wc_get_order( (int) $data['order_id'] )->get_transaction_id() );
 	}
 
-	public function test_missing_authorization_is_a_protocol_error_401(): void {
+	public function test_missing_api_key_is_a_protocol_error_401(): void {
 		$session = $this->create_ready_session();
 
 		$response = $this->rest( 'POST', $this->complete_route( $session['id'] ), [], null );
@@ -137,7 +137,7 @@ class Test_Rest_Complete extends Cucp_Test_Case {
 		$this->assertSame( 401, $response->get_status(), 'Auth failures are protocol errors (4xx), not business errors.' );
 	}
 
-	public function test_wrong_bearer_key_is_401(): void {
+	public function test_wrong_api_key_is_401(): void {
 		$session = $this->create_ready_session();
 
 		$response = $this->rest( 'POST', $this->complete_route( $session['id'] ), [], 'not-the-key' );

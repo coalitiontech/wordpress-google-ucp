@@ -12,3 +12,7 @@ define( 'CUCP_PLUGIN_FILE', '' );
 define( 'CUCP_PLUGIN_DIR', '' );
 define( 'CUCP_PLUGIN_URL', '' );
 define( 'CUCP_PLUGIN_BASENAME', '' );
+
+// Optional wp-config.php constants: code checks defined(); listed in dynamicConstantNames.
+define( 'CUCP_ENCRYPTION_KEY', '' );
+define( 'CUCP_API_KEY', '' );

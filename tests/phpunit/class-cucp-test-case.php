@@ -17,6 +17,7 @@ abstract class Cucp_Test_Case extends WP_UnitTestCase {
 		parent::set_up();
 
 		$this->set_settings( [] );
+		\Coalition\GoogleUCP\Secrets::set_api_key( self::API_KEY );
 
 		// Never make a real outbound HTTP request (e.g. order webhooks) from a test.
 		add_filter(
@@ -55,7 +56,6 @@ abstract class Cucp_Test_Case extends WP_UnitTestCase {
 					'environment'          => 'sandbox',
 					'ucp_version'          => '2026-04-08',
 					'partner_id'           => 'test_partner_123',
-					'api_key'              => self::API_KEY,
 					'gpay_merchant_id'     => 'test_gpay_merchant_789',
 					'product_id_mapping'   => 'id',
 					'enable_cart'          => 'no',
@@ -150,14 +150,14 @@ abstract class Cucp_Test_Case extends WP_UnitTestCase {
 	 * @param string      $method  HTTP method.
 	 * @param string      $route   Route, e.g. /ucp/v1/checkout-sessions/{id}/complete.
 	 * @param array       $body    JSON body.
-	 * @param string|null $api_key Bearer token, or null for no Authorization header.
+	 * @param string|null $api_key API key (X-API-Key header), or null for no key.
 	 * @return WP_REST_Response
 	 */
 	protected function rest( string $method, string $route, array $body = [], ?string $api_key = self::API_KEY ): WP_REST_Response {
 		$request = new WP_REST_Request( $method, $route );
 		$request->set_header( 'content-type', 'application/json' );
 		if ( null !== $api_key ) {
-			$request->set_header( 'authorization', 'Bearer ' . $api_key );
+			$request->set_header( 'x-api-key', $api_key );
 		}
 		$request->set_body( wp_json_encode( $body ) );
 		return rest_get_server()->dispatch( $request );

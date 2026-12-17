@@ -9,6 +9,7 @@ namespace Coalition\GoogleUCP\Admin;
 
 use Coalition\GoogleUCP\Auth;
 use Coalition\GoogleUCP\PaymentHandler;
+use Coalition\GoogleUCP\Secrets;
 
 defined( 'ABSPATH' ) || exit;
 
@@ -16,6 +17,13 @@ class Settings {
 
 	public const MENU_SLUG = 'cucp-settings';
 	public const OPTION_NAME = 'cucp_settings';
+
+	/**
+	 * A newly generated API key, shown once on this request only. Never stored in plain text.
+	 *
+	 * @var string
+	 */
+	private string $new_api_key = '';
 
 	/**
 	 * Constructor.
@@ -92,7 +100,6 @@ class Settings {
 				'environment'         => $environment,
 				'ucp_version'         => sanitize_text_field( wp_unslash( $_POST['ucp_version'] ?? '2026-04-08' ) ),
 				'partner_id'          => $partner_id,
-				'api_key'             => sanitize_text_field( wp_unslash( $_POST['api_key'] ?? '' ) ),
 				'gpay_merchant_id'    => sanitize_text_field( wp_unslash( $_POST['gpay_merchant_id'] ?? '' ) ),
 				'session_ttl_hours'   => max( 1, min( 72, absint( $_POST['session_ttl_hours'] ?? 24 ) ) ),
 				'product_id_mapping'  => sanitize_text_field( wp_unslash( $_POST['product_id_mapping'] ?? 'id' ) ),
@@ -128,12 +135,14 @@ class Settings {
 			add_settings_error( 'cucp_messages', 'cucp_saved', __( 'Google UCP settings updated successfully.', 'coalition-google-ucp' ), 'updated' );
 		}
 
-		// Handle Generate API Key.
-		if ( isset( $_POST['cucp_generate_api_key'] ) && check_admin_referer( 'cucp_settings_action', 'cucp_settings_nonce' ) ) {
-			$current = get_option( self::OPTION_NAME, [] );
-			$current['api_key'] = wp_generate_password( 32, false );
-			update_option( self::OPTION_NAME, $current );
-			add_settings_error( 'cucp_messages', 'cucp_key_generated', __( 'New UCP Bearer API Key generated successfully.', 'coalition-google-ucp' ), 'updated' );
+		// Handle Generate / Rotate API Key (Security tab). The key is shown once, then only its hash is kept.
+		if ( isset( $_POST['cucp_generate_api_key'] ) && check_admin_referer( 'cucp_security_action', 'cucp_security_nonce' ) ) {
+			if ( Secrets::api_key_from_constant() ) {
+				add_settings_error( 'cucp_messages', 'cucp_key_constant', __( 'The API key is defined in wp-config.php (CUCP_API_KEY). Change it there.', 'coalition-google-ucp' ), 'error' );
+			} else {
+				$this->new_api_key = Secrets::rotate_api_key();
+				add_settings_error( 'cucp_messages', 'cucp_key_generated', __( 'New API key generated. Copy it now: it will not be shown again. The previous key stops working immediately.', 'coalition-google-ucp' ), 'updated' );
+			}
 		}
 
 		// Handle Key Rotation.
@@ -179,6 +188,9 @@ class Settings {
 				<a href="<?php echo esc_url( admin_url( 'admin.php?page=' . self::MENU_SLUG . '&tab=feed' ) ); ?>" class="nav-tab <?php echo 'feed' === $active_tab ? 'nav-tab-active' : ''; ?>">
 					<?php esc_html_e( 'Feed & Product Mapping', 'coalition-google-ucp' ); ?>
 				</a>
+				<a href="<?php echo esc_url( admin_url( 'admin.php?page=' . self::MENU_SLUG . '&tab=security' ) ); ?>" class="nav-tab <?php echo 'security' === $active_tab ? 'nav-tab-active' : ''; ?>">
+					<?php esc_html_e( 'Security', 'coalition-google-ucp' ); ?>
+				</a>
 				<a href="<?php echo esc_url( admin_url( 'admin.php?page=' . self::MENU_SLUG . '&tab=diagnostics' ) ); ?>" class="nav-tab <?php echo 'diagnostics' === $active_tab ? 'nav-tab-active' : ''; ?>">
 					<?php esc_html_e( 'Diagnostics & Logs', 'coalition-google-ucp' ); ?>
 				</a>
@@ -188,6 +200,8 @@ class Settings {
 				<?php
 				if ( 'feed' === $active_tab ) {
 					$this->render_feed_tab( $settings );
+				} elseif ( 'security' === $active_tab ) {
+					$this->render_security_tab();
 				} elseif ( 'diagnostics' === $active_tab ) {
 					do_action( 'cucp_render_diagnostics_tab' );
 				} else {
@@ -206,7 +220,6 @@ class Settings {
 		$environment       = $settings['environment'] ?? 'sandbox';
 		$ucp_version       = $settings['ucp_version'] ?? '2026-04-08';
 		$partner_id        = $settings['partner_id'] ?? '';
-		$api_key           = $settings['api_key'] ?? '';
 		$gpay_merchant_id  = $settings['gpay_merchant_id'] ?? '';
 		$enable_cart       = ( $settings['enable_cart'] ?? 'no' ) === 'yes';
 		$enable_identity   = ( $settings['enable_identity'] ?? 'no' ) === 'yes';
@@ -246,19 +259,6 @@ class Settings {
 					<td>
 						<input name="partner_id" type="text" id="partner_id" value="<?php echo esc_attr( $partner_id ); ?>" class="regular-text" placeholder="e.g. 123456789" />
 						<p class="description"><?php esc_html_e( 'Your Google Merchant Center Account ID.', 'coalition-google-ucp' ); ?></p>
-					</td>
-				</tr>
-
-				<tr>
-					<th scope="row"><label for="api_key"><?php esc_html_e( 'UCP Bearer API Key', 'coalition-google-ucp' ); ?></label></th>
-					<td>
-						<div style="display: flex; align-items: center; gap: 8px; max-width: 600px;">
-							<input name="api_key" type="password" id="api_key" value="<?php echo esc_attr( $api_key ); ?>" class="large-text" autocomplete="off" />
-							<button type="button" class="button" onclick="var f = document.getElementById('api_key'); f.type = f.type === 'password' ? 'text' : 'password'; this.textContent = f.type === 'password' ? 'Show' : 'Hide';">Show</button>
-							<button type="button" class="button" onclick="navigator.clipboard.writeText(document.getElementById('api_key').value); alert('API Key copied to clipboard!');">Copy</button>
-							<button type="submit" name="cucp_generate_api_key" value="1" class="button button-secondary" onclick="return confirm('Generate a new Bearer API Key? You will need to update it in Google Merchant Center.');">Generate New</button>
-						</div>
-						<p class="description"><?php esc_html_e( 'Secret Bearer token verified against incoming Google Authorization headers.', 'coalition-google-ucp' ); ?></p>
 					</td>
 				</tr>
 
@@ -355,6 +355,80 @@ class Settings {
 	}
 
 	/**
+	 * Render Security tab: API key status and rotation. Secrets are never printed, except a new
+	 * key once, right after it is generated.
+	 */
+	private function render_security_tab(): void {
+		$from_constant = Secrets::api_key_from_constant();
+		$has_key       = Secrets::has_api_key();
+		$last4         = (string) Secrets::get( 'api_key_last4', '' );
+		$created       = (string) Secrets::get( 'api_key_created', '' );
+		?>
+		<?php if ( Secrets::key_changed() ) : ?>
+			<div class="notice notice-error inline"><p>
+				<?php esc_html_e( 'The encryption key changed (CUCP_ENCRYPTION_KEY or the WordPress salts). Stored secrets can no longer be read or verified: generate a new API key and update it in Google Merchant Center.', 'coalition-google-ucp' ); ?>
+			</p></div>
+		<?php endif; ?>
+
+		<h2><?php esc_html_e( 'API key (X-API-Key)', 'coalition-google-ucp' ); ?></h2>
+		<p class="description">
+			<?php esc_html_e( 'Google sends this shared secret in the X-API-Key header of every UCP request. Give it to Google in Merchant Center. Only a hash is stored, so the key cannot be shown again after it is generated.', 'coalition-google-ucp' ); ?>
+			<a href="https://developers.google.com/merchant/ucp/guides/overview/authentication" target="_blank" rel="noopener noreferrer"><?php esc_html_e( 'Google: authentication', 'coalition-google-ucp' ); ?></a>
+		</p>
+
+		<?php if ( '' !== $this->new_api_key ) : ?>
+			<div class="notice notice-warning inline" style="padding: 12px;">
+				<p><strong><?php esc_html_e( 'Your new API key (shown once):', 'coalition-google-ucp' ); ?></strong></p>
+				<input type="text" readonly class="large-text code" value="<?php echo esc_attr( $this->new_api_key ); ?>" onclick="this.select();" autocomplete="off" />
+			</div>
+		<?php endif; ?>
+
+		<table class="form-table" role="presentation">
+			<tr>
+				<th scope="row"><?php esc_html_e( 'Status', 'coalition-google-ucp' ); ?></th>
+				<td>
+					<?php if ( $from_constant ) : ?>
+						<?php esc_html_e( 'Defined in wp-config.php (CUCP_API_KEY).', 'coalition-google-ucp' ); ?>
+					<?php elseif ( $has_key ) : ?>
+						<?php
+						/* translators: 1: last 4 characters of the key, 2: creation date. */
+						printf( esc_html__( 'Configured: key ending in %1$s, created %2$s.', 'coalition-google-ucp' ), '<code>' . esc_html( $last4 ) . '</code>', esc_html( $created ) );
+						?>
+					<?php else : ?>
+						<strong style="color: #b32d2e;"><?php esc_html_e( 'Not set. All UCP requests are rejected until you generate a key.', 'coalition-google-ucp' ); ?></strong>
+					<?php endif; ?>
+				</td>
+			</tr>
+			<tr>
+				<th scope="row"><?php esc_html_e( 'Encryption key', 'coalition-google-ucp' ); ?></th>
+				<td>
+					<?php if ( Secrets::uses_dedicated_key() ) : ?>
+						<?php esc_html_e( 'CUCP_ENCRYPTION_KEY (wp-config.php).', 'coalition-google-ucp' ); ?>
+					<?php else : ?>
+						<?php esc_html_e( 'Derived from the WordPress salts. For a key you control, define CUCP_ENCRYPTION_KEY (at least 32 characters) in wp-config.php.', 'coalition-google-ucp' ); ?>
+					<?php endif; ?>
+				</td>
+			</tr>
+		</table>
+
+		<?php if ( ! $from_constant ) : ?>
+			<form method="post" action="<?php echo esc_url( admin_url( 'admin.php?page=' . self::MENU_SLUG . '&tab=security' ) ); ?>">
+				<?php wp_nonce_field( 'cucp_security_action', 'cucp_security_nonce' ); ?>
+				<?php
+				submit_button(
+					$has_key ? __( 'Rotate API key', 'coalition-google-ucp' ) : __( 'Generate API key', 'coalition-google-ucp' ),
+					'secondary',
+					'cucp_generate_api_key',
+					false,
+					[ 'onclick' => "return confirm('" . esc_js( __( 'Generate a new API key? The current key stops working immediately; update it in Google Merchant Center.', 'coalition-google-ucp' ) ) . "');" ]
+				);
+				?>
+			</form>
+		<?php endif; ?>
+		<?php
+	}
+
+	/**
 	 * Render Feed & Product Mapping tab.
 	 */
 	private function render_feed_tab( array $settings ): void {
@@ -367,7 +441,6 @@ class Settings {
 			<input type="hidden" name="environment" value="<?php echo esc_attr( $settings['environment'] ?? 'sandbox' ); ?>" />
 			<input type="hidden" name="ucp_version" value="<?php echo esc_attr( $settings['ucp_version'] ?? '2026-04-08' ); ?>" />
 			<input type="hidden" name="partner_id" value="<?php echo esc_attr( $settings['partner_id'] ?? '' ); ?>" />
-			<input type="hidden" name="api_key" value="<?php echo esc_attr( $settings['api_key'] ?? '' ); ?>" />
 			<input type="hidden" name="gpay_merchant_id" value="<?php echo esc_attr( $settings['gpay_merchant_id'] ?? '' ); ?>" />
 			<input type="hidden" name="privacy_policy_url" value="<?php echo esc_attr( $settings['privacy_policy_url'] ?? '' ); ?>" />
 			<input type="hidden" name="terms_of_service_url" value="<?php echo esc_attr( $settings['terms_of_service_url'] ?? '' ); ?>" />

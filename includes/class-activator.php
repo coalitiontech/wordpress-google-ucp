@@ -101,7 +101,6 @@ class Activator {
 				'environment'         => 'sandbox', // sandbox | production
 				'ucp_version'         => '2026-04-08',
 				'partner_id'          => '',
-				'api_key'             => wp_generate_password( 32, false ),
 				'gpay_merchant_id'    => '',
 				'product_id_mapping'  => 'id', // id | sku | custom_meta
 				'custom_meta_field'   => '',
