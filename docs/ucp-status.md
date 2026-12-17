@@ -253,9 +253,10 @@ Commands (run from the plugin folder; Composer dev tools only, no runtime depend
 | `composer lint` | PHPCS with WordPress-Extra + WordPress-Docs + PHPCompatibilityWP (PHP 8.2+, minimum WP 6.5) | exit 0: 0 errors, 139 warnings |
 | `composer analyse` | PHPStan level 5 with WordPress and WooCommerce stubs | exit 0: 19 errors in `phpstan-baseline.neon` |
 | `composer lint:fix` | `phpcbf` auto-fix. Rewrites files; review the diff. Not run. | n/a |
+| `composer test:coverage` | PHPUnit with Xdebug coverage; HTML report in `.phpunit.cache/coverage/` (git-ignored). No Composer timeout. | 289 s on PHP 8.4: 39.6% of lines (634/1601), 25% of methods. Admin and Activator 0%; PaymentHandler 85%; Auth 80%; SessionManager 57%; RestApi 64%; OrderWebhooks 34%. |
 
 **PHP versions.** Minimum is **PHP 8.2** (8.1 is end-of-life; raised 2026-12-18). Develop and test on **PHP 8.4**. Plan: raise the minimum to **PHP 8.3 in early 2027**.
-Results on PHP 8.4.28 (2026-12-18): tests, lint and PHPStan all pass unchanged; no deprecations, even with deprecations turned into failures; `openssl.cnf` is still found by the bootstrap (bare PHP 8.4 still needs it). With Xdebug in `develop` mode the runs are very slow (test 303 s, lint 256 s, analyse 40 s) against about 15 s for the tests with Xdebug off.
+Results on PHP 8.4.28 (2026-12-18): tests, lint and PHPStan all pass unchanged; no deprecations, even with deprecations turned into failures; `openssl.cnf` is still found by the bootstrap (bare PHP 8.4 still needs it). With Xdebug in `develop` mode the runs were very slow (test 303 s, lint 256 s, analyse 40 s). Since 2026-12-18 the Composer scripts set `XDEBUG_MODE=off` themselves, so `php.ini` can keep Xdebug on: test 36 s, lint 5 s, analyse 9 s (wall time incl. Composer). Only `composer test:coverage` turns Xdebug on (coverage mode). Composer 2.5.4 prints many "Deprecation Notice" lines on PHP 8.4 (from Composer itself, not the plugin); `composer self-update` fixes that.
 
 **Test environment.**
 - Test database `ucp_test` on the same MySQL server as the site (MySQL 9.7, port 3306). The site database `ucp` is never touched. The test config aborts unless the DB name ends in `_test`, because the WP test suite drops all tables.

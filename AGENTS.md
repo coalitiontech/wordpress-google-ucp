@@ -66,6 +66,7 @@ developers.google.com/merchant/ucp require it.
    - `composer test` (PHPUnit / WP_UnitTestCase; needs the `ucp_test` database, see Testing)
    - `composer lint` (PHPCS with WordPress Coding Standards)
    - `composer analyse` (PHPStan; new problems fail, old ones are in `phpstan-baseline.neon`)
+   - optional: `composer test:coverage` (needs Xdebug; the other scripts switch Xdebug off)
    - ucp-schema validation on the profile and responses
    - conformance suite against local/staging, if endpoints changed
 7. **Document:** update `docs/ucp-status.md` (status, file:line, reference),

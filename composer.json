@@ -29,13 +29,31 @@
 		}
 	},
 	"scripts": {
-		"test": "phpunit",
-		"lint": "phpcs",
-		"lint:fix": "phpcbf",
-		"analyse": "phpstan analyse --memory-limit=1G"
+		"test": [
+			"@putenv XDEBUG_MODE=off",
+			"phpunit"
+		],
+		"test:coverage": [
+			"Composer\\Config::disableProcessTimeout",
+			"@putenv XDEBUG_MODE=coverage",
+			"phpunit --coverage-text --coverage-html .phpunit.cache/coverage"
+		],
+		"lint": [
+			"@putenv XDEBUG_MODE=off",
+			"phpcs"
+		],
+		"lint:fix": [
+			"@putenv XDEBUG_MODE=off",
+			"phpcbf"
+		],
+		"analyse": [
+			"@putenv XDEBUG_MODE=off",
+			"phpstan analyse --memory-limit=1G"
+		]
 	},
 	"scripts-descriptions": {
-		"test": "Run the PHPUnit suite (WP_UnitTestCase; needs the ucp_test database).",
+		"test": "Run the PHPUnit suite (WP_UnitTestCase; needs the ucp_test database). Xdebug is switched off for speed.",
+		"test:coverage": "PHPUnit with code coverage (needs Xdebug; report in .phpunit.cache/coverage/index.html).",
 		"lint": "PHPCS with WordPress Coding Standards.",
 		"lint:fix": "Auto-fix PHPCS violations (rewrites files; review the diff).",
 		"analyse": "PHPStan static analysis."

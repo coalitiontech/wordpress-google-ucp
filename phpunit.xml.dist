@@ -14,4 +14,11 @@
 			<directory prefix="test-" suffix=".php">./tests/phpunit/</directory>
 		</testsuite>
 	</testsuites>
+	<coverage processUncoveredFiles="true">
+		<include>
+			<file>./coalition-google-ucp.php</file>
+			<directory suffix=".php">./includes</directory>
+			<directory suffix=".php">./admin</directory>
+		</include>
+	</coverage>
 </phpunit>

@@ -96,6 +96,7 @@ composer install
 composer test      # PHPUnit + WP_UnitTestCase (needs the ucp_test database, see AGENTS.md)
 composer lint      # PHPCS (WordPress Coding Standards)
 composer analyse   # PHPStan
+composer test:coverage   # coverage report (needs Xdebug)
 ```
 
 End-to-end checkout and payment processing should be verified
