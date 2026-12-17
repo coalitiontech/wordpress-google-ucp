@@ -104,8 +104,6 @@ class Activator {
 				'gpay_merchant_id'    => '',
 				'product_id_mapping'  => 'id', // id | sku | custom_meta
 				'custom_meta_field'   => '',
-				'enable_cart'         => 'no',
-				'enable_identity'     => 'no',
 				'privacy_policy_url'  => get_privacy_policy_url(),
 				'terms_of_service_url'=> '',
 				'debug_logging'       => 'yes',

@@ -12,9 +12,19 @@ defined( 'ABSPATH' ) || exit;
 class Auth {
 
 	/**
-	 * Option key for JWK key pairs.
+	 * Signing keys (EC P-256 / ES256). Private keys encrypted with Secrets. Never autoloaded.
 	 */
-	public const KEYS_OPTION = 'cucp_jwk_keys';
+	public const SIGNING_KEYS_OPTION = 'cucp_signing_keys';
+
+	/**
+	 * Legacy RSA key option (removed on upgrade).
+	 */
+	public const LEGACY_KEYS_OPTION = 'cucp_jwk_keys';
+
+	/**
+	 * Days a retired key stays published after rotation (UCP: at least 7).
+	 */
+	public const ROTATION_OVERLAP_DAYS = 7;
 
 	/**
 	 * Verify if HTTPS is enforced according to environment.
@@ -86,13 +96,30 @@ class Auth {
 	}
 
 	/**
-	 * Ensure RSA/JWK keys are generated and persisted.
+	 * Make sure an active, usable ES256 signing key exists.
+	 *
+	 * Also removes the legacy RSA key, and replaces the active key when its private part can no
+	 * longer be decrypted (encryption key or WordPress salts changed).
 	 */
 	public static function ensure_keys(): void {
-		$keys = get_option( self::KEYS_OPTION, [] );
-		if ( empty( $keys['private_key'] ) || empty( $keys['public_key'] ) ) {
-			self::generate_and_save_keypair();
+		if ( false !== get_option( self::LEGACY_KEYS_OPTION ) ) {
+			delete_option( self::LEGACY_KEYS_OPTION );
 		}
+
+		$store  = self::get_key_store();
+		$active = $store['active'] ?? '';
+		if ( '' !== $active && null !== self::get_private_pem( $active ) ) {
+			return;
+		}
+
+		if ( '' !== $active ) {
+			// Unusable key: unpublish it at once (nothing can be signed with it any more).
+			unset( $store['keys'][ $active ] );
+			$store['active'] = '';
+			self::save_key_store( $store );
+		}
+
+		self::generate_and_save_keypair();
 	}
 
 	/**
@@ -113,114 +140,250 @@ class Auth {
 	}
 
 	/**
-	 * Generate an RSA 2048 keypair and store it.
+	 * Generate a new EC P-256 (ES256) key pair and make it the active signing key.
 	 *
-	 * NOTE: RS256 is not what Google/UCP requires. The auth rework must switch to ES256
-	 * (EC P-256) and reuse openssl_options().
+	 * The previous active key is retired: it stays published for ROTATION_OVERLAP_DAYS so
+	 * platforms can still verify recent signatures, then it is removed.
+	 * https://ucp.dev/2026-04-08/specification/signatures/
 	 *
 	 * @return bool
 	 */
 	public static function generate_and_save_keypair(): bool {
-		$config = self::openssl_options( [
-			'digest_alg'       => 'sha256',
-			'private_key_bits' => 2048,
-			'private_key_type' => OPENSSL_KEYTYPE_RSA,
-		] );
-
-		$res = openssl_pkey_new( $config );
+		$res = openssl_pkey_new(
+			self::openssl_options(
+				[
+					'private_key_type' => OPENSSL_KEYTYPE_EC,
+					'curve_name'       => 'prime256v1',
+				]
+			)
+		);
 		if ( ! $res ) {
 			return false;
 		}
 
-		openssl_pkey_export( $res, $private_key, null, self::openssl_options() );
-		$key_details = openssl_pkey_get_details( $res );
-
-		if ( empty( $private_key ) || empty( $key_details['key'] ) ) {
+		$private_pem = '';
+		openssl_pkey_export( $res, $private_pem, null, self::openssl_options() );
+		$details = openssl_pkey_get_details( $res );
+		if ( '' === $private_pem || empty( $details['ec']['x'] ) || empty( $details['ec']['y'] ) ) {
 			return false;
 		}
 
-		$kid = 'cucp-' . substr( md5( $key_details['key'] ), 0, 12 );
+		$x   = self::base64url_encode( str_pad( $details['ec']['x'], 32, "\0", STR_PAD_LEFT ) );
+		$y   = self::base64url_encode( str_pad( $details['ec']['y'], 32, "\0", STR_PAD_LEFT ) );
+		$kid = self::jwk_thumbprint( $x, $y );
 
-		$keys_data = [
-			'kid'         => $kid,
-			'private_key' => $private_key,
-			'public_key'  => $key_details['key'],
-			'rsa_details' => [
-				'n' => self::base64url_encode( $key_details['rsa']['n'] ),
-				'e' => self::base64url_encode( $key_details['rsa']['e'] ),
+		$encrypted = Secrets::encrypt( $private_pem );
+		if ( '' === $encrypted ) {
+			return false;
+		}
+
+		$store = self::get_key_store();
+		$now   = time();
+		if ( ! empty( $store['active'] ) && isset( $store['keys'][ $store['active'] ] ) ) {
+			$store['keys'][ $store['active'] ]['retired_at'] = $now;
+		}
+
+		$store['keys'][ $kid ] = [
+			'private'    => $encrypted,
+			'jwk'        => [
+				'kid' => $kid,
+				'kty' => 'EC',
+				'crv' => 'P-256',
+				'x'   => $x,
+				'y'   => $y,
+				'use' => 'sig',
+				'alg' => 'ES256',
 			],
-			'created_at'  => current_time( 'mysql' ),
+			'created_at' => $now,
+			'retired_at' => null,
 		];
+		$store['active'] = $kid;
 
-		update_option( self::KEYS_OPTION, $keys_data );
+		self::save_key_store( self::prune_retired( $store ) );
 		return true;
 	}
 
 	/**
-	 * Retrieve public JWKs array for discovery.
+	 * Public JWKs to publish in the profile's signing_keys[]: the active key plus retired keys
+	 * still inside the overlap window. Never contains private material.
 	 *
-	 * @return array
+	 * @return array<int, array<string, string>>
 	 */
 	public function get_public_jwks(): array {
 		self::ensure_keys();
-		$keys = get_option( self::KEYS_OPTION, [] );
+		$store = self::prune_retired( self::get_key_store() );
 
-		if ( empty( $keys['kid'] ) || empty( $keys['rsa_details'] ) ) {
-			return [];
+		$jwks = [];
+		foreach ( $store['keys'] ?? [] as $key ) {
+			if ( ! empty( $key['jwk'] ) ) {
+				$jwks[] = $key['jwk'];
+			}
 		}
-
-		return [
-			'keys' => [
-				[
-					'kty' => 'RSA',
-					'use' => 'sig',
-					'alg' => 'RS256',
-					'kid' => $keys['kid'],
-					'n'   => $keys['rsa_details']['n'],
-					'e'   => $keys['rsa_details']['e'],
-				],
-			],
-		];
+		return $jwks;
 	}
 
 	/**
-	 * Sign payload using private RSA key (RS256).
+	 * Sign data with the active key (ES256). Returns the raw r||s signature (64 bytes) encoded
+	 * base64url, as RFC 9421 / UCP require (not ASN.1 DER).
 	 *
-	 * @param string $payload
-	 * @return string Base64url-encoded signature or empty string on failure.
+	 * @param string $payload Data to sign (e.g. an RFC 9421 signature base).
+	 * @return string Base64url signature, or '' on failure.
 	 */
 	public function sign_payload( string $payload ): string {
-		self::ensure_keys();
-		$keys = get_option( self::KEYS_OPTION, [] );
+		$raw = $this->sign_raw( $payload );
+		return '' === $raw ? '' : self::base64url_encode( $raw );
+	}
 
-		if ( empty( $keys['private_key'] ) ) {
+	/**
+	 * Sign data with the active key (ES256), raw r||s bytes.
+	 *
+	 * @param string $payload Data to sign.
+	 * @return string 64 raw bytes, or '' on failure.
+	 */
+	public function sign_raw( string $payload ): string {
+		self::ensure_keys();
+		$pem = self::get_private_pem( (string) ( self::get_key_store()['active'] ?? '' ) );
+		if ( null === $pem ) {
 			return '';
 		}
 
-		$private_key = openssl_pkey_get_private( $keys['private_key'] );
+		$private_key = openssl_pkey_get_private( $pem );
 		if ( ! $private_key ) {
 			return '';
 		}
 
-		$signature = '';
-		$success = openssl_sign( $payload, $signature, $private_key, OPENSSL_ALGO_SHA256 );
-
-		if ( ! $success ) {
+		$der = '';
+		if ( ! openssl_sign( $payload, $der, $private_key, OPENSSL_ALGO_SHA256 ) ) {
 			return '';
 		}
 
-		return self::base64url_encode( $signature );
+		return self::ecdsa_der_to_raw( $der );
 	}
 
 	/**
-	 * Retrieve active Key ID (kid).
+	 * Active key ID (kid).
 	 *
 	 * @return string
 	 */
 	public function get_kid(): string {
 		self::ensure_keys();
-		$keys = get_option( self::KEYS_OPTION, [] );
-		return $keys['kid'] ?? 'cucp-default';
+		return (string) ( self::get_key_store()['active'] ?? '' );
+	}
+
+	/**
+	 * Active key metadata for the admin (no private material).
+	 *
+	 * @return array{kid: string, created_at: int}|null
+	 */
+	public static function get_active_key_info(): ?array {
+		$store  = self::get_key_store();
+		$active = (string) ( $store['active'] ?? '' );
+		if ( '' === $active || empty( $store['keys'][ $active ] ) ) {
+			return null;
+		}
+		return [
+			'kid'        => $active,
+			'created_at' => (int) $store['keys'][ $active ]['created_at'],
+		];
+	}
+
+	/**
+	 * Key store from the option.
+	 *
+	 * @return array{active?: string, keys?: array<string, array>}
+	 */
+	private static function get_key_store(): array {
+		$store = get_option( self::SIGNING_KEYS_OPTION, [] );
+		return is_array( $store ) ? $store : [];
+	}
+
+	/**
+	 * Save the key store (autoload off).
+	 *
+	 * @param array $store Key store.
+	 */
+	private static function save_key_store( array $store ): void {
+		if ( false === get_option( self::SIGNING_KEYS_OPTION ) ) {
+			add_option( self::SIGNING_KEYS_OPTION, $store, '', false );
+		} else {
+			update_option( self::SIGNING_KEYS_OPTION, $store, false );
+		}
+	}
+
+	/**
+	 * Drop retired keys older than the overlap window.
+	 *
+	 * @param array $store Key store.
+	 * @return array
+	 */
+	private static function prune_retired( array $store ): array {
+		$cutoff = time() - ( self::ROTATION_OVERLAP_DAYS * DAY_IN_SECONDS );
+		foreach ( $store['keys'] ?? [] as $kid => $key ) {
+			if ( ! empty( $key['retired_at'] ) && (int) $key['retired_at'] < $cutoff ) {
+				unset( $store['keys'][ $kid ] );
+			}
+		}
+		return $store;
+	}
+
+	/**
+	 * Decrypted private key PEM for a kid.
+	 *
+	 * @param string $kid Key ID.
+	 * @return string|null
+	 */
+	private static function get_private_pem( string $kid ): ?string {
+		$store = self::get_key_store();
+		if ( '' === $kid || empty( $store['keys'][ $kid ]['private'] ) ) {
+			return null;
+		}
+		return Secrets::decrypt( (string) $store['keys'][ $kid ]['private'] );
+	}
+
+	/**
+	 * RFC 7638 JWK thumbprint (SHA-256, base64url) of an EC P-256 public key.
+	 *
+	 * @param string $x Base64url x coordinate.
+	 * @param string $y Base64url y coordinate.
+	 * @return string
+	 */
+	public static function jwk_thumbprint( string $x, string $y ): string {
+		$canonical = '{"crv":"P-256","kty":"EC","x":"' . $x . '","y":"' . $y . '"}';
+		return self::base64url_encode( hash( 'sha256', $canonical, true ) );
+	}
+
+	/**
+	 * Convert an ASN.1 DER ECDSA signature (OpenSSL output) to raw r||s, 32 bytes each.
+	 *
+	 * @param string $der DER signature: SEQUENCE { INTEGER r, INTEGER s }.
+	 * @return string 64 bytes, or '' if the input is malformed.
+	 */
+	public static function ecdsa_der_to_raw( string $der ): string {
+		$offset = 0;
+		if ( strlen( $der ) < 8 || "\x30" !== $der[ $offset++ ] ) {
+			return '';
+		}
+		$seq_len = ord( $der[ $offset++ ] );
+		if ( $seq_len & 0x80 ) {
+			$offset += $seq_len & 0x7f; // Long form (not expected for P-256).
+		}
+
+		$parts = [];
+		for ( $i = 0; $i < 2; $i++ ) {
+			if ( ! isset( $der[ $offset + 1 ] ) || "\x02" !== $der[ $offset++ ] ) {
+				return '';
+			}
+			$len = ord( $der[ $offset++ ] );
+			$int = substr( $der, $offset, $len );
+			$offset += $len;
+			$int     = ltrim( $int, "\0" );
+			if ( strlen( $int ) > 32 ) {
+				return '';
+			}
+			$parts[] = str_pad( $int, 32, "\0", STR_PAD_LEFT );
+		}
+
+		return $parts[0] . $parts[1];
 	}
 
 	/**

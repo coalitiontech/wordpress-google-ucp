@@ -58,8 +58,6 @@ abstract class Cucp_Test_Case extends WP_UnitTestCase {
 					'partner_id'           => 'test_partner_123',
 					'gpay_merchant_id'     => 'test_gpay_merchant_789',
 					'product_id_mapping'   => 'id',
-					'enable_cart'          => 'no',
-					'enable_identity'      => 'no',
 					'privacy_policy_url'   => 'https://example.org/privacy',
 					'terms_of_service_url' => 'https://example.org/terms',
 					'debug_logging'        => 'no',

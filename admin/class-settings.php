@@ -104,8 +104,6 @@ class Settings {
 				'session_ttl_hours'   => max( 1, min( 72, absint( $_POST['session_ttl_hours'] ?? 24 ) ) ),
 				'product_id_mapping'  => sanitize_text_field( wp_unslash( $_POST['product_id_mapping'] ?? 'id' ) ),
 				'custom_meta_field'   => sanitize_key( wp_unslash( $_POST['custom_meta_field'] ?? '' ) ),
-				'enable_cart'         => ! empty( $_POST['enable_cart'] ) ? 'yes' : 'no',
-				'enable_identity'     => ! empty( $_POST['enable_identity'] ) ? 'yes' : 'no',
 				'privacy_policy_url'  => $privacy_url,
 				'terms_of_service_url'=> $terms_url,
 				'debug_logging'       => ! empty( $_POST['debug_logging'] ) ? 'yes' : 'no',
@@ -149,7 +147,7 @@ class Settings {
 		if ( isset( $_POST['cucp_rotate_keys'] ) && check_admin_referer( 'cucp_rotate_keys_action', 'cucp_rotate_keys_nonce' ) ) {
 			$rotated = Auth::generate_and_save_keypair();
 			if ( $rotated ) {
-				add_settings_error( 'cucp_messages', 'cucp_rotated', __( 'JWK cryptographic keypair successfully rotated.', 'coalition-google-ucp' ), 'updated' );
+				add_settings_error( 'cucp_messages', 'cucp_rotated', __( 'New ES256 signing key created. The previous key stays published for 7 days.', 'coalition-google-ucp' ), 'updated' );
 			} else {
 				add_settings_error( 'cucp_messages', 'cucp_rotate_failed', __( 'Failed to rotate keys. Please check OpenSSL support on your server.', 'coalition-google-ucp' ), 'error' );
 			}
@@ -221,15 +219,10 @@ class Settings {
 		$ucp_version       = $settings['ucp_version'] ?? '2026-04-08';
 		$partner_id        = $settings['partner_id'] ?? '';
 		$gpay_merchant_id  = $settings['gpay_merchant_id'] ?? '';
-		$enable_cart       = ( $settings['enable_cart'] ?? 'no' ) === 'yes';
-		$enable_identity   = ( $settings['enable_identity'] ?? 'no' ) === 'yes';
 		$privacy_url       = $settings['privacy_policy_url'] ?? get_privacy_policy_url();
 		$terms_url         = $settings['terms_of_service_url'] ?? wc_get_page_permalink( 'terms' );
 		$debug_logging     = ( $settings['debug_logging'] ?? 'yes' ) === 'yes';
 		$sandbox_mode      = ( $settings['sandbox_mode'] ?? 'no' ) === 'yes';
-
-		$keys_info = get_option( Auth::KEYS_OPTION, [] );
-		$kid = $keys_info['kid'] ?? __( 'None', 'coalition-google-ucp' );
 
 		?>
 		<form method="post" action="">
@@ -282,17 +275,11 @@ class Settings {
 					<th scope="row"><?php esc_html_e( 'Capabilities', 'coalition-google-ucp' ); ?></th>
 					<td>
 						<fieldset>
-							<label style="margin-right: 15px;"><input type="checkbox" checked disabled /> <strong>checkout</strong> <span class="description">(Core)</span></label>
-							<label style="margin-right: 15px;"><input type="checkbox" checked disabled /> <strong>fulfillment</strong> <span class="description">(Core)</span></label>
-							<label style="margin-right: 15px;"><input type="checkbox" checked disabled /> <strong>order</strong> <span class="description">(Core)</span></label><br /><br />
-							<label for="enable_cart" style="margin-right: 15px;">
-								<input name="enable_cart" type="checkbox" id="enable_cart" value="1" <?php checked( $enable_cart ); ?> />
-								<?php esc_html_e( 'Enable Cart Capability', 'coalition-google-ucp' ); ?>
-							</label>
-							<label for="enable_identity">
-								<input name="enable_identity" type="checkbox" id="enable_identity" value="1" <?php checked( $enable_identity ); ?> />
-								<?php esc_html_e( 'Enable Identity Linking Capability', 'coalition-google-ucp' ); ?>
-							</label>
+							<label style="margin-right: 15px;"><input type="checkbox" checked disabled /> <strong>checkout</strong></label>
+							<label style="margin-right: 15px;"><input type="checkbox" checked disabled /> <strong>fulfillment</strong></label>
+							<label style="margin-right: 15px;"><input type="checkbox" checked disabled /> <strong>discount</strong></label>
+							<label style="margin-right: 15px;"><input type="checkbox" checked disabled /> <strong>order</strong></label>
+							<p class="description"><?php esc_html_e( 'Advertised in /.well-known/ucp. Cart, catalog and identity linking are not supported (Google UCP checkout only).', 'coalition-google-ucp' ); ?></p>
 						</fieldset>
 					</td>
 				</tr>
@@ -336,21 +323,6 @@ class Settings {
 			<?php submit_button( __( 'Save UCP Settings', 'coalition-google-ucp' ), 'primary', 'cucp_save_settings' ); ?>
 		</form>
 
-		<hr style="margin: 30px 0;" />
-
-		<h2><?php esc_html_e( 'Cryptographic Signing Keys (JWK)', 'coalition-google-ucp' ); ?></h2>
-		<p><?php esc_html_e( 'Google UCP uses an RSA 2048-bit keypair to sign outbound webhook notifications and session responses.', 'coalition-google-ucp' ); ?></p>
-		<p>
-			<strong><?php esc_html_e( 'Current Active Key ID (kid):', 'coalition-google-ucp' ); ?></strong> <code><?php echo esc_html( $kid ); ?></code>
-			<?php if ( ! empty( $keys_info['created_at'] ) ) : ?>
-				<span style="color: #646970; margin-left: 10px;">(<?php printf( esc_html__( 'Generated: %s', 'coalition-google-ucp' ), esc_html( $keys_info['created_at'] ) ); ?>)</span>
-			<?php endif; ?>
-		</p>
-
-		<form method="post" action="">
-			<?php wp_nonce_field( 'cucp_rotate_keys_action', 'cucp_rotate_keys_nonce' ); ?>
-			<?php submit_button( __( 'Rotate JWK Keypair', 'coalition-google-ucp' ), 'secondary', 'cucp_rotate_keys', false, [ 'onclick' => "return confirm('" . esc_js( __( 'Are you sure you want to rotate signing keys? Active external webhook verification may need to fetch the updated discovery profile.', 'coalition-google-ucp' ) ) . "');" ] ); ?>
-		</form>
 		<?php
 	}
 
@@ -425,6 +397,36 @@ class Settings {
 				?>
 			</form>
 		<?php endif; ?>
+
+		<hr style="margin: 30px 0;" />
+
+		<h2><?php esc_html_e( 'Signing key (ES256)', 'coalition-google-ucp' ); ?></h2>
+		<?php
+		Auth::ensure_keys();
+		$key_info = Auth::get_active_key_info();
+		?>
+		<p class="description">
+			<?php esc_html_e( 'EC P-256 key used to sign order webhooks and responses. Its public part is published in /.well-known/ucp (signing_keys). The private key is stored encrypted and is never shown. After rotation the previous key stays published for 7 days.', 'coalition-google-ucp' ); ?>
+			<a href="https://ucp.dev/2026-04-08/specification/signatures/" target="_blank" rel="noopener noreferrer"><?php esc_html_e( 'UCP: signatures', 'coalition-google-ucp' ); ?></a>
+		</p>
+		<p>
+			<strong><?php esc_html_e( 'Active key ID (kid):', 'coalition-google-ucp' ); ?></strong>
+			<?php if ( null === $key_info ) : ?>
+				<strong style="color: #b32d2e;"><?php esc_html_e( 'None (key generation failed; check OpenSSL support).', 'coalition-google-ucp' ); ?></strong>
+			<?php else : ?>
+				<code><?php echo esc_html( $key_info['kid'] ); ?></code>
+				<span style="color: #646970; margin-left: 10px;">
+					<?php
+					/* translators: %s: date. */
+					printf( esc_html__( '(created %s)', 'coalition-google-ucp' ), esc_html( gmdate( 'Y-m-d H:i', $key_info['created_at'] ) . ' UTC' ) );
+					?>
+				</span>
+			<?php endif; ?>
+		</p>
+		<form method="post" action="<?php echo esc_url( admin_url( 'admin.php?page=' . self::MENU_SLUG . '&tab=security' ) ); ?>">
+			<?php wp_nonce_field( 'cucp_rotate_keys_action', 'cucp_rotate_keys_nonce' ); ?>
+			<?php submit_button( __( 'Rotate signing key', 'coalition-google-ucp' ), 'secondary', 'cucp_rotate_keys', false, [ 'onclick' => "return confirm('" . esc_js( __( 'Create a new signing key? The current key stays published for 7 days.', 'coalition-google-ucp' ) ) . "');" ] ); ?>
+		</form>
 		<?php
 	}
 
@@ -444,12 +446,6 @@ class Settings {
 			<input type="hidden" name="gpay_merchant_id" value="<?php echo esc_attr( $settings['gpay_merchant_id'] ?? '' ); ?>" />
 			<input type="hidden" name="privacy_policy_url" value="<?php echo esc_attr( $settings['privacy_policy_url'] ?? '' ); ?>" />
 			<input type="hidden" name="terms_of_service_url" value="<?php echo esc_attr( $settings['terms_of_service_url'] ?? '' ); ?>" />
-			<?php if ( ! empty( $settings['enable_cart'] ) && 'yes' === $settings['enable_cart'] ) : ?>
-				<input type="hidden" name="enable_cart" value="1" />
-			<?php endif; ?>
-			<?php if ( ! empty( $settings['enable_identity'] ) && 'yes' === $settings['enable_identity'] ) : ?>
-				<input type="hidden" name="enable_identity" value="1" />
-			<?php endif; ?>
 			<?php if ( ! empty( $settings['debug_logging'] ) && 'yes' === $settings['debug_logging'] ) : ?>
 				<input type="hidden" name="debug_logging" value="1" />
 			<?php endif; ?>

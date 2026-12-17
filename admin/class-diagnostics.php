@@ -161,12 +161,17 @@ class Diagnostics {
 		];
 
 		// 3. Cryptographic Keys.
-		$keys = get_option( Auth::KEYS_OPTION, [] );
-		$has_keys = ! empty( $keys['private_key'] ) && ! empty( $keys['rsa_details'] );
+		$key_info = Auth::get_active_key_info();
 		$checks[] = [
-			'label'   => __( 'JWK RSA Keypair', 'coalition-google-ucp' ),
-			'status'  => $has_keys ? 'ok' : 'fail',
-			'message' => $has_keys ? sprintf( __( 'Keys ready. Active Key ID: <code>%s</code>', 'coalition-google-ucp' ), esc_html( $keys['kid'] ?? '' ) ) : __( 'Keys not initialized.', 'coalition-google-ucp' ),
+			'label'   => __( 'Signing key (ES256)', 'coalition-google-ucp' ),
+			'status'  => null !== $key_info ? 'ok' : 'fail',
+			/* translators: %s: key ID. */
+			'message' => null !== $key_info ? sprintf( __( 'Key ready. Active Key ID: <code>%s</code>', 'coalition-google-ucp' ), esc_html( $key_info['kid'] ) ) : __( 'No usable signing key. Open the Security tab to create one.', 'coalition-google-ucp' ),
+		];
+		$checks[] = [
+			'label'   => __( 'Secrets encryption key', 'coalition-google-ucp' ),
+			'status'  => \Coalition\GoogleUCP\Secrets::key_changed() ? 'fail' : 'ok',
+			'message' => \Coalition\GoogleUCP\Secrets::key_changed() ? __( 'The encryption key or WordPress salts changed: generate a new API key on the Security tab.', 'coalition-google-ucp' ) : __( 'Stored secrets can be read.', 'coalition-google-ucp' ),
 		];
 
 		// 4. Action Scheduler.

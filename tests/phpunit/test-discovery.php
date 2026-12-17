@@ -13,18 +13,18 @@ use Coalition\GoogleUCP\Discovery;
 
 class Test_Discovery extends Cucp_Test_Case {
 
-	public function test_profile_has_todays_shape(): void {
+	public function test_profile_has_ucp_2026_04_08_shape(): void {
 		if ( ! Auth::generate_and_save_keypair() ) {
 			$this->markTestSkipped( 'OpenSSL cannot create keys here. Define CUCP_OPENSSL_CONFIG.' );
 		}
 
 		$profile = ( new Discovery( new Auth() ) )->get_profile_data();
-
-		$this->assertSame( '2026-04-08', $profile['version'] );
-		$this->assertContains( 'checkout', $profile['capabilities'] );
-		$this->assertContains( 'order', $profile['capabilities'] );
-		$this->assertSame( rest_url( 'ucp/v1' ), $profile['service']['base_url'] );
-		$this->assertSame( 'google_pay', $profile['payment_handlers'][0]['id'] );
-		$this->assertNotEmpty( $profile['keys']['keys'] );
+		$this->assertSame( '2026-04-08', $profile['ucp']['version'] );
+		$this->assertArrayHasKey( 'dev.ucp.shopping.checkout', $profile['ucp']['capabilities'] );
+		$this->assertArrayHasKey( 'dev.ucp.shopping.order', $profile['ucp']['capabilities'] );
+		$this->assertArrayNotHasKey( 'dev.ucp.shopping.cart', $profile['ucp']['capabilities'] );
+		$this->assertSame( untrailingslashit( rest_url( 'ucp/v1' ) ), $profile['ucp']['services']['dev.ucp.shopping'][0]['endpoint'] );
+		$this->assertSame( 'gpay', $profile['ucp']['payment_handlers']['com.google.pay'][0]['id'] );
+		$this->assertNotEmpty( $profile['signing_keys'] );
 	}
 }

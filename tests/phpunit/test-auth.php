@@ -29,20 +29,18 @@ class Test_Auth extends Cucp_Test_Case {
 		$this->assertSame( 2048, $options['private_key_bits'] );
 	}
 
-	public function test_generates_rsa_2048_keypair_and_public_jwk(): void {
+	public function test_generates_es256_key_and_public_jwk(): void {
 		$jwks = ( new Auth() )->get_public_jwks();
-		$key  = $jwks['keys'][0] ?? [];
-
+		$key  = $jwks[0] ?? [];
 		$this->assertNotEmpty( $key['kid'] ?? '' );
-		$this->assertSame( 'RSA', $key['kty'] );
-		$this->assertSame( 'RS256', $key['alg'] );
-		$this->assertNotEmpty( $key['n'] );
-		$this->assertNotEmpty( $key['e'] );
-		$this->assertArrayNotHasKey( 'd', $key, 'The private exponent must never be published.' );
+		$this->assertSame( 'EC', $key['kty'] );
+		$this->assertSame( 'P-256', $key['crv'] );
+		$this->assertSame( 'ES256', $key['alg'] );
+		$this->assertArrayNotHasKey( 'd', $key, 'The private key must never be published.' );
 	}
 
-	public function test_signs_payload_with_rs256(): void {
+	public function test_signs_payload_with_es256_raw_signature(): void {
 		$signature = ( new Auth() )->sign_payload( wp_json_encode( [ 'event' => 'ORDER_CREATED' ] ) );
-		$this->assertGreaterThan( 200, strlen( $signature ) );
+		$this->assertSame( 64, strlen( base64_decode( strtr( $signature, '-_', '+/' ) ) ), 'ES256 signatures are raw r||s (64 bytes).' );
 	}
 }
