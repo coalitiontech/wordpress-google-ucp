@@ -47,10 +47,10 @@ just additions.
 | 2 Checkout | Status lifecycle | Wrong | class-session-manager.php:17-22,459-468 | same | Uses `ready_for_payment` and `error` (not in spec). Missing `requires_escalation`, `complete_in_progress`. |
 | 2 Checkout | Amounts in minor units, totals as typed array | Wrong | class-session-manager.php:366-379,475-482 | same | Floats in major units, flat `totals` object. Spec: integer minor units, `totals: [{type, amount}]`. Sample: `"price": 2500`. |
 | 2 Checkout | RFC 3339 dates | Partial | class-session-manager.php:67-70 | same | DB uses `current_time('mysql')` (site-local, not RFC 3339). `expires_at` is built with gmdate but compared with the local time in DB. No `expires_at` is returned in the payload. |
-| 2 Checkout | Business errors: HTTP 200 + `messages[]` with Google codes | Wrong | class-session-manager.php:75,351-362; class-rest-api.php:118,187 | https://developers.google.com/merchant/ucp/guides/overview/error-codes | Out of stock, invalid item, empty cart return 400 WP_Error (`cucp_out_of_stock`). Google requires 200 + `messages[]` with `out_of_stock`, `item_unavailable`, etc. No `messages[]` anywhere. |
+| 2 Checkout | Business errors: HTTP 200 + `messages[]` with Google codes | Partial | includes/class-ucp-messages.php; class-session-manager.php (resolve_line_items); class-rest-api.php (error_response) | https://developers.google.com/merchant/ucp/guides/overview/error-codes | Done for items (2026-12-18, B19) and payments: `item_unavailable`, `out_of_stock`, `payment_failed`, `payment_declined` via the shared `UcpMessages` builder. Still 4xx for other business cases (closed or expired session, missing payment instrument), and no codes yet for quantity, address, discounts, buyer info. Empty `line_items` / bad JSON stay protocol 400. |
 | 2 Checkout | Payment decline / failure response | Done | class-payment-handler.php (build_payment_error_payload, decline branch) | https://developers.google.com/merchant/ucp/guides/overview/error-codes | Fixed 2026-12-18: HTTP 200 + `ucp.status=error` + `messages[]`; `payment_declined` (recoverable) for declines, `payment_failed` (unrecoverable) for technical failures / no gateway. Path `$.payment.instruments[0]`. Rest of the checkout payload still to be rewritten (rank 8). |
 | 2 Checkout | Idempotency on POST/PUT | Missing | none | https://ucp.dev/2026-04-08/specification/checkout-rest/ | Header is never read. Double POST /complete can double-charge (see Security S3). |
-| 2 Checkout | Update with bad line items | Wrong | class-session-manager.php:189-194 | same | Resolve errors are silently ignored; stale items kept, success returned. |
+| 2 Checkout | Update with bad line items | Done | class-session-manager.php (update_session) | same | Fixed 2026-12-18 (B12/B19): the whole update is rejected with UCP messages and the stored session is left unchanged (other fields in the same request are not applied either). |
 | 2 Checkout | Buyer / `ucp` envelope in responses | Missing | class-rest-api.php:126,144 | same | No `ucp:{version,status}` object, no `buyer`, no `links` (legal is a custom `legal` key). |
 | 3 Fulfillment | Shipping options, zip-only estimates | Partial | class-session-manager.php:495-583 | https://ucp.dev/2026-04-08/specification/fulfillment/ | Uses WC zones, but only the first-matching zone's static `cost`. Ignores package/weight/cart-based rates, free-shipping minimums, shipping classes, tax on shipping. Falls back to **free "Standard Shipping"** when no zone matches (lines 564-572). Not the spec's fulfillment extension shape (not verified in detail). |
 | 3 Discount | Promo codes | Partial | class-session-manager.php:403-417 | https://ucp.dev/2026-04-08/specification/discount/ | Hand-rolled math; ignores min spend, usage limits, per-user limits, product/category restrictions, free shipping, exclusions. `is_valid()` is called on a coupon with no cart context. No spec-shaped discount response or error codes (`discount_code_invalid`...). |
@@ -90,7 +90,7 @@ just additions.
 | 6 Merchant Center | ID mapping (feed ID to checkout ID) | Partial | class-session-manager.php:312-348; settings.php:334-351 | same | Setting exists: id / sku / meta key. Nothing verifies that the IDs match what the existing Google feed plugin emits. |
 | 6 Merchant Center | Per-product / category eligibility | Missing | none | same | Every in-stock product is purchasable; subscriptions, bookings, etc. are not excluded. |
 | 6 Merchant Center | SLOs (p95 create ≤4 s, update ≤5 s, complete ≤10 s) | Not measured | none | same | No timing, no metrics. Tax/shipping cached 10 min via transient. |
-| 7 Testing | PHPUnit / WP_UnitTestCase | Partial | tests/phpunit/ (27 tests) | https://make.wordpress.org/cli/handbook/misc/plugin-unit-tests/ | Done 2026-12-18 (branch chore/test-tooling): real WordPress 7.2 + WooCommerce 10.8 + plugin, test DB `ucp_test`. Covers auth keys, discovery (characterization), sessions, payment handler, REST `/complete`. Still missing: tax, shipping, signatures (RFC 9421), idempotency, webhooks, feed, settings. |
+| 7 Testing | PHPUnit / WP_UnitTestCase | Partial | tests/phpunit/ (35 tests) | https://make.wordpress.org/cli/handbook/misc/plugin-unit-tests/ | Done 2026-12-18 (branch chore/test-tooling): real WordPress 7.2 + WooCommerce 10.8 + plugin, test DB `ucp_test`. Covers auth keys, discovery (characterization), sessions, payment handler, REST `/complete`, REST item errors on create/update. Still missing: tax, shipping, signatures (RFC 9421), idempotency, webhooks, feed, settings. |
 | 7 Testing | ucp-schema in CI; conformance suite | Missing | none | https://github.com/Universal-Commerce-Protocol/conformance | Not run. Result: 0 of N (cannot pass until profile shape is fixed). |
 | 7 Testing | Logging and monitoring | Partial | class-logger.php | n/a | WC logger only; no viewer for it, no alerting. |
 | 8 Admin | Menu under WooCommerce, caps | Done | settings.php:31-38 | https://developer.wordpress.org/plugins/settings/settings-api/ | |
@@ -120,14 +120,21 @@ just additions.
 9. **B9. Free fallback shipping** when no zone matches (session-manager.php:564-572). Ships anywhere for free, including countries the store does not serve.
 10. **B10. Cart / identity linking advertised but not implemented** (discovery.php:93-98). Resolution: remove (out of scope).
 11. **B11. Session expiry mixes timezones** (session-manager.php:67,70,132): `current_time('mysql')` is local, `expires_at` is UTC and compared with `strtotime()` + `time()`. Early or late expiry on non-UTC sites.
-12. **B12. Update silently ignores invalid line items** (session-manager.php:189-194).
+12. **B12. Update silently ignores invalid line items** (session-manager.php:189-194): FIXED 2026-12-18 with B19.
 13. **B13. Declined payment leaves orphan `failed` orders and the session stays reusable** (payment-handler.php:242). `complete` creates a fresh order on every retry.
 14. **B14. `cancel_session` cannot find an order** to cancel: `order_id` is only added after completion and completed sessions are rejected (session-manager.php:266-280), so the stock-release code is dead.
 15. **B15. HPOS order links in admin** use `get_edit_post_link` (diagnostics.php:227).
 16. **B16. Webhook `attempts` default/insert mismatch; retry button always sends `attempt=1`** (order-webhooks.php:275; diagnostics.php:48).
 17. **B17. `PUT` and `POST` share the update route**; README documents PATCH, code accepts all three.
-19. **B19. Unknown or out-of-stock item is a fatal error** (found by the new tests and PHPStan, 2026-12-18). `SessionManager::resolve_line_items()` is declared `: array` but returns a `WP_Error` (session-manager.php:351,359). PHP throws a `TypeError`, so an agent that sends a bad `item.id` gets HTTP 500 instead of a UCP `messages[]` error. Affects create and update. One-line fix (return type `array|\WP_Error`) plus the callers' error handling (is_wp_error on update ignores errors, B12). The test is skipped in `tests/phpunit/test-session-manager.php` until fixed.
+19. **B19. Unknown or out-of-stock item was a fatal error: FIXED 2026-12-18** (branch `fix/b19-unknown-item`). `resolve_line_items()` now returns `array|\WP_Error` and reports **every** bad item at once as a UCP business error: HTTP 200 + `ucp.status=error` + `messages[]`, with no session created or changed.
+    - Codes, from Google's error-codes page (checked 2026-12-18): `item_unavailable` ("Item couldn't be found") and `out_of_stock`.
+    - Severity follows Google's `out_of_stock` examples. A single-item checkout is `unrecoverable` with no `path`. A multi-item checkout is `recoverable` with `path: $.checkout.line_items[i]` ("Remove it from your cart to continue"). If no valid item would remain, the multi-item errors are `unrecoverable` (our rule).
+    - **Inferred:** Google gives no severity example for `item_unavailable`; the same rule is applied.
+    - **Inconsistency to watch:** Google's item paths start with `$.checkout.` but its payment paths don't (`$.payment.instruments[0]`). We follow each example literally.
+    - The agent-supplied ID is never echoed back. Out-of-stock messages name the product.
+    - Tests: `tests/phpunit/test-rest-line-items.php` (8 REST-level tests); the formerly skipped session-manager test is enabled.
 18. **B18. Test script header and usage path** point to `coalition-google-ucp/` and Homebrew PHP: FIXED 2026-12-18 (script replaced by the PHPUnit suite).
+20. **B20. Percent coupon with an empty or non-numeric amount is a fatal error** (session-manager.php:463-464, PHPStan `binaryOp.invalid`). `$coupon->get_amount()` is a string; `'' / 100` or `'abc' / 100` throws `TypeError: Unsupported operand types: string / int` on PHP 8 (verified on 8.4; `'10'` works). An agent triggers it by sending the code of an existing percent coupon whose amount is blank, giving HTTP 500. Unlikely but possible. Not fixed yet; fix with the discount rework (use WooCommerce's own discount calculation, not hand-rolled math; see the Discount row).
 
 ## 4. Security findings (ranked)
 
@@ -229,9 +236,17 @@ Proposed final structure (option names keep the `cucp_` prefix): the AGENTS.md t
 
 ## 9. Next step
 
-Rank 3 of the re-ranked plan: request auth per Google (`X-API-Key` and OAuth 2.0 bearer, rate limiting, secrets out of the HTML). Candidates in parallel: fix B19 (one line). Ask before starting.
+Rank 3 of the re-ranked plan: request auth per Google (`X-API-Key` and OAuth 2.0 bearer, rate limiting, secrets out of the HTML). B19 is done (branch `fix/b19-unknown-item`). Ask before starting.
 
 ## 10. Change log
+
+### 2026-12-18: unknown or sold-out items return UCP errors (B19, B12)
+
+- Reference: https://developers.google.com/merchant/ucp/guides/overview/error-codes (codes `item_unavailable`, `out_of_stock`; severity examples).
+- New `UcpMessages` (includes/class-ucp-messages.php): shared builder for `messages[]` entries and the error envelope. The payment errors now use it too (same output as before).
+- Create and update report every bad item at once: HTTP 200, `ucp.status=error`, `messages[]`. Single-item: unrecoverable, no path. Multi-item with at least one valid item: recoverable, `path: $.checkout.line_items[i]`. Nothing is created or changed. Empty `line_items` stays a 400.
+- Tests: 8 new REST-level tests; the skipped B19 test is enabled. Suite 35 tests, 0 skipped. Reverting the REST change or forcing unrecoverable makes tests fail. PHPStan baseline 19 → 14.
+- Tracked, not fixed: B20 (percent-coupon fatal).
 
 ### 2026-12-18: mock-payment path removed (S2 / B2)
 
@@ -249,9 +264,9 @@ Commands (run from the plugin folder; Composer dev tools only, no runtime depend
 
 | Command | What it does | Result today |
 |---|---|---|
-| `composer test` | PHPUnit 9.6 + WP_UnitTestCase (WordPress 7.2, WooCommerce 10.8.1, this plugin) | 27 tests, 138 assertions, 1 skipped (B19), 0 failures |
-| `composer lint` | PHPCS with WordPress-Extra + WordPress-Docs + PHPCompatibilityWP (PHP 8.2+, minimum WP 6.5) | exit 0: 0 errors, 139 warnings |
-| `composer analyse` | PHPStan level 5 with WordPress and WooCommerce stubs | exit 0: 19 errors in `phpstan-baseline.neon` |
+| `composer test` | PHPUnit 9.6 + WP_UnitTestCase (WordPress 7.2, WooCommerce 10.8.1, this plugin) | 35 tests, 204 assertions, 0 skipped, 0 failures (after B19) |
+| `composer lint` | PHPCS with WordPress-Extra + WordPress-Docs + PHPCompatibilityWP (PHP 8.2+, minimum WP 6.5) | exit 0: 0 errors, 136 warnings (139 before B19) |
+| `composer analyse` | PHPStan level 5 with WordPress and WooCommerce stubs | exit 0: 14 errors in `phpstan-baseline.neon` (19 before B19) |
 | `composer lint:fix` | `phpcbf` auto-fix. Rewrites files; review the diff. Not run. | n/a |
 | `composer test:coverage` | PHPUnit with Xdebug coverage; HTML report in `.phpunit.cache/coverage/` (git-ignored). No Composer timeout. | 289 s on PHP 8.4: 39.6% of lines (634/1601), 25% of methods. Admin and Activator 0%; PaymentHandler 85%; Auth 80%; SessionManager 57%; RestApi 64%; OrderWebhooks 34%. |
 
@@ -270,9 +285,16 @@ Results on PHP 8.4.28 (2026-12-18): tests, lint and PHPStan all pass unchanged; 
 - False positives configured: `manage_woocommerce` capability, base64url for JWK.
 - Short array syntax `[ ]` is allowed project-wide. The test files are fully clean.
 
-**PHPStan baseline (19).** 8 are real bugs or risks, the rest are noise or missing stubs:
-- Real: `resolve_line_items()` returns `WP_Error` from an `: array` method (3, B19), `is_wp_error()` on an array (2, B12/B19), `/` on a string in coupon math (1), `set_total()` given a float (1), `wp_get_attachment_image_url()` given a string (1).
+**PHPStan baseline (14; was 19).** The 8 entries first flagged as real risks:
+
+| Risk (plain language) | Severity | Agent-triggerable? | Status |
+|---|---|---|---|
+| Item lookup returns an error object from a method declared to return a list: fatal error, HTTP 500, for an unknown or sold-out item (3 entries) | High | Yes, any bad or sold-out item | Fixed (B19), removed from baseline |
+| Error checks that could never be true; on update a bad item was silently ignored (2 entries) | Medium-High | Yes | Fixed (B19/B12), removed from baseline |
+| Percent-coupon math divides a text amount by 100; a blank amount is a fatal error (1) | Low-Medium | Yes, with an existing blank percent coupon | Tracked as B20 |
+| Shipping cost passed as a number where WooCommerce expects text (1) | Low | No visible effect | Open (harmless) |
+| Product image ID passed as text where a number is expected (1) | Low | No visible effect | Open (harmless) |
 - Missing stubs: `WC_Stripe_API` and `WC_Stripe_Helper` unknown (2, the Stripe plugin has no stubs here).
 - Unused or always-true code: `Diagnostics::$auth` and `RestApi::$logger` never read (2), always-true conditions (6), `Logger::$wc_logger` type (1), always-false `if` in the main file (1).
 
-**Not done.** CI, coverage, fixing lint or PHPStan findings.
+**Not done.** CI, fixing the remaining lint or PHPStan findings.
