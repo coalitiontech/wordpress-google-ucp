@@ -252,23 +252,9 @@ class PaymentHandler {
 	 * @return array
 	 */
 	private function build_payment_error_payload( string $code, string $content, string $severity ): array {
-		$settings = get_option( 'cucp_settings', [] );
-
-		return [
-			'ucp'      => [
-				'version' => ! empty( $settings['ucp_version'] ) ? $settings['ucp_version'] : '2026-04-08',
-				'status'  => 'error',
-			],
-			'messages' => [
-				[
-					'type'     => 'error',
-					'code'     => $code,
-					'path'     => '$.payment.instruments[0]',
-					'content'  => $content,
-					'severity' => $severity,
-				],
-			],
-		];
+		return UcpMessages::error_response(
+			[ UcpMessages::error( $code, $content, $severity, '$.payment.instruments[0]' ) ]
+		);
 	}
 
 	/**

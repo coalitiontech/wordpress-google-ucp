@@ -67,22 +67,15 @@ class Test_Session_Manager extends Cucp_Test_Case {
 	}
 
 	/**
-	 * KNOWN BUG (docs/ucp-status.md B19): resolve_line_items() is declared `: array` but returns a
-	 * WP_Error for an unknown/out-of-stock item, so PHP throws a fatal TypeError (HTTP 500).
-	 * Remove the skip when the return type is fixed; the assertion below is the intended behaviour.
+	 * B19 (fixed): an unknown item used to be a fatal TypeError; now it is a UCP business error.
 	 */
 	public function test_unknown_product_is_rejected(): void {
-		$this->markTestSkipped( 'Known bug B19: resolve_line_items() return type makes unknown items fatal. See docs/ucp-status.md.' );
-		$result = Plugin::instance()->session_manager->create_session(
-			[
-				'line_items' => [
-					[
-						'item_id'  => '99999999',
-						'quantity' => 1,
-					],
-				],
-			]
-		);
+		$result = Plugin::instance()->session_manager->create_session( [ 'line_items' => [ [ 'item_id' => '99999999', 'quantity' => 1 ] ] ] );
+
 		$this->assertInstanceOf( WP_Error::class, $result );
+		$this->assertSame( \Coalition\GoogleUCP\UcpMessages::WP_ERROR_CODE, $result->get_error_code() );
+		$messages = $result->get_error_data()['ucp_messages'];
+		$this->assertSame( 'item_unavailable', $messages[0]['code'] );
+		$this->assertSame( 'unrecoverable', $messages[0]['severity'] );
 	}
 }

@@ -188,9 +188,11 @@ class SessionManager {
 		}
 		if ( isset( $update_data['line_items'] ) && is_array( $update_data['line_items'] ) ) {
 			$resolved = $this->resolve_line_items( $update_data['line_items'] );
-			if ( ! is_wp_error( $resolved ) ) {
-				$current['line_items'] = $resolved;
+			if ( is_wp_error( $resolved ) ) {
+				// Reject the whole update; the stored session is left unchanged.
+				return $resolved;
 			}
+			$current['line_items'] = $resolved;
 		}
 
 		$recalculated = $this->recalculate_session( $current );
@@ -305,17 +307,29 @@ class SessionManager {
 	/**
 	 * Resolve UCP line item identifiers against WooCommerce products/variations.
 	 *
-	 * @param array $line_items
-	 * @return array|\WP_Error
+	 * Every unknown or out-of-stock item is reported (not just the first), as a UCP business
+	 * error that the REST layer returns with HTTP 200 + messages[]:
+	 * - item_unavailable: the item can't be found; out_of_stock: it exists but is not in stock.
+	 * - Single-item checkout: severity unrecoverable, no path (Google's example).
+	 * - Multi-item checkout: path $.checkout.line_items[i]; severity recoverable when at least one
+	 *   valid item would remain after removing the bad ones, otherwise unrecoverable.
+	 * https://developers.google.com/merchant/ucp/guides/overview/error-codes
+	 *
+	 * @param array $line_items Line items from the request.
+	 * @return array|\WP_Error Resolved items, or a WP_Error carrying UCP messages (see UcpMessages).
 	 */
-	private function resolve_line_items( array $line_items ): array {
+	private function resolve_line_items( array $line_items ): array|\WP_Error {
 		$settings = get_option( 'cucp_settings', [] );
 		$mapping_mode = $settings['product_id_mapping'] ?? 'id';
 		$custom_meta_key = $settings['custom_meta_field'] ?? '';
 
 		$resolved = [];
+		$problems = [];
+		$position = -1;
 
-		foreach ( $line_items as $index => $item ) {
+		foreach ( $line_items as $item ) {
+			++$position;
+			$item   = is_array( $item ) ? $item : [];
 			$raw_id = $item['item_id'] ?? $item['id'] ?? '';
 			$qty    = max( 1, (int) ( $item['quantity'] ?? 1 ) );
 
@@ -348,19 +362,14 @@ class SessionManager {
 			}
 
 			if ( ! $product || ! $product->exists() ) {
-				return new \WP_Error(
-					'cucp_invalid_product',
-					sprintf( __( 'Product not found for item_id: %s', 'coalition-google-ucp' ), esc_html( $raw_id ) ),
-					[ 'status' => 400 ]
-				);
+				// Never echo the agent-supplied id back.
+				$problems[] = [ 'position' => $position, 'code' => 'item_unavailable', 'name' => '' ];
+				continue;
 			}
 
 			if ( ! $product->is_in_stock() ) {
-				return new \WP_Error(
-					'cucp_out_of_stock',
-					sprintf( __( 'Product %s is out of stock.', 'coalition-google-ucp' ), esc_html( $product->get_name() ) ),
-					[ 'status' => 400 ]
-				);
+				$problems[] = [ 'position' => $position, 'code' => 'out_of_stock', 'name' => wp_strip_all_tags( $product->get_name() ) ];
+				continue;
 			}
 
 			$unit_price = (float) wc_get_price_to_display( $product );
@@ -379,7 +388,52 @@ class SessionManager {
 			];
 		}
 
+		if ( ! empty( $problems ) ) {
+			$this->logger->info(
+				'Checkout request rejected: unavailable items',
+				[ 'items' => array_map( static fn( $p ) => $p['code'] . '@' . $p['position'], $problems ) ]
+			);
+			return UcpMessages::to_wp_error( $this->item_problem_messages( $problems, count( $line_items ), count( $resolved ) ) );
+		}
+
 		return $resolved;
+	}
+
+	/**
+	 * Turn item problems into UCP messages (see resolve_line_items() for the rules).
+	 *
+	 * @param array $problems    List of [ position, code, name ].
+	 * @param int   $total_items Number of line items in the request.
+	 * @param int   $valid_items Number of line items that resolved fine.
+	 * @return array
+	 */
+	private function item_problem_messages( array $problems, int $total_items, int $valid_items ): array {
+		$multi    = $total_items > 1;
+		$severity = ( $multi && $valid_items > 0 ) ? UcpMessages::SEVERITY_RECOVERABLE : UcpMessages::SEVERITY_UNRECOVERABLE;
+		$messages = [];
+
+		foreach ( $problems as $problem ) {
+			if ( 'out_of_stock' === $problem['code'] ) {
+				$content = $multi
+					/* translators: %s: product name. */
+					? sprintf( __( "The item '%s' is out of stock. Remove it from your cart to continue.", 'coalition-google-ucp' ), $problem['name'] )
+					/* translators: %s: product name. */
+					: sprintf( __( "Unfortunately, the item '%s' is out of stock.", 'coalition-google-ucp' ), $problem['name'] );
+			} else {
+				$content = $multi
+					? __( "An item in your cart couldn't be found. Remove it from your cart to continue.", 'coalition-google-ucp' )
+					: __( "The requested item couldn't be found.", 'coalition-google-ucp' );
+			}
+
+			$messages[] = UcpMessages::error(
+				$problem['code'],
+				$content,
+				$severity,
+				$multi ? sprintf( '$.checkout.line_items[%d]', $problem['position'] ) : null
+			);
+		}
+
+		return $messages;
 	}
 
 	/**

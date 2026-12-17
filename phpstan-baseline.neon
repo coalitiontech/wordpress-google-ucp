@@ -61,24 +61,6 @@ parameters:
 			path: includes/class-session-manager.php
 
 		-
-			message: '#^Call to function is_wp_error\(\) with array will always evaluate to false\.$#'
-			identifier: function.impossibleType
-			count: 2
-			path: includes/class-session-manager.php
-
-		-
-			message: '#^Method Coalition\\GoogleUCP\\SessionManager\:\:resolve_line_items\(\) should return array but returns WP_Error\.$#'
-			identifier: return.type
-			count: 2
-			path: includes/class-session-manager.php
-
-		-
-			message: '#^PHPDoc tag @return with type array\|WP_Error is not subtype of native type array\.$#'
-			identifier: return.phpDocType
-			count: 1
-			path: includes/class-session-manager.php
-
-		-
 			message: '#^Parameter \#1 \$attachment_id of function wp_get_attachment_image_url expects int, string given\.$#'
 			identifier: argument.type
 			count: 1

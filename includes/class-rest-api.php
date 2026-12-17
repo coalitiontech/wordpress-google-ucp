@@ -107,6 +107,18 @@ class RestApi {
 	}
 
 	/**
+	 * Business errors (UCP messages) become HTTP 200 + messages[]; anything else stays a WP_Error
+	 * (protocol error, 4xx/5xx).
+	 *
+	 * @param \WP_Error $error Error from a domain method.
+	 * @return \WP_REST_Response|\WP_Error
+	 */
+	private function error_response( \WP_Error $error ) {
+		$payload = UcpMessages::response_from_wp_error( $error );
+		return null === $payload ? $error : new \WP_REST_Response( $payload, 200 );
+	}
+
+	/**
 	 * POST /checkout-sessions handler.
 	 *
 	 * @param \WP_REST_Request $request
@@ -120,7 +132,7 @@ class RestApi {
 
 		$result = $this->session_manager->create_session( $body );
 		if ( is_wp_error( $result ) ) {
-			return $result;
+			return $this->error_response( $result );
 		}
 
 		$response_payload = $this->auth->attach_legal_links( $result );
@@ -161,7 +173,7 @@ class RestApi {
 
 		$updated = $this->session_manager->update_session( $session_id, $body );
 		if ( is_wp_error( $updated ) ) {
-			return $updated;
+			return $this->error_response( $updated );
 		}
 
 		$response_payload = $this->auth->attach_legal_links( $updated );
