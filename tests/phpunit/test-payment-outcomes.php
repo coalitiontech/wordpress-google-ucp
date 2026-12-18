@@ -193,7 +193,8 @@ class Test_Payment_Outcomes extends Cucp_Test_Case {
 		$other->amount                     += 100;
 		WC_Stripe_API::$by_id['pi_amount']  = $other;
 		$this->expire_lock( $session['id'] );
-		$this->assertSame( 'unknown', $manager->recover_stuck_session( $session['id'] ) );
+		$this->assertSame( 'needs_merchant', $manager->recover_stuck_session( $session['id'] ), 'Another amount: for the merchant (review round 5, finding 2).' );
+		$this->assertSame( 'amount', SessionManager::needs_merchant()[ $session['id'] ] ?? '' );
 		$this->assertSame( 'complete_in_progress', $this->status( $session['id'] ), 'The claim is kept.' );
 		$this->assertFalse( $this->unpaid( $session['id'] )[0]->is_paid() );
 		$this->assertCount( $calls, WC_Stripe_API::$calls );

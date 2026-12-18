@@ -184,7 +184,7 @@ class SessionManager {
 	}
 
 	/**
-	 * Sessions waiting for the merchant: a payment that is partly refunded or disputed (session id
+	 * Sessions waiting for the merchant: a payment only the merchant can settle (session id
 	 * => reason). The sweep skips them; the Tools tab lists them with a release action.
 	 *
 	 * @return array<string, string>
@@ -198,7 +198,7 @@ class SessionManager {
 	 * Record that a session waits for the merchant.
 	 *
 	 * @param string $session_id Session UUID.
-	 * @param string $reason     partly_refunded or disputed.
+	 * @param string $reason     A PaymentHandler::MERCHANT_REASONS reason, or paid_without_order.
 	 */
 	public static function flag_needs_merchant( string $session_id, string $reason ): void {
 		if ( '' === $session_id ) {

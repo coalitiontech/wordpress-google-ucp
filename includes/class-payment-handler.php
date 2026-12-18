@@ -96,8 +96,8 @@ class StripePaymentAdapter implements PaymentAdapterInterface {
 	public const FLOW_VERSION = '2';
 
 	/**
-	 * Order meta (one row per PaymentIntent id): a partly refunded or disputed payment of this
-	 * checkout that the merchant handled in Stripe and accepted with the Tools action. It no longer
+	 * Order meta (one row per PaymentIntent id): a payment of this checkout in MERCHANT_REASONS
+	 * that the merchant handled in Stripe and accepted with the Tools action. It no longer
 	 * blocks the checkout (review round 4, B).
 	 */
 	public const ACCEPTED_META = '_cucp_accepted_payment_intent';
@@ -389,7 +389,12 @@ class StripePaymentAdapter implements PaymentAdapterInterface {
 			return [ 'state' => 'lookup_failed' ];
 		}
 		if ( (string) ( $intent->metadata->cucp_session_id ?? '' ) !== $session_id ) {
-			return [ 'state' => 'unconfirmed' ]; // On this session's order but not this session's: never linked.
+			// On this session's order but not this session's: never linked; the merchant decides.
+			return [
+				'state'     => 'unconfirmed',
+				'reason'    => 'other_session',
+				'intent_id' => $intent_id,
+			];
 		}
 		$status = (string) ( $intent->status ?? '' );
 		if ( ! $cancel && in_array( $status, [ 'requires_payment_method', 'requires_confirmation', 'requires_action' ], true ) ) {
@@ -570,7 +575,7 @@ class StripePaymentAdapter implements PaymentAdapterInterface {
 	 *   no longer blocks the checkout (review round 4, B);
 	 * - disputed, partly refunded, another amount or currency, or a charge that cannot be read:
 	 *   unconfirmed (with the reason and the PaymentIntent id). Nothing is linked and nothing is
-	 *   charged again; partly refunded and disputed payments wait for the merchant (Tools tab).
+	 *   charged again; those in MERCHANT_REASONS wait for the merchant (Tools tab).
 	 *
 	 * @param object   $intent       Succeeded PaymentIntent.
 	 * @param int|null $amount_minor Expected amount in minor units (null = not checked).
@@ -1069,11 +1074,15 @@ class PaymentHandler {
 	public const CHARGE_LINKED_META = '_cucp_charge_linked_to';
 
 	/**
-	 * Why a payment cannot be linked that only the merchant can settle (refund the rest, answer
-	 * the dispute), then accept with the Tools action. Until then the session is not retried by
-	 * the sweep (review round 4, B).
+	 * Why a payment cannot be linked that only the merchant can settle in Stripe (refund it or the
+	 * rest of it, answer the dispute), then accept with the Tools action. Until then the session
+	 * is not retried by the sweep (review round 4, B). Also another amount or currency than the
+	 * order, a charge that did not succeed, and a payment of another checkout on this checkout's
+	 * order: none of these changes by waiting, so they no longer lock the session for good
+	 * (review round 5, finding 2). Transient reasons (a charge that could not be read, a stale
+	 * Search hit) are still retried.
 	 */
-	public const MERCHANT_REASONS = [ 'partly_refunded', 'disputed' ];
+	public const MERCHANT_REASONS = [ 'partly_refunded', 'disputed', 'amount', 'charge_status', 'other_session' ];
 
 	private Logger $logger;
 
@@ -1594,7 +1603,7 @@ class PaymentHandler {
 	}
 
 	/**
-	 * Merchant action (Tools tab): the partly refunded or disputed payments of a checkout were
+	 * Merchant action (Tools tab): the payments of a checkout that only the merchant can settle were
 	 * handled in Stripe, so they stop blocking it. Each one is recorded on its order (accepted
 	 * PaymentIntent id, order note) and skipped from then on; any other payment of the checkout is
 	 * still checked as usual, so nothing that succeeded is ever ignored.
@@ -1606,7 +1615,9 @@ class PaymentHandler {
 		$accepted = 0;
 		$orders   = self::session_orders( $session_id );
 		for ( $i = 0; $i < 10; $i++ ) {
-			$lookup    = StripePaymentAdapter::lookup_orders_payment( $session_id, $orders );
+			// The same expected amount as reconcile, so an "amount" reason is found here too.
+			[ $expected, $currency ] = self::expected_payment( $session_id );
+			$lookup                  = StripePaymentAdapter::lookup_orders_payment( $session_id, $orders, $expected, $currency );
 			$intent_id = (string) ( $lookup['intent_id'] ?? '' );
 			$reason    = (string) ( $lookup['reason'] ?? '' );
 			if ( 'unconfirmed' !== $lookup['state'] || '' === $intent_id || ! in_array( $reason, self::MERCHANT_REASONS, true ) ) {
@@ -1621,7 +1632,7 @@ class PaymentHandler {
 			}
 			if ( null !== $owner ) {
 				$owner->add_meta_data( StripePaymentAdapter::ACCEPTED_META, $intent_id );
-				/* translators: 1: PaymentIntent id, 2: reason (partly_refunded or disputed). */
+				/* translators: 1: PaymentIntent id, 2: reason code (for example partly_refunded or amount). */
 				$owner->add_order_note( sprintf( __( 'Google UCP: payment %1$s (%2$s) marked as handled in Stripe by the merchant; it no longer blocks this checkout.', 'coalition-google-ucp' ), $intent_id, $reason ) );
 				$owner->save();
 			}
@@ -1629,6 +1640,25 @@ class PaymentHandler {
 			$orders = self::session_orders( $session_id );
 		}
 		return $accepted;
+	}
+
+	/**
+	 * The amount (Stripe minor units) and currency a payment of this checkout must have: from its
+	 * unpaid order (the latest attempt's), else no amount check.
+	 *
+	 * @param string         $session_id Session UUID.
+	 * @param \WC_Order|null $order      The unpaid order, if the caller has it.
+	 * @param string         $currency   The session's currency, if the caller has it.
+	 * @return array{0: ?int, 1: string}
+	 */
+	private static function expected_payment( string $session_id, ?\WC_Order $order = null, string $currency = '' ): array {
+		$order = $order ?? ( self::unpaid_orders( $session_id )[0] ?? null );
+		if ( null === $order ) {
+			return [ null, $currency ];
+		}
+		$currency = '' === $currency ? (string) $order->get_currency() : $currency;
+		$expected = class_exists( '\WC_Stripe_Helper' ) ? (int) \WC_Stripe_Helper::get_stripe_amount( (float) $order->get_total( 'edit' ), strtolower( $currency ) ) : null;
+		return [ $expected, $currency ];
 	}
 
 	/**
@@ -1734,7 +1764,7 @@ class PaymentHandler {
 	 *
 	 * @param array $session Internal session.
 	 * @return array{outcome: string, order_id?: int, reason?: string} outcome: paid, not_paid,
-	 *         unknown, or needs_merchant (a partly refunded or disputed payment: Tools tab).
+	 *         unknown, or needs_merchant (a payment in MERCHANT_REASONS: Tools tab).
 	 */
 	public function reconcile_session( array $session ): array {
 		$session_id = (string) ( $session['id'] ?? '' );
@@ -1766,8 +1796,7 @@ class PaymentHandler {
 				$this->logger->error( 'Order of this checkout has no creation date; payment outcome stays unknown', [ 'session_id' => $session_id ] );
 				return [ 'outcome' => 'unknown' ];
 			}
-			$currency = (string) ( $session['currency'] ?? $order->get_currency() );
-			$expected = class_exists( '\WC_Stripe_Helper' ) ? (int) \WC_Stripe_Helper::get_stripe_amount( (float) $order->get_total( 'edit' ), strtolower( $currency ) ) : null;
+			[ $expected, $currency ] = self::expected_payment( $session_id, $order, (string) ( $session['currency'] ?? '' ) );
 			// Each order's own PaymentIntent, by id; Search/List only for orders from before that.
 			$lookup   = StripePaymentAdapter::lookup_orders_payment( $session_id, $orders, $expected, $currency );
 			$outcome  = [
@@ -1779,7 +1808,7 @@ class PaymentHandler {
 			][ $lookup['state'] ] ?? 'unknown';
 			$reason = (string) ( $lookup['reason'] ?? '' );
 			if ( 'unconfirmed' === $lookup['state'] && in_array( $reason, self::MERCHANT_REASONS, true ) ) {
-				$this->logger->error( 'A Stripe payment for this checkout is partly refunded or disputed; the merchant must settle it (Tools tab)', [ 'session_id' => $session_id, 'reason' => $reason ] );
+				$this->logger->error( 'A Stripe payment for this checkout does not match it (refund, dispute, amount, charge status or another checkout); the merchant must settle it (Tools tab)', [ 'session_id' => $session_id, 'reason' => $reason ] );
 				return [
 					'outcome' => 'needs_merchant',
 					'reason'  => $reason,

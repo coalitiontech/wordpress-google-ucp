@@ -269,6 +269,43 @@ class Test_Charge_After_Release extends Cucp_Test_Case {
 		$this->assertCount( 1, $this->orders_with_stripe_intent( 'pi_stub_2' ) );
 	}
 
+	public function test_a_payment_of_another_amount_waits_for_the_merchant_instead_of_locking_for_good(): void {
+		[ $session ] = $this->charged_after_release();
+		$id          = $session['id'];
+		// The payment that landed is for another amount than this checkout's order (review round 5,
+		// finding 2: for example the total changed after the session was released).
+		WC_Stripe_API::$intents['pi_stub_1']->amount = 3000;
+
+		$this->complete( $id, 'tok_mastercard' );
+		$this->assertSame( SessionManager::STATUS_COMPLETE_IN_PROGRESS, $this->status( $id ) );
+		$this->assertSame( [ $id => 'amount' ], SessionManager::needs_merchant(), 'Listed for the merchant.' );
+
+		// Not called every 5 minutes for good.
+		$this->age_lock( $id );
+		$calls = count( WC_Stripe_API::$paths ) + count( WC_Stripe_API::$calls );
+		$this->assertSame( 1, Plugin::instance()->session_manager->sweep()['needs_merchant'] ?? 0 );
+		$this->assertSame( $calls, count( WC_Stripe_API::$paths ) + count( WC_Stripe_API::$calls ) );
+
+		// The merchant refunds it in Stripe and accepts it: the buyer can pay this checkout.
+		$this->accept_payment_issue( $id );
+		$this->assertSame( SessionManager::STATUS_READY_FOR_COMPLETE, $this->status( $id ) );
+		$data = $this->complete( $id, 'tok_amex' );
+		$this->assertSame( 'completed', $data['status'] );
+		$this->assertCount( 1, $this->orders_with_stripe_intent( 'pi_stub_2' ) );
+		$this->assertSame( [], $this->orders_with_stripe_intent( 'pi_stub_1' ) );
+	}
+
+	public function test_a_payment_of_another_checkout_on_this_order_is_for_the_merchant(): void {
+		[ $session, $order_id ] = $this->charged_after_release();
+		WC_Stripe_API::$intents['pi_stub_1']->metadata = (object) [ 'cucp_session_id' => 'another-checkout' ];
+
+		$lookup = StripePaymentAdapter::lookup_orders_payment( $session['id'], [ wc_get_order( $order_id ) ] );
+
+		$this->assertSame( 'unconfirmed', $lookup['state'] );
+		$this->assertSame( 'other_session', $lookup['reason'] );
+		$this->assertContains( 'other_session', PaymentHandler::MERCHANT_REASONS );
+	}
+
 	public function test_accepting_never_ignores_a_payment_that_kept_its_money(): void {
 		[ $session ] = $this->charged_after_release();
 		$id          = $session['id'];
