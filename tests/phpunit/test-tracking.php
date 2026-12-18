@@ -101,6 +101,32 @@ class Test_Tracking extends Cucp_Test_Case {
 
 		$this->assertNotContains( $order->get_id(), OrderWebhooks::shipped_without_tracking() );
 		$shipped = array_values( array_filter( \Coalition\GoogleUCP\OrderEntity::events( wc_get_order( $order->get_id() ) ), static fn( $e ) => 'shipped' === $e['type'] ) );
-		$this->assertSame( 'https://track.example/T1', end( $shipped )['tracking_url'] );
+		$this->assertCount( 1, $shipped, 'The first shipped event gets the tracking; no second shipped event.' );
+		$this->assertSame( 'https://track.example/T1', $shipped[0]['tracking_url'] );
+		$this->assertSame( 'T1', $shipped[0]['tracking_number'] );
+
+		// Sending again with the same tracking still leaves one shipped event.
+		$webhooks->order_action_send_tracking( wc_get_order( $order->get_id() ) );
+		$shipped = array_values( array_filter( \Coalition\GoogleUCP\OrderEntity::events( wc_get_order( $order->get_id() ) ), static fn( $e ) => 'shipped' === $e['type'] ) );
+		$this->assertCount( 1, $shipped );
+
+		// Each send queued the full order for Google (its snapshot carries the updated event).
+		global $wpdb;
+		$queued = (int) $wpdb->get_var( $wpdb->prepare( "SELECT COUNT(*) FROM {$wpdb->prefix}cucp_webhook_logs WHERE wc_order_id = %d AND event_type = 'shipped'", $order->get_id() ) );
+		$this->assertSame( 3, $queued );
+	}
+
+	public function test_a_second_shipment_with_another_tracking_number_is_its_own_event(): void {
+		$order    = $this->order_with( [ 'tracking_number' => 'T1', 'custom_tracking_link' => 'https://track.example/T1' ] );
+		$webhooks = Plugin::instance()->order_webhooks;
+		$webhooks->on_order_shipped( $order->get_id(), OrderWebhooks::tracking_for( $order ) );
+
+		$order = wc_get_order( $order->get_id() );
+		$order->update_meta_data( '_wc_shipment_tracking_items', [ [ 'tracking_number' => 'T2', 'custom_tracking_link' => 'https://track.example/T2' ] ] );
+		$order->save();
+		$webhooks->order_action_send_tracking( $order );
+
+		$shipped = array_values( array_filter( \Coalition\GoogleUCP\OrderEntity::events( wc_get_order( $order->get_id() ) ), static fn( $e ) => 'shipped' === $e['type'] ) );
+		$this->assertSame( [ 'T1', 'T2' ], array_column( $shipped, 'tracking_number' ) );
 	}
 }

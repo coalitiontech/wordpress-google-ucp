@@ -138,17 +138,36 @@ final class OrderEntity {
 	 */
 	public static function add_fulfillment_event( \WC_Order $order, string $type, array $fields = [] ): array {
 		$events = self::events( $order );
-		$event  = [
+		$clean  = [];
+		foreach ( [ 'tracking_number', 'tracking_url', 'carrier', 'description' ] as $key ) {
+			if ( ! empty( $fields[ $key ] ) ) {
+				$clean[ $key ] = 'tracking_url' === $key ? esc_url_raw( (string) $fields[ $key ] ) : sanitize_text_field( (string) $fields[ $key ] );
+			}
+		}
+		// Tracking for a shipment already reported: the shipped event without tracking (or with the
+		// same tracking number) gets the tracking, so the order Google receives has one shipped
+		// event, not a second one next to the incomplete first (review round 4, F).
+		if ( 'shipped' === $type && ! empty( $clean['tracking_number'] ) ) {
+			for ( $i = count( $events ) - 1; $i >= 0; $i-- ) {
+				$known = $events[ $i ];
+				if ( 'shipped' !== ( $known['type'] ?? '' ) ) {
+					continue;
+				}
+				$missing = empty( $known['tracking_number'] ) || empty( $known['tracking_url'] );
+				if ( $missing || (string) $known['tracking_number'] === $clean['tracking_number'] ) {
+					$events[ $i ] = array_merge( $known, $clean );
+					$order->update_meta_data( self::EVENTS_META, $events );
+					$order->save_meta_data();
+					return $events[ $i ];
+				}
+			}
+		}
+		$event    = [
 			'id'          => sprintf( 'ful_%d_%d', $order->get_id(), count( $events ) + 1 ),
 			'occurred_at' => gmdate( 'Y-m-d\TH:i:s\Z' ),
 			'type'        => sanitize_key( $type ),
 			'line_items'  => self::all_lines( $order ),
-		];
-		foreach ( [ 'tracking_number', 'tracking_url', 'carrier', 'description' ] as $key ) {
-			if ( ! empty( $fields[ $key ] ) ) {
-				$event[ $key ] = 'tracking_url' === $key ? esc_url_raw( (string) $fields[ $key ] ) : sanitize_text_field( (string) $fields[ $key ] );
-			}
-		}
+		] + $clean;
 		$events[] = $event;
 		$order->update_meta_data( self::EVENTS_META, $events );
 		$order->save_meta_data();
