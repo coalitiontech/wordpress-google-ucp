@@ -738,6 +738,9 @@ class Settings {
 			return;
 		}
 
+		// Overview: Merchant Center checklist (manual items).
+		MerchantCenterChecklist::handle_post();
+
 		// Supplementary feed: generate now / new secret URL.
 		if ( isset( $_POST['cucp_feed_action'] ) ) {
 			check_admin_referer( 'cucp_feed_action', 'cucp_feed_nonce' );
@@ -881,6 +884,7 @@ class Settings {
 		</p>
 		<h2><?php esc_html_e( 'Health checks', 'coalition-google-ucp' ); ?></h2>
 		<?php
+		MerchantCenterChecklist::render();
 		$diagnostics = $this->diagnostics();
 		if ( $diagnostics ) {
 			$diagnostics->render_health_checks();

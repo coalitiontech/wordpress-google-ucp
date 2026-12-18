@@ -48,6 +48,7 @@ function cucp_uninstall_site(): void {
 		'cucp_signing_keys',
 		'cucp_jwk_keys',
 		'cucp_feed_state',
+		'cucp_mc_checklist',
 		'cucp_db_version',
 	];
 	foreach ( $options as $option ) {

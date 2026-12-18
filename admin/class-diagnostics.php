@@ -275,6 +275,15 @@ class Diagnostics {
 			];
 		}
 
+		// Merchant Center settings the plugin cannot read (Overview checklist).
+		$open     = MerchantCenterChecklist::open_items();
+		$checks[] = [
+			'label'   => __( 'Merchant Center setup', 'coalition-google-ucp' ),
+			'status'  => [] === $open ? 'ok' : 'warning',
+			/* translators: %d: number of items. */
+			'message' => [] === $open ? __( 'All manual checks confirmed.', 'coalition-google-ucp' ) : sprintf( __( '%d manual check(s) not confirmed yet (return policy, customer support and others): see "Merchant Center setup" above.', 'coalition-google-ucp' ), count( $open ) ),
+		];
+
 		// Order webhooks: Google requires order updates after checkout.
 		$checks[] = \Coalition\GoogleUCP\Options::enabled( 'cap_order' )
 			? [
