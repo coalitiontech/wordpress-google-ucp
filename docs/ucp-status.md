@@ -151,7 +151,7 @@ just additions.
 | S7 | Medium | **Static CSRF-like exposure in retry link**: `check_admin_referer( 'cucp_retry_' . $_GET[..] )` uses unsanitized input in the nonce action (diagnostics.php:44). Low impact, but it should be sanitized first. | class-diagnostics.php:44 |
 | S8 | Medium · fixed in step 11 (Settings API, `manage_woocommerce` per group, `environment` whitelisted, secrets never re-posted) | **Settings page saves on any `admin_init` request carrying the POST field** and re-posts secrets as hidden inputs; no whitelist validation of `environment` (any string) which also decides whether HTTPS is enforced. | settings.php:50-71 |
 | S9 | Medium · fixed (review finding 8: HTTPS in every environment except localhost; no default environment) | **HTTPS is enforced only when `environment` = production, and only for REST.** Discovery and sandbox accept HTTP; default environment is sandbox (activator:101), so a fresh install accepts HTTP bearer tokens. | class-auth.php:24-33 |
-| S10 | Fixed (step 12) | **Session IDs/PII.** Full payload (addresses, email) stored in `payload` with 24 h TTL; no purge cron for expired sessions; webhook logs hold full payloads and responses forever. | class-activator.php:42; webhooks.php:276 |
+| S10 | Fixed (step 12; payload encrypted and privacy exporter/eraser in review finding 10) | **Session IDs/PII.** Full payload (addresses, email) stored in `payload` with 24 h TTL; no purge cron for expired sessions; webhook logs hold full payloads and responses forever. | class-activator.php:42; webhooks.php:276 |
 | S11 | Medium | **Webhook target host is filterable** (`cucp_order_webhook_url`) while the request carries a signed body; acceptable if filtered by trusted code, but there is no allow-list. | class-order-webhooks.php:328 |
 | S12 | Low | **`Access-Control-Allow-Origin: *` and public cache on discovery** is fine for a public profile, but the profile also exposes `partner_id` and the Google Pay merchant ID. | class-discovery.php:89,149 |
 | S13 | Fixed (step 12) | **No uninstall cleanup of keys/tables/options.** | none |
@@ -248,6 +248,18 @@ Proposed final structure (option names keep the `cucp_` prefix): the AGENTS.md t
 Google MVP steps 1–12 and the local part of step 13 are done on `feat/google-mvp` (conformance: 11 failures left, all needing staging or refused by design; ucp-schema: all responses valid). Next, needs a public HTTPS staging site and Google access: order-webhook conformance tests against Google's sandbox, SLO/latency run, Merchant Center UCP integration hub validation. Before launch: set the item-id format (and item_group_id) to match the store's Merchant Center feed plugin, tick the Overview checklist, and confirm the open questions in section 6.
 
 ## 10. Change log
+
+### 2026-12-18: review finding 10: session PII encrypted, privacy exporter and eraser (branch `feat/google-mvp`, schema 1.1.2)
+
+- Session payloads in `wp_cucp_sessions` (buyer name, email, phone, addresses) are encrypted at rest with AES-256-GCM (`Secrets`, the same key as the other stored secrets). A new column `email_hash` (keyed HMAC of the lower-case email) lets privacy requests find a person's sessions without decrypting every row.
+- Migration (DB version 1.1.2): existing plain JSON rows are encrypted in batches of 200 and get their email hash. Until then plain rows are still read.
+- WordPress privacy tools (https://developer.wordpress.org/plugins/privacy/), new class `Privacy`:
+  - Exporter "Google UCP checkout sessions": session id, status, created, order, email, name, phone, shipping address.
+  - Eraser: deletes the person's sessions. A session in `complete_in_progress` is kept until it finishes (reported as retained). Stored webhook payloads of the person's orders (found by billing email) are replaced by the masked copy. An event still waiting to be sent to Google is kept until delivered. Orders themselves are covered by WooCommerce's own exporter and eraser.
+  - Suggested privacy policy text (Settings > Privacy).
+- The Diagnostics session table decrypts, then masks, before showing a payload.
+- Not covered: Idempotency-Key results (encrypted, deleted after 48 h, not linked to an email).
+- Tests: tests/phpunit/test-session-privacy.php (5: encrypted at rest and on update, migration, exporter, eraser, policy text).
 
 ### 2026-12-18: review finding 8: environment, HTTPS and simulated payments (branch `feat/google-mvp`)
 

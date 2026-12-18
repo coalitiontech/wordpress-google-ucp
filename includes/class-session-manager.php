@@ -149,7 +149,31 @@ class SessionManager {
 	 * @return string
 	 */
 	public static function encode_payload( array $session ): string {
-		return (string) wp_json_encode( $session );
+		// Encrypted at rest (AES-256-GCM, Secrets): the payload holds the buyer's name, email,
+		// phone and addresses.
+		return Secrets::encrypt( (string) wp_json_encode( $session ) );
+	}
+
+	/**
+	 * Keyed hash of the buyer email (column email_hash), so privacy requests can find the
+	 * session without decrypting every row. '' when there is no email.
+	 *
+	 * @param array $session Session payload.
+	 * @return string
+	 */
+	public static function email_hash( array $session ): string {
+		$email = strtolower( trim( (string) ( $session['buyer']['email'] ?? '' ) ) );
+		return '' === $email ? '' : self::hash_email( $email );
+	}
+
+	/**
+	 * Keyed hash of an email address.
+	 *
+	 * @param string $email Email.
+	 * @return string
+	 */
+	public static function hash_email( string $email ): string {
+		return Secrets::hash( 'email:' . strtolower( trim( $email ) ) );
 	}
 
 	/**
@@ -159,7 +183,9 @@ class SessionManager {
 	 * @return array|null
 	 */
 	public static function decode_payload( string $stored ): ?array {
-		$payload = json_decode( $stored, true );
+		// Rows written before 1.1.2 are plain JSON until the upgrade encrypts them.
+		$json    = '' !== $stored && '{' === $stored[0] ? $stored : (string) Secrets::decrypt( $stored );
+		$payload = json_decode( $json, true );
 		return is_array( $payload ) ? $payload : null;
 	}
 
@@ -189,8 +215,8 @@ class SessionManager {
 	private function guarded_write( string $session_id, string $status, array $session, array $expected, ?int $order_id = null ): bool {
 		global $wpdb;
 		$table  = $wpdb->prefix . 'cucp_sessions';
-		$set    = 'status = %s, payload = %s, updated_at = %s' . ( null !== $order_id ? ', wc_order_id = %d' : '' );
-		$values = [ $status, self::encode_payload( $session ), current_time( 'mysql', true ) ];
+		$set    = 'status = %s, payload = %s, email_hash = %s, updated_at = %s' . ( null !== $order_id ? ', wc_order_id = %d' : '' );
+		$values = [ $status, self::encode_payload( $session ), self::email_hash( $session ), current_time( 'mysql', true ) ];
 		if ( null !== $order_id ) {
 			$values[] = $order_id;
 		}
@@ -261,11 +287,12 @@ class SessionManager {
 				'session_id' => $session['id'],
 				'status'     => $session['status'],
 				'payload'    => self::encode_payload( $session ),
+				'email_hash' => self::email_hash( $session ),
 				'created_at' => $now_gmt,
 				'updated_at' => $now_gmt,
 				'expires_at' => gmdate( 'Y-m-d H:i:s', $expires_ts ),
 			],
-			[ '%s', '%s', '%s', '%s', '%s', '%s' ]
+			[ '%s', '%s', '%s', '%s', '%s', '%s', '%s' ]
 		);
 
 		if ( false === $inserted ) {

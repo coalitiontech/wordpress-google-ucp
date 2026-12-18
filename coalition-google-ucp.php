@@ -101,6 +101,7 @@ final class Plugin {
 	public ?OrderWebhooks $order_webhooks = null;
 	public ?SupplementaryFeed $feed = null;
 	public ?Retention $retention = null;
+	public ?Privacy $privacy = null;
 	public ?Logger $logger = null;
 	public ?Admin\Settings $settings = null;
 	public ?Admin\Diagnostics $diagnostics = null;
@@ -159,6 +160,7 @@ final class Plugin {
 		$this->order_webhooks  = new OrderWebhooks( $this->logger, $this->auth );
 		$this->feed            = new SupplementaryFeed( $this->logger );
 		$this->retention       = new Retention( $this->logger );
+		$this->privacy         = new Privacy();
 
 		if ( is_admin() ) {
 			$this->settings    = new Admin\Settings();

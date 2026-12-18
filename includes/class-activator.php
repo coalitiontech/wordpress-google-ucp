@@ -14,7 +14,7 @@ class Activator {
 	/**
 	 * Database schema version (1.1.0: Idempotency-Key table).
 	 */
-	public const DB_VERSION = '1.1.1';
+	public const DB_VERSION = '1.1.2';
 
 	/**
 	 * Run plugin activation routines.
@@ -51,6 +51,7 @@ class Activator {
 			session_id varchar(64) NOT NULL,
 			status varchar(32) NOT NULL DEFAULT 'incomplete',
 			payload longtext NOT NULL,
+			email_hash char(64) NOT NULL DEFAULT '',
 			wc_order_id bigint(20) unsigned DEFAULT NULL,
 			created_at datetime NOT NULL,
 			updated_at datetime NOT NULL,
@@ -59,7 +60,8 @@ class Activator {
 			UNIQUE KEY session_id (session_id),
 			KEY status (status),
 			KEY wc_order_id (wc_order_id),
-			KEY expires_at (expires_at)
+			KEY expires_at (expires_at),
+			KEY email_hash (email_hash)
 		) {$charset_collate};";
 
 		// 2. Webhook delivery logs table.
@@ -114,7 +116,34 @@ class Activator {
 			// phpcs:enable WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.DirectDatabaseQuery
 		}
 
+		// 1.1.2: session payloads are encrypted at rest, with a keyed email hash for privacy requests.
+		if ( '0' !== $previous && version_compare( $previous, '1.1.2', '<' ) ) {
+			self::encrypt_session_payloads();
+		}
+
 		update_option( 'cucp_db_version', self::DB_VERSION );
+	}
+
+	/**
+	 * Encrypt session payloads still stored as plain JSON (rows from before 1.1.2).
+	 *
+	 * @return int Rows encrypted.
+	 */
+	public static function encrypt_session_payloads(): int {
+		global $wpdb;
+		$table = $wpdb->prefix . 'cucp_sessions';
+		$done  = 0;
+		do {
+			$rows = $wpdb->get_results( $wpdb->prepare( "SELECT id, payload FROM {$table} WHERE payload LIKE %s ORDER BY id LIMIT 200", '{%' ), ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+			foreach ( $rows as $row ) {
+				$session = SessionManager::decode_payload( (string) $row['payload'] );
+				$session = is_array( $session ) ? $session : [];
+				$wpdb->update( $table, [ 'payload' => SessionManager::encode_payload( $session ), 'email_hash' => SessionManager::email_hash( $session ) ], [ 'id' => (int) $row['id'] ], [ '%s', '%s' ], [ '%d' ] );
+				++$done;
+			}
+			$batch = count( $rows );
+		} while ( 200 === $batch );
+		return $done;
 	}
 
 	/**

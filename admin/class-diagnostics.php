@@ -388,7 +388,7 @@ class Diagnostics {
 			</thead>
 			<tbody>
 				<?php foreach ( $sessions as $sess ) :
-					$decoded_payload = json_decode( \Coalition\GoogleUCP\PiiMasker::mask_json( (string) $sess['payload'] ) );
+					$decoded_payload = json_decode( \Coalition\GoogleUCP\PiiMasker::mask_json( (string) wp_json_encode( SessionManager::decode_payload( (string) $sess['payload'] ) ?? [] ) ) );
 				?>
 					<tr>
 						<td><code><?php echo esc_html( $sess['session_id'] ); ?></code></td>
