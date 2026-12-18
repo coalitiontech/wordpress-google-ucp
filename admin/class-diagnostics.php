@@ -105,6 +105,7 @@ class Diagnostics {
 			'completed'      => __( 'The payment was confirmed (paid order, or a succeeded payment in Stripe), so the session was marked completed.', 'coalition-google-ucp' ),
 			'released'       => __( 'Session released: Stripe confirmed that no payment was taken. The buyer can complete it again.', 'coalition-google-ucp' ),
 			'unknown'        => __( 'Not released: the payment could not be confirmed with Stripe (unreachable, or a payment is still processing). Try again later; nothing was changed.', 'coalition-google-ucp' ),
+			'released_to_link' => __( 'Session released: a payment for this checkout went through but its order was deleted. The buyer\'s next completion creates the order and uses that payment; no second charge.', 'coalition-google-ucp' ),
 			'needs_merchant' => __( 'Not released: a payment for this checkout is partly refunded or disputed. Settle it in Stripe (refund the rest, or answer the dispute), then use "Payment handled in Stripe, release".', 'coalition-google-ucp' ),
 			'not_stuck'      => __( 'This session is no longer in progress.', 'coalition-google-ucp' ),
 		];

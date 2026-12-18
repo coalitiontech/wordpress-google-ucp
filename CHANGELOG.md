@@ -17,14 +17,15 @@ cart, identity linking, loyalty, MCP and A2A are not offered.
 - **Requirements:** WooCommerce 11.0 or later (was 9.0), because the
   WooCommerce Stripe Gateway used for Google Pay requires 11.x. PHP 8.2 and
   WordPress 6.5 minimums are unchanged.
-- **Database:** schema 1.1.4, applied automatically on the first request after
+- **Database:** schema 1.1.5, applied automatically on the first request after
   updating (no manual step): the table `wp_cucp_idempotency`; delivery state
   columns on `wp_cucp_webhook_logs` (existing rows are classified, and events
   still being retried are kept and re-queued); encrypted session payloads with
   an email hash column (existing rows are encrypted in batches of up to 1,000
   per run, continued by the 5-minute background job); and a `version` column
-  on `wp_cucp_sessions`; and the table `wp_cucp_oauth_tokens` (OAuth access
-  tokens, stored as hashes).
+  on `wp_cucp_sessions`; the table `wp_cucp_oauth_tokens` (OAuth access
+  tokens, stored as hashes); and a `payment_intents` column on
+  `wp_cucp_sessions` (the Stripe PaymentIntent id of every payment attempt).
 - **Environment:** there is no default any more. New installs must choose
   Sandbox or Production on the General tab; until then the UCP endpoints answer
   503. The choice must match the WooCommerce Stripe Gateway mode (Sandbox =
@@ -255,6 +256,12 @@ cart, identity linking, loyalty, MCP and A2A are not offered.
     confirm call; if it did not stick, nothing is confirmed.
   - **Resending tracking** updates the shipped event that had none, instead
     of adding a second shipped event.
+  - **Deleted or trashed orders.** Every payment attempt's PaymentIntent id is
+    also recorded on the session (schema 1.1.5) before the confirm call.
+    Recovery and every new attempt check those ids with Stripe even when the
+    order is gone, so "not paid" is never decided for a recorded
+    PaymentIntent without fetching it. A payment whose order was deleted is
+    linked to the order of the buyer's next attempt, never charged again.
 - Every bad line item is reported in one response as `messages[]` with paths,
   instead of failing on the first one.
 - Webhook and lock timestamps are in UTC. `Webhook-Timestamp` uses RFC 3339

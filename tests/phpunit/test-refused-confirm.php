@@ -15,7 +15,8 @@ use Coalition\GoogleUCP\StripePaymentAdapter;
 
 class Test_Refused_Confirm extends Cucp_Test_Case {
 
-	private const SESSION = '0f9a7c1e-4b2d-4e8f-9a6b-1c2d3e4f5a6b';
+	/** Session the attempts belong to (a real row: PaymentIntent ids are recorded on it). */
+	private string $session = '';
 
 	public function set_up(): void {
 		parent::set_up();
@@ -24,6 +25,7 @@ class Test_Refused_Confirm extends Cucp_Test_Case {
 		}
 		WC_Stripe_API::reset();
 		WC_Stripe_Helper::$connected = true;
+		$this->session               = (string) $this->create_ready_session()['id'];
 	}
 
 	public function tear_down(): void {
@@ -36,7 +38,7 @@ class Test_Refused_Confirm extends Cucp_Test_Case {
 	/** One attempt of the session: a new pending order (no earlier orders passed in). */
 	private function charge( string $token, array $extra = [] ): array {
 		$order = wc_create_order();
-		$order->update_meta_data( '_cucp_session_id', self::SESSION );
+		$order->update_meta_data( '_cucp_session_id', $this->session );
 		$order->save();
 		return ( new StripePaymentAdapter() )->charge(
 			$token,
@@ -44,7 +46,7 @@ class Test_Refused_Confirm extends Cucp_Test_Case {
 			'USD',
 			$order,
 			$extra + [
-				'session_id' => self::SESSION,
+				'session_id' => $this->session,
 				'attempt'    => 1,
 			]
 		);
@@ -55,7 +57,7 @@ class Test_Refused_Confirm extends Cucp_Test_Case {
 		$this->assertTrue( $first['success'] );
 
 		// Same attempt key, same parameters: Stripe returns the saved create response.
-		$key    = StripePaymentAdapter::attempt_key( self::SESSION, 1, 2500, 'USD' );
+		$key    = StripePaymentAdapter::attempt_key( $this->session, 1, 2500, 'USD' );
 		$filter = static fn() => $key;
 		add_filter( 'wc_stripe_idempotency_key', $filter, 99 );
 		$replay = WC_Stripe_API::request( WC_Stripe_API::creates()[0][1], 'payment_intents' );
@@ -68,23 +70,43 @@ class Test_Refused_Confirm extends Cucp_Test_Case {
 	}
 
 	public function test_a_refused_confirm_of_a_paid_payment_intent_links_it_without_a_second_charge(): void {
-		// Attempt 1 charged, but the response was lost and its order lost track of it.
-		WC_Stripe_API::$throw_after_charge = true;
-		$lost                              = $this->charge( 'tok_visa' );
-		WC_Stripe_API::$throw_after_charge = false;
-		$this->assertTrue( $lost['unknown'] );
+		// Attempt 1 created its PaymentIntent but stopped before the confirm.
+		$this->charge( 'tok_visa', [ 'can_charge' => static fn() => false ] );
+		$this->assertSame( 'requires_payment_method', WC_Stripe_API::$intents['pi_stub_1']->status );
 
-		// The same attempt again, with a new single-use token: the create replays the original
-		// response (requires_payment_method), Stripe refuses the confirm, the live status decides.
+		// The same attempt again, with a new single-use token. Its lookup sees an unpaid
+		// PaymentIntent; then another process confirms it before this request's create. The create
+		// replays the original response (requires_payment_method), Stripe refuses the confirm, and
+		// the live status decides.
+		WC_Stripe_API::$on_request = static function ( string $api ) {
+			if ( 'payment_intents' === $api && 'requires_payment_method' === WC_Stripe_API::$intents['pi_stub_1']->status ) {
+				WC_Stripe_API::charge_intent( 'pi_stub_1' );
+			}
+		};
 		$result = $this->charge( 'tok_mastercard' );
 
 		$this->assertTrue( $result['success'], 'Linked, not "nothing charged".' );
 		$this->assertTrue( $result['reused'] );
 		$this->assertSame( 'ch_stub_1', $result['transaction_id'] );
 		$this->assertFalse( $result['advance_attempt'] ?? false );
+		$this->assertCount( 1, WC_Stripe_API::confirms(), 'One confirm, refused.' );
 		$this->assertCount( 1, WC_Stripe_API::$intents, 'One PaymentIntent.' );
-		$this->assertSame( 'succeeded', WC_Stripe_API::$intents['pi_stub_1']->status );
-		$this->assertContains( 'payment_intents/pi_stub_1?expand[]=latest_charge', WC_Stripe_API::$paths, 'Fetched by id.' );
+		$this->assertSame( [], WC_Stripe_API::cancels(), 'The caller\'s own attempt is not cancelled by its lookup.' );
+	}
+
+	public function test_a_paid_payment_intent_recorded_on_the_session_is_linked_before_any_confirm(): void {
+		// Attempt 1 charged, but the response was lost and its order is not passed in (deleted).
+		WC_Stripe_API::$throw_after_charge = true;
+		$lost                              = $this->charge( 'tok_visa' );
+		WC_Stripe_API::$throw_after_charge = false;
+		$this->assertTrue( $lost['unknown'] );
+
+		$result = $this->charge( 'tok_mastercard' );
+
+		$this->assertTrue( $result['success'] );
+		$this->assertTrue( $result['reused'] );
+		$this->assertSame( 0, $result['source_order_id'] );
+		$this->assertCount( 1, WC_Stripe_API::confirms(), 'Found by id from the session record: no second confirm.' );
 	}
 
 	public function test_a_repeat_with_the_same_token_gets_the_saved_success(): void {

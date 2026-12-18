@@ -14,7 +14,7 @@ class Activator {
 	/**
 	 * Database schema version (1.1.0: Idempotency-Key table; 1.1.3: session row version).
 	 */
-	public const DB_VERSION = '1.1.4';
+	public const DB_VERSION = '1.1.5';
 
 	/** Payload encryption migration: rows per query, rows per call, progress option. */
 	public const ENCRYPT_BATCH   = 200;
@@ -58,6 +58,7 @@ class Activator {
 			payload longtext NOT NULL,
 			email_hash char(64) NOT NULL DEFAULT '',
 			version bigint(20) unsigned NOT NULL DEFAULT 0,
+			payment_intents text NULL,
 			wc_order_id bigint(20) unsigned DEFAULT NULL,
 			created_at datetime NOT NULL,
 			updated_at datetime NOT NULL,

@@ -146,6 +146,44 @@ class SessionManager {
 	}
 
 	/**
+	 * Record a PaymentIntent of this session on the session row itself (column payment_intents,
+	 * schema 1.1.5), so recovery can always check Stripe by id, even when the order that carried
+	 * the id was deleted or trashed. Tokens: "a{attempt}:{id}" for a payment attempt, "ok:{id}" for
+	 * one the merchant accepted. Appended atomically; the row version and lock are not touched (the
+	 * /complete claim stays valid). Read back to confirm it was stored.
+	 *
+	 * @param string $session_id Session UUID.
+	 * @param string $token      Token.
+	 * @return bool Whether the token is stored.
+	 */
+	public static function record_payment_intent( string $session_id, string $token ): bool {
+		global $wpdb;
+		if ( '' === $session_id || ! preg_match( '/^(a[0-9]+|ok):[A-Za-z0-9_]+$/', $token ) ) {
+			return false;
+		}
+		$table = $wpdb->prefix . 'cucp_sessions';
+		$wpdb->query( $wpdb->prepare( "UPDATE {$table} SET payment_intents = CONCAT(COALESCE(payment_intents, ','), %s) WHERE session_id = %s AND LOCATE(%s, COALESCE(payment_intents, '')) = 0", $token . ',', $session_id, ',' . $token . ',' ) ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.DirectDatabaseQuery
+		return in_array( $token, self::payment_intent_tokens( $session_id ), true );
+	}
+
+	/**
+	 * PaymentIntent tokens recorded on a session (see record_payment_intent()), read from the
+	 * database.
+	 *
+	 * @param string $session_id Session UUID.
+	 * @return string[]
+	 */
+	public static function payment_intent_tokens( string $session_id ): array {
+		global $wpdb;
+		if ( '' === $session_id ) {
+			return [];
+		}
+		$table = $wpdb->prefix . 'cucp_sessions';
+		$value = (string) $wpdb->get_var( $wpdb->prepare( "SELECT payment_intents FROM {$table} WHERE session_id = %s", $session_id ) ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.DirectDatabaseQuery
+		return array_values( array_filter( explode( ',', $value ) ) );
+	}
+
+	/**
 	 * Sessions waiting for the merchant: a payment that is partly refunded or disputed (session id
 	 * => reason). The sweep skips them; the Tools tab lists them with a release action.
 	 *
@@ -705,8 +743,9 @@ class SessionManager {
 	 *
 	 * @param string $session_id Session UUID.
 	 * @param bool   $force      Ignore the lock timeout (admin action).
-	 * @return string 'completed', 'released', 'unknown', 'needs_merchant' (a partly refunded or
-	 *                disputed payment: Tools tab), 'too_recent' or 'not_stuck'.
+	 * @return string 'completed', 'released', 'released_to_link' (paid, but its order was deleted:
+	 *                the next /complete links the payment), 'unknown', 'needs_merchant' (a partly
+	 *                refunded or disputed payment: Tools tab), 'too_recent' or 'not_stuck'.
 	 */
 	public function recover_stuck_session( string $session_id, bool $force = false ): string {
 		global $wpdb;
@@ -756,6 +795,22 @@ class SessionManager {
 			return 'needs_merchant';
 		}
 		self::clear_needs_merchant( $session_id );
+
+		if ( 'release_to_link' === ( $result['outcome'] ?? '' ) ) {
+			// Paid, but the order was deleted: back to ready_for_complete with the same attempt, so
+			// the next /complete creates the order and links the recorded payment (no new charge).
+			$released = $wpdb->query(
+				$wpdb->prepare(
+					"UPDATE {$table_name} SET status = %s, updated_at = %s, version = version + 1 WHERE session_id = %s AND status = %s AND updated_at = %s", // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+					self::STATUS_READY_FOR_COMPLETE,
+					current_time( 'mysql', true ),
+					$session_id,
+					self::STATUS_COMPLETE_IN_PROGRESS,
+					$now
+				)
+			);
+			return 1 === $released ? 'released_to_link' : 'not_stuck';
+		}
 
 		if ( 'paid' === ( $result['outcome'] ?? '' ) && ! empty( $result['order_id'] ) ) {
 			$this->mark_completed( $session_id, (int) $result['order_id'] );

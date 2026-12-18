@@ -209,6 +209,7 @@ Dropped from the earlier plan (out of scope): cart, identity linking, loyalty, c
 10. ~~Judgment calls from the review fixes~~ Accepted 2026-12-18: the payment attempt also advances after Stripe-confirmed no-charge errors and reconciliation "not paid"; existing installs keep their stored environment; the trusted-host default above; the Overview alert counts webhook failures from the last 7 days; the privacy eraser keeps sessions being completed and webhook events not yet delivered.
 11. **Confirm with Google (launch blocker): which auth header Google sends.** Google's authentication guide allows an API key in `X-API-Key` or OAuth 2.0 (recommended) sent as `Authorization: Bearer <access token>`. Both are accepted now (review round 3). Confirm with Google which one its platform will use for this merchant and, for OAuth, the token URL and client credentials to register. If it is Bearer, check that the host passes the `Authorization` header through to PHP.
 12. **Confirm with Google: do digital orders skip "shipped"?** Google's order-lifecycle guide requires shipped (with tracking number and URL) before delivered and says nothing about digital orders. Today a digital order (no shipping address or shipping line) gets "created", then "delivered" without "shipped" when it is marked completed (class-order-webhooks.php, on_order_completed). Ask whether Google accepts that, or expects something else.
+13. **Confirm with Google: shipping line type, `fulfillment` or `fee`?** The native-checkout-api page (2026-04-08) shows shipping as `{"type": "fulfillment", "display_text": "Shipping"}`, but the order-lifecycle examples show it as `{"type": "fee", "display_text": "Shipping"}`. Checkout and order webhooks both send `fulfillment` today (labelled "Shipping" in tax-inclusive stores). Ask which type Google expects on the order entity.
 
 ## 7. Sample supplementary feed rows
 
@@ -254,6 +255,13 @@ Proposed final structure (option names keep the `cucp_` prefix): the AGENTS.md t
 Google MVP steps 1–12 and the local part of step 13 are done on `feat/google-mvp` (conformance: 11 failures left, all needing staging or refused by design; ucp-schema: all responses valid). Next, needs a public HTTPS staging site and Google access: order-webhook conformance tests against Google's sandbox, SLO/latency run, Merchant Center UCP integration hub validation. Before launch: set the item-id format (and item_group_id) to match the store's Merchant Center feed plugin, tick the Overview checklist, and confirm the open questions in section 6.
 
 ## 10. Change log
+
+### 2026-12-18: deleted-order edge case (branch `feat/google-mvp`, schema 1.1.5)
+
+- Every payment attempt's PaymentIntent id is recorded on the session row (`wp_cucp_sessions.payment_intents`, tokens `a{attempt}:{id}`; `ok:{id}` for one the merchant accepted), appended atomically without touching the row version or lock, and read back before the confirm call (no record: nothing is confirmed).
+- Every lookup (before a charge and in recovery) fetches the session-recorded ids by id too, so an order that was deleted, trashed or moved to another status no longer hides a payment. Recovery with no unpaid order decides "not paid" only when no PaymentIntent was recorded, or after Stripe said so for each. A payment that went through with its order gone releases the session (`released_to_link`) and the next /complete links it to its new order.
+- A retry of the same attempt does not cancel its own PaymentIntent (it is about to confirm it).
+- Tests: test-deleted-order.php (deleted and trashed order then retry: no second charge; recovery fetches before "not paid"; unreadable stays unknown; same-attempt retry). Open question 13 added (shipping line type).
 
 ### 2026-12-18: review round 4 (branch `feat/google-mvp`)
 

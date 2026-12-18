@@ -105,6 +105,9 @@ class Test_Payment_Outcomes extends Cucp_Test_Case {
 			$order->delete_meta_data( StripePaymentAdapter::FLOW_META );
 			$order->save();
 		}
+		// Sessions from before this flow have no PaymentIntent recorded on them either.
+		global $wpdb;
+		$wpdb->update( $wpdb->prefix . 'cucp_sessions', [ 'payment_intents' => null ], [ 'session_id' => $session_id ] );
 	}
 
 	/**

@@ -235,17 +235,40 @@ class StripePaymentAdapter implements PaymentAdapterInterface {
 	 * @param \WC_Order[] $orders       Earlier orders of the session (unpaid and cancelled).
 	 * @param int|null    $amount_minor Expected amount in minor units (null = not checked).
 	 * @param string      $currency     Expected currency ('' = not checked).
+	 * @param int         $attempt      The caller's own attempt (0 = none, e.g. recovery): its
+	 *                                  PaymentIntent is about to be confirmed by the caller, so an
+	 *                                  unpaid one is left as is instead of being cancelled.
 	 * @return array{state: string, intent?: object, order_id?: int, reason?: string, intent_id?: string} state:
 	 *               succeeded (intent set; order_id = the order that carries it), processing,
 	 *               unconfirmed (reason: amount, refunded, disputed...), none, or lookup_failed.
 	 */
-	public static function lookup_orders_payment( string $session_id, array $orders, ?int $amount_minor = null, string $currency = '' ): array {
+	public static function lookup_orders_payment( string $session_id, array $orders, ?int $amount_minor = null, string $currency = '', int $attempt = 0 ): array {
 		return self::within_deadline(
-			static function () use ( $session_id, $orders, $amount_minor, $currency ): array {
+			static function () use ( $session_id, $orders, $amount_minor, $currency, $attempt ): array {
 				$states   = [];
 				$legacy   = [];
 				$held     = null;
-				$accepted = self::accepted_intents( $orders );
+				$recorded = self::recorded_intents( $session_id );
+				$accepted = array_merge( self::accepted_intents( $orders ), $recorded['accepted'] );
+				$on_order = [];
+				foreach ( $orders as $order ) {
+					$on_order[] = (string) $order->get_meta( self::INTENT_META );
+				}
+				// PaymentIntents recorded on the session whose order is gone (deleted, trashed, or in
+				// another status): fetched by id too, never assumed unpaid.
+				foreach ( $recorded['attempts'] as $intent_id => $intent_attempt ) {
+					if ( in_array( $intent_id, $on_order, true ) || in_array( $intent_id, $accepted, true ) ) {
+						continue;
+					}
+					$result = self::settle_intent( $intent_id, $session_id, $amount_minor, $currency, $intent_attempt !== $attempt );
+					if ( 'succeeded' === $result['state'] ) {
+						return $result + [ 'order_id' => 0 ];
+					}
+					if ( 'unconfirmed' === $result['state'] && null === $held ) {
+						$held = $result + [ 'order_id' => 0 ];
+					}
+					$states[] = $result['state'];
+				}
 				foreach ( $orders as $order ) {
 					$intent_id = (string) $order->get_meta( self::INTENT_META );
 					if ( '' !== $intent_id ) {
@@ -295,6 +318,29 @@ class StripePaymentAdapter implements PaymentAdapterInterface {
 	}
 
 	/**
+	 * PaymentIntents recorded on the session row (SessionManager::record_payment_intent()).
+	 *
+	 * @param string $session_id Session UUID.
+	 * @return array{attempts: array<string, int>, accepted: string[]} attempts: id => attempt.
+	 */
+	private static function recorded_intents( string $session_id ): array {
+		$attempts = [];
+		$accepted = [];
+		foreach ( SessionManager::payment_intent_tokens( $session_id ) as $token ) {
+			[ $kind, $intent_id ] = array_pad( explode( ':', $token, 2 ), 2, '' );
+			if ( 'ok' === $kind ) {
+				$accepted[] = $intent_id;
+			} elseif ( '' !== $intent_id ) {
+				$attempts[ $intent_id ] = (int) substr( $kind, 1 );
+			}
+		}
+		return [
+			'attempts' => $attempts,
+			'accepted' => $accepted,
+		];
+	}
+
+	/**
 	 * PaymentIntent ids the merchant accepted (handled in Stripe) on any of these orders.
 	 *
 	 * @param \WC_Order[] $orders Orders.
@@ -333,9 +379,11 @@ class StripePaymentAdapter implements PaymentAdapterInterface {
 	 * @param string   $session_id   Session UUID.
 	 * @param int|null $amount_minor Expected amount in minor units (null = not checked).
 	 * @param string   $currency     Expected currency ('' = not checked).
+	 * @param bool     $cancel       Cancel one that has not completed (false: the caller's own
+	 *                               attempt, about to be confirmed by the caller: counts as unpaid).
 	 * @return array{state: string, intent?: object, reason?: string, intent_id?: string}
 	 */
-	private static function settle_intent( string $intent_id, string $session_id, ?int $amount_minor, string $currency ): array {
+	private static function settle_intent( string $intent_id, string $session_id, ?int $amount_minor, string $currency, bool $cancel = true ): array {
 		$intent = self::fetch_intent( $intent_id );
 		if ( null === $intent ) {
 			return [ 'state' => 'lookup_failed' ];
@@ -344,6 +392,9 @@ class StripePaymentAdapter implements PaymentAdapterInterface {
 			return [ 'state' => 'unconfirmed' ]; // On this session's order but not this session's: never linked.
 		}
 		$status = (string) ( $intent->status ?? '' );
+		if ( ! $cancel && in_array( $status, [ 'requires_payment_method', 'requires_confirmation', 'requires_action' ], true ) ) {
+			return [ 'state' => 'none' ];
+		}
 		if ( in_array( $status, [ 'requires_payment_method', 'requires_confirmation', 'requires_action' ], true ) ) {
 			$cancelled = self::stripe_post( 'payment_intents/' . rawurlencode( $intent_id ) . '/cancel' );
 			if ( is_object( $cancelled ) && 'canceled' === (string) ( $cancelled->status ?? '' ) ) {
@@ -718,8 +769,10 @@ class StripePaymentAdapter implements PaymentAdapterInterface {
 		// crashed before the order was marked paid), link that PaymentIntent instead.
 		$amount_minor = (int) \WC_Stripe_Helper::get_stripe_amount( $amount, strtolower( $currency ) );
 		$prior        = array_values( array_filter( (array) ( $extra_params['prior_orders'] ?? [] ), static fn( $o ) => $o instanceof \WC_Order ) );
-		if ( [] !== $prior ) {
-			$existing = self::lookup_orders_payment( $session_id, $prior, $amount_minor, $currency );
+		if ( [] !== $prior || [] !== SessionManager::payment_intent_tokens( $session_id ) ) {
+			// Earlier orders, and every PaymentIntent recorded on the session (also when its order
+			// was deleted or trashed), are checked by id.
+			$existing = self::lookup_orders_payment( $session_id, $prior, $amount_minor, $currency, $attempt );
 			if ( 'succeeded' === $existing['state'] && isset( $existing['intent'] ) ) {
 				return self::success( $existing['intent'], $currency, true ) + [ 'source_order_id' => (int) ( $existing['order_id'] ?? 0 ) ];
 			}
@@ -779,8 +832,12 @@ class StripePaymentAdapter implements PaymentAdapterInterface {
 		// by id when Stripe refuses the confirm (review round 4, A).
 		// Source: https://docs.stripe.com/api/idempotent_requests (saved responses).
 
-		// 3. Save its id on the order before any money can move: an unknown outcome is then
-		// reconciled by fetching this PaymentIntent, never by searching.
+		// 3. Save its id on the session and on the order before any money can move: an unknown
+		// outcome is then reconciled by fetching this PaymentIntent, never by searching, even if
+		// the order is deleted later. Without the session record nothing is confirmed.
+		if ( ! SessionManager::record_payment_intent( $session_id, 'a' . $attempt . ':' . $intent_id ) ) {
+			return self::failure( 'intent_not_saved', __( 'The payment could not be started.', 'coalition-google-ucp' ), false );
+		}
 		$order->update_meta_data( self::INTENT_META, $intent_id );
 		$order->save();
 		if ( self::stored_intent_id( $order->get_id() ) !== $intent_id ) {
@@ -1548,25 +1605,62 @@ class PaymentHandler {
 	public static function accept_payment_issues( string $session_id ): int {
 		$accepted = 0;
 		$orders   = self::session_orders( $session_id );
-		for ( $i = 0; $i < 10 && [] !== $orders; $i++ ) {
+		for ( $i = 0; $i < 10; $i++ ) {
 			$lookup    = StripePaymentAdapter::lookup_orders_payment( $session_id, $orders );
 			$intent_id = (string) ( $lookup['intent_id'] ?? '' );
 			$reason    = (string) ( $lookup['reason'] ?? '' );
 			if ( 'unconfirmed' !== $lookup['state'] || '' === $intent_id || ! in_array( $reason, self::MERCHANT_REASONS, true ) ) {
 				break;
 			}
-			$owner = $orders[0];
+			if ( ! SessionManager::record_payment_intent( $session_id, 'ok:' . $intent_id ) ) {
+				break;
+			}
+			$owner = $orders[0] ?? null;
 			foreach ( $orders as $order ) {
 				$owner = $order->get_id() === (int) ( $lookup['order_id'] ?? 0 ) ? $order : $owner;
 			}
-			$owner->add_meta_data( StripePaymentAdapter::ACCEPTED_META, $intent_id );
-			/* translators: 1: PaymentIntent id, 2: reason (partly_refunded or disputed). */
-			$owner->add_order_note( sprintf( __( 'Google UCP: payment %1$s (%2$s) marked as handled in Stripe by the merchant; it no longer blocks this checkout.', 'coalition-google-ucp' ), $intent_id, $reason ) );
-			$owner->save();
+			if ( null !== $owner ) {
+				$owner->add_meta_data( StripePaymentAdapter::ACCEPTED_META, $intent_id );
+				/* translators: 1: PaymentIntent id, 2: reason (partly_refunded or disputed). */
+				$owner->add_order_note( sprintf( __( 'Google UCP: payment %1$s (%2$s) marked as handled in Stripe by the merchant; it no longer blocks this checkout.', 'coalition-google-ucp' ), $intent_id, $reason ) );
+				$owner->save();
+			}
 			++$accepted;
 			$orders = self::session_orders( $session_id );
 		}
 		return $accepted;
+	}
+
+	/**
+	 * Reconcile a session whose PaymentIntents are recorded but whose unpaid order is gone (the
+	 * merchant deleted or trashed it). Each recorded PaymentIntent is fetched by id; "not paid" is
+	 * only decided once Stripe says so. A payment that went through cannot be completed without
+	 * an order: the session is released (outcome release_to_link) so that the buyer's next
+	 * /complete creates the order and links that payment instead of charging again.
+	 *
+	 * @param array $session Internal session.
+	 * @return array{outcome: string, reason?: string}
+	 */
+	private function reconcile_without_order( array $session ): array {
+		$session_id = (string) ( $session['id'] ?? '' );
+		$lookup     = StripePaymentAdapter::lookup_orders_payment( $session_id, self::session_orders( $session_id ) );
+		$reason     = (string) ( $lookup['reason'] ?? '' );
+		if ( 'succeeded' === $lookup['state'] ) {
+			$this->logger->error( 'A Stripe payment for this checkout succeeded but its order was deleted; the session is released so the next attempt links it (no second charge)', [ 'session_id' => $session_id ] );
+			return [ 'outcome' => 'release_to_link' ];
+		}
+		if ( 'unconfirmed' === $lookup['state'] && in_array( $reason, self::MERCHANT_REASONS, true ) ) {
+			return [
+				'outcome' => 'needs_merchant',
+				'reason'  => $reason,
+			];
+		}
+		if ( 'none' === $lookup['state'] ) {
+			$this->logger->info( 'Unknown payment outcome reconciled: not paid (order deleted; checked by id)', [ 'session_id' => $session_id ] );
+			return [ 'outcome' => 'not_paid' ];
+		}
+		$this->logger->warning( 'Payment outcome still unknown (order deleted); session stays locked', [ 'session_id' => $session_id, 'state' => $lookup['state'] ] );
+		return [ 'outcome' => 'unknown' ];
 	}
 
 	/**
@@ -1594,8 +1688,12 @@ class PaymentHandler {
 			];
 		}
 		$unpaid = self::unpaid_orders( $session_id );
-		if ( [] === $unpaid ) {
+		if ( [] === $unpaid && [] === SessionManager::payment_intent_tokens( $session_id ) ) {
+			// No order and no PaymentIntent was ever recorded: the charge never started.
 			return [ 'outcome' => 'not_paid' ];
+		}
+		if ( [] === $unpaid ) {
+			return $this->reconcile_without_order( $session );
 		}
 
 		$order      = $unpaid[0];
