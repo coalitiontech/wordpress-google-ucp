@@ -40,7 +40,7 @@ Configure the following settings:
 - Environment (Sandbox or Production)
 - UCP Protocol Version (2026-04-08)
 - Google Partner ID
-- UCP Bearer API Key
+- API key (Security tab; sent by Google in the `X-API-Key` header, stored as a hash, shown once)
 - Google Pay Merchant ID
 - Session expiration
 - Privacy Policy URL
@@ -76,7 +76,7 @@ Base URL: `/wp-json/ucp/v1`
 | POST | /checkout-sessions/{id}/complete | Complete checkout |
 | POST | /checkout-sessions/{id}/cancel | Cancel checkout |
 
-Checkout endpoints require Bearer token authentication.
+Checkout endpoints require the `X-API-Key` header (Google UCP API-key authentication). The old `Authorization: Bearer <key>` form is no longer accepted.
 
 ## Plugin Structure
 
