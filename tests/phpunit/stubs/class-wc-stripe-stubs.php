@@ -75,8 +75,15 @@ class WC_Stripe_API {
 	/** @var array<string, object> PaymentIntents created through the API, by id. */
 	public static array $intents = [];
 
-	/** @var array<string, string> Create idempotency key => PaymentIntent id (Stripe replays them). */
-	public static array $keys = [];
+	/**
+	 * Idempotency key => [ api, request, saved response ]. Like Stripe, a repeat with the same key
+	 * returns the saved ORIGINAL response (errors included), not the object's current state, and a
+	 * repeat with other parameters gets an idempotency_error.
+	 * https://docs.stripe.com/api/idempotent_requests
+	 *
+	 * @var array<string, array{0: string, 1: array, 2: object}>
+	 */
+	public static array $saved = [];
 
 	/** @var array<string, array> Charge fields by charge id (refunded, amount_refunded, disputed, status). */
 	public static array $charges = [];
@@ -103,7 +110,7 @@ class WC_Stripe_API {
 		self::$paths                 = [];
 		self::$by_id                 = [];
 		self::$intents               = [];
-		self::$keys                  = [];
+		self::$saved                 = [];
 		self::$on_request            = null;
 		self::$charges               = [];
 		self::$on_retrieve           = null;
@@ -188,11 +195,52 @@ class WC_Stripe_API {
 	}
 
 	public static function request( $request, $api = 'charges', $method = 'POST' ) {
-		$key           = (string) apply_filters( 'wc_stripe_idempotency_key', 'payment_intents' === $api ? 'random-uuid' : '', $request );
+		// Like the Stripe plugin: a new UUID for a PaymentIntent create, no key for other calls,
+		// unless the wc_stripe_idempotency_key filter sets one.
+		$key           = (string) apply_filters( 'wc_stripe_idempotency_key', 'payment_intents' === $api ? wp_generate_uuid4() : null, $request );
 		self::$calls[] = [ (string) $api, (array) $request, $key ];
 		if ( self::$on_request ) {
 			call_user_func( self::$on_request, (string) $api );
 		}
+		if ( '' !== $key && isset( self::$saved[ $key ] ) ) {
+			[ $saved_api, $saved_request, $saved_response ] = self::$saved[ $key ];
+			if ( $saved_api !== (string) $api || $saved_request != (array) $request ) { // phpcs:ignore Universal.Operators.StrictComparisons.LooseNotEqual
+				return (object) [ 'error' => (object) [ 'type' => 'idempotency_error', 'message' => 'Keys for idempotent requests can only be used with the same parameters they were first used with.' ] ];
+			}
+			return clone $saved_response; // The original response, not the current state.
+		}
+		$response = self::execute( (array) $request, (string) $api, $key );
+		if ( '' !== $key && self::is_saved( $response ) ) {
+			self::$saved[ $key ] = [ (string) $api, (array) $request, clone $response ];
+		}
+		return $response;
+	}
+
+	/**
+	 * Whether Stripe saves this result for its idempotency key: everything once the endpoint ran,
+	 * but not a request refused before running (rate limit, bad key) or a concurrent one.
+	 *
+	 * @param mixed $response Response.
+	 * @return bool
+	 */
+	private static function is_saved( $response ): bool {
+		if ( ! is_object( $response ) ) {
+			return false;
+		}
+		$type = (string) ( $response->error->type ?? '' );
+		$code = (string) ( $response->error->code ?? '' );
+		return ! in_array( $type, [ 'rate_limit_error', 'authentication_error', 'idempotency_error' ], true ) && 'idempotency_key_in_use' !== $code;
+	}
+
+	/**
+	 * Run one POST (no idempotency replay).
+	 *
+	 * @param array  $request Request body.
+	 * @param string $api     Endpoint.
+	 * @param string $key     Idempotency key.
+	 * @return object
+	 */
+	private static function execute( array $request, string $api, string $key ) {
 
 		if ( 'payment_intents' === $api ) {
 			if ( self::$create_throw ) {
@@ -200,9 +248,6 @@ class WC_Stripe_API {
 			}
 			if ( null !== self::$create_next ) {
 				return self::$create_next;
-			}
-			if ( isset( self::$keys[ $key ] ) ) {
-				return clone self::$intents[ self::$keys[ $key ] ]; // Idempotent replay.
 			}
 			$id                   = 'pi_stub_' . ( count( self::$intents ) + 1 );
 			self::$intents[ $id ] = (object) [
@@ -213,7 +258,6 @@ class WC_Stripe_API {
 				'latest_charge' => null,
 				'metadata'      => (object) (array) ( $request['metadata'] ?? [] ),
 			];
-			self::$keys[ $key ]   = $id;
 			return clone self::$intents[ $id ];
 		}
 
@@ -235,16 +279,26 @@ class WC_Stripe_API {
 				throw new WC_Stripe_Exception( 'network error' );
 			}
 			if ( $intent && self::$throw_after_charge ) {
+				// Stripe ran the request and saved its result; only the response was lost.
 				self::charge_intent( $m[1] );
+				if ( '' !== $key ) {
+					self::$saved[ $key ] = [ $api, $request, clone $intent ];
+				}
 				throw new WC_Stripe_Exception( 'timeout after the charge' );
 			}
-			if ( $intent && 'succeeded' === $intent->status ) {
-				return (object) [ 'error' => (object) [ 'type' => 'invalid_request_error', 'code' => 'payment_intent_unexpected_state', 'message' => 'Already succeeded.' ] ];
+			if ( $intent && in_array( $intent->status, [ 'succeeded', 'canceled', 'processing', 'requires_capture' ], true ) ) {
+				// Only a PaymentIntent waiting for a payment method, confirmation or action can be confirmed.
+				return (object) [ 'error' => (object) [ 'type' => 'invalid_request_error', 'code' => 'payment_intent_unexpected_state', 'message' => 'This PaymentIntent\'s status is ' . $intent->status . '.' ] ];
 			}
 			if ( null !== self::$next ) {
 				if ( $intent && empty( self::$next->error ) && isset( self::$next->status ) ) {
 					$intent->status = (string) self::$next->status;
 					return clone $intent;
+				}
+				if ( $intent && 'card_error' === (string) ( self::$next->error->type ?? '' ) ) {
+					// A decline returns the PaymentIntent to requires_payment_method, error recorded.
+					$intent->status             = 'requires_payment_method';
+					$intent->last_payment_error = self::$next->error;
 				}
 				return self::$next;
 			}

@@ -677,22 +677,14 @@ class StripePaymentAdapter implements PaymentAdapterInterface {
 			return self::failure( (string) ( $created->error->code ?? ( '' !== $type ? $type : 'stripe_error' ) ), (string) ( $created->error->message ?? '' ), false, false, in_array( $type, [ 'invalid_request_error', 'idempotency_error' ], true ) );
 		}
 		$intent_id = (string) ( $created->id ?? '' );
-		$status    = (string) ( $created->status ?? '' );
 		if ( '' === $intent_id ) {
 			return self::failure( 'gateway_bad_response', __( 'The payment could not be started.', 'coalition-google-ucp' ), false );
 		}
-		if ( 'succeeded' === $status ) {
-			// A repeat of an attempt that was already paid (and not found on an earlier order).
-			$linked = self::checked_link( $created, $amount_minor, $currency );
-			return isset( $linked['intent'] ) ? self::success( $linked['intent'], $currency, true ) : self::failure( 'intent_unconfirmed', '', false, true );
-		}
-		if ( in_array( $status, [ 'processing', 'requires_capture' ], true ) ) {
-			return self::failure( 'payment_intent_' . $status, '', false, true );
-		}
-		if ( 'canceled' === $status ) {
-			// Cancelled by reconciliation: confirmed unpaid, the next attempt gets a new key.
-			return self::failure( 'payment_intent_canceled', '', false, false, true );
-		}
+		// A repeated create (same attempt key) returns Stripe's saved ORIGINAL response
+		// (requires_payment_method), not the PaymentIntent's current state: its status says nothing
+		// about an earlier payment. That is learned from the confirm call below, and from a fetch
+		// by id when Stripe refuses the confirm (review round 4, A).
+		// https://docs.stripe.com/api/idempotent_requests
 
 		// 3. Save its id on the order before any money can move: an unknown outcome is then
 		// reconciled by fetching this PaymentIntent, never by searching.
@@ -738,20 +730,17 @@ class StripePaymentAdapter implements PaymentAdapterInterface {
 		}
 
 		if ( ! empty( $response->error ) ) {
-			$type = (string) ( $response->error->type ?? '' );
-			$code = (string) ( $response->error->decline_code ?? $response->error->code ?? ( '' !== $type ? $type : 'stripe_error' ) );
-			// Unknown (Stripe may have charged or may still charge): api_error (Stripe-side failure),
-			// a key still in use by another request, and idempotency_error. An idempotency_error
-			// means this key was already used with other parameters: that earlier request may have
-			// charged, so it is reconciled, never treated as "nothing charged" (review round 2, D).
-			if ( in_array( $type, [ 'api_error', 'idempotency_error' ], true ) || 'idempotency_key_in_use' === (string) ( $response->error->code ?? '' ) ) {
-				return self::failure( $code, (string) ( $response->error->message ?? '' ), false, true );
+			$type    = (string) ( $response->error->type ?? '' );
+			$code    = (string) ( $response->error->decline_code ?? $response->error->code ?? ( '' !== $type ? $type : 'stripe_error' ) );
+			$message = (string) ( $response->error->message ?? '' );
+			// card_error is a decision about the card (decline, 3DS required, fraud).
+			if ( 'card_error' === $type ) {
+				return self::failure( $code, $message, true );
 			}
-			// card_error is a decision about the card (decline, 3DS required, fraud). An invalid
-			// request was refused by Stripe without charging. Invalid keys and rate limits are
-			// technical failures that Stripe never executed.
-			$no_charge = 'invalid_request_error' === $type;
-			return self::failure( $code, (string) ( $response->error->message ?? '' ), 'card_error' === $type, false, $no_charge );
+			// Any other error: this confirm was refused, but the PaymentIntent may already have been
+			// paid by an earlier request (a refused confirm of a succeeded PaymentIntent is an
+			// invalid_request_error, payment_intent_unexpected_state). Its live status decides.
+			return self::after_refused_confirm( $intent_id, $type, $code, $message, $amount_minor, $currency );
 		}
 
 		$status = (string) ( $response->status ?? '' );
@@ -764,6 +753,53 @@ class StripePaymentAdapter implements PaymentAdapterInterface {
 		}
 
 		return self::success( $response, $currency, false );
+	}
+
+	/**
+	 * Outcome of a confirm call that Stripe answered with an error other than a card error, read
+	 * from the PaymentIntent's live status (fetched by id, strongly consistent), never from the
+	 * error alone (review round 4, A):
+	 * - succeeded: paid earlier (for example a repeat of an attempt whose order lost track of it):
+	 *   linked if its charge checks out, never charged again;
+	 * - processing or requires_capture: unknown, reconciled later;
+	 * - canceled: nothing can be charged on it, the next attempt gets a new key;
+	 * - still waiting for a payment method or confirmation: this confirm charged nothing. After an
+	 *   api_error, an idempotency_error or a key in use by another request, another request may
+	 *   still be running, so the outcome stays unknown; otherwise the error decides, as before;
+	 * - the PaymentIntent cannot be read: unknown (never "nothing charged").
+	 *
+	 * @param string $intent_id    PaymentIntent id.
+	 * @param string $type         Stripe error type.
+	 * @param string $code         Error code.
+	 * @param string $message      Error message.
+	 * @param int    $amount_minor Expected amount in minor units.
+	 * @param string $currency     Currency.
+	 * @return array Charge result.
+	 */
+	private static function after_refused_confirm( string $intent_id, string $type, string $code, string $message, int $amount_minor, string $currency ): array {
+		$in_flight = in_array( $type, [ 'api_error', 'idempotency_error' ], true ) || 'idempotency_key_in_use' === $code;
+		$live      = self::within_deadline( static fn() => self::fetch_intent( $intent_id ) );
+		$status    = null === $live ? '' : (string) ( $live->status ?? '' );
+		if ( null !== $live && 'succeeded' === $status ) {
+			$linked = self::checked_link( $live, $amount_minor, $currency );
+			if ( 'succeeded' === $linked['state'] && isset( $linked['intent'] ) ) {
+				return self::success( $linked['intent'], $currency, true );
+			}
+			if ( 'none' === $linked['state'] ) {
+				// Paid earlier, then fully refunded: nothing is kept and nothing can be charged on it.
+				return self::failure( 'payment_intent_refunded', $message, false, false, true );
+			}
+			return self::failure( 'intent_unconfirmed', $message, false, true ) + [ 'reason' => (string) ( $linked['reason'] ?? '' ) ];
+		}
+		if ( 'canceled' === $status ) {
+			return self::failure( 'payment_intent_canceled', $message, false, false, true );
+		}
+		if ( ! $in_flight && in_array( $status, [ 'requires_payment_method', 'requires_confirmation', 'requires_action' ], true ) ) {
+			// Confirmed unpaid by Stripe itself. An invalid request was refused without charging;
+			// invalid keys and rate limits are technical failures that Stripe never executed.
+			return self::failure( $code, $message, false, false, 'invalid_request_error' === $type );
+		}
+		return self::failure( '' !== $status ? $code : 'intent_unreadable', $message, false, true );
 	}
 
 	/**
