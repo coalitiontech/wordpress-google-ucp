@@ -105,6 +105,33 @@ class RestApi {
 				'permission_callback' => [ $this->auth, 'validate_rest_request' ],
 			]
 		);
+
+		// 6. Get order (UCP 2026-04-08 REST binding: GET /orders/{id}, operation get_order).
+		register_rest_route(
+			self::REST_NAMESPACE,
+			'/orders/(?P<id>[0-9]+)',
+			[
+				'methods'             => \WP_REST_Server::READABLE,
+				'callback'            => [ $this, 'get_order' ],
+				'permission_callback' => [ $this->auth, 'validate_rest_request' ],
+			]
+		);
+	}
+
+	/**
+	 * GET /orders/{id}: the full order entity (same as the order webhooks), for orders placed
+	 * through UCP only. Any other order is "not found", so store orders cannot be read here.
+	 * https://ucp.dev/2026-04-08/specification/order/
+	 *
+	 * @param \WP_REST_Request $request Request.
+	 * @return \WP_REST_Response|\WP_Error
+	 */
+	public function get_order( \WP_REST_Request $request ) {
+		$order = wc_get_order( (int) $request->get_param( 'id' ) );
+		if ( ! Options::enabled( 'cap_order' ) || ! $order instanceof \WC_Order || '' === (string) $order->get_meta( '_cucp_session_id' ) ) {
+			return new \WP_Error( 'cucp_order_not_found', __( 'Order not found.', 'coalition-google-ucp' ), [ 'status' => 404 ] );
+		}
+		return new \WP_REST_Response( OrderEntity::build( $order ), 200 );
 	}
 
 	/**

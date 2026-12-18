@@ -79,8 +79,13 @@ final class Checkout {
 
 		$response['totals'] = self::totals( $amounts, ! empty( $session['needs_shipping'] ) );
 
-		if ( ! empty( $session['messages'] ) ) {
-			$response['messages'] = array_values( $session['messages'] );
+		$messages = $session['messages'] ?? [];
+		if ( in_array( $session['status'], [ SessionManager::STATUS_COMPLETED, SessionManager::STATUS_CANCELED ], true ) ) {
+			// A closed checkout needs nothing more: drop the "missing information" prompts.
+			$messages = array_filter( $messages, static fn( $m ) => ! str_starts_with( (string) ( $m['code'] ?? '' ), 'missing_' ) );
+		}
+		if ( ! empty( $messages ) ) {
+			$response['messages'] = array_values( $messages );
 		}
 
 		$response['links'] = self::links();

@@ -171,7 +171,8 @@ class Test_Rest_Line_Items extends Cucp_Test_Case {
 
 		$this->assertSame( 201, $response->get_status() );
 		$this->assertNotEmpty( $response->get_data()['id'] );
-		$this->assertArrayNotHasKey( 'messages', $response->get_data() );
+		// No item errors; only the recoverable prompt for the buyer email that was not sent yet.
+		$this->assertSame( [ 'missing_buyer_info' ], array_column( $response->get_data()['messages'], 'code' ) );
 	}
 
 	public function test_empty_line_items_is_still_a_protocol_error(): void {

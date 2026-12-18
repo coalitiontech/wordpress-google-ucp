@@ -47,6 +47,7 @@ final class CartCalculator {
 
 		$wc       = WC();
 		$previous = [ $wc->session, $wc->customer, $wc->cart ];
+		$sessions = self::cart_session_ids();
 
 		$wc->session  = new MemorySession();
 		$wc->customer = new \WC_Customer( 0, true );
@@ -59,7 +60,7 @@ final class CartCalculator {
 			if ( function_exists( 'wc_clear_notices' ) ) {
 				wc_clear_notices();
 			}
-			self::unhook( $cart );
+			self::unhook( $cart, $sessions );
 			[ $wc->session, $wc->customer, $wc->cart ] = $previous;
 		}
 	}
@@ -77,6 +78,26 @@ final class CartCalculator {
 			$allowed = array_keys( WC()->countries->get_shipping_countries() );
 		}
 		return in_array( strtoupper( $country ), $allowed, true );
+	}
+
+	/**
+	 * Object ids of the WC_Cart_Session instances hooked in right now (the real cart's, if any).
+	 *
+	 * @return int[]
+	 */
+	private static function cart_session_ids(): array {
+		global $wp_filter;
+		$ids = [];
+		foreach ( $wp_filter as $wp_hook ) {
+			foreach ( $wp_hook->callbacks as $callbacks ) {
+				foreach ( $callbacks as $callback ) {
+					if ( is_array( $callback['function'] ) && $callback['function'][0] instanceof \WC_Cart_Session ) {
+						$ids[] = spl_object_id( $callback['function'][0] );
+					}
+				}
+			}
+		}
+		return array_values( array_unique( $ids ) );
 	}
 
 	/**
@@ -210,12 +231,17 @@ final class CartCalculator {
 			];
 		}
 
+		// WooCommerce lowercases coupon codes; echo each code as the platform sent it.
+		$sent = [];
+		foreach ( $codes as $sent_code ) {
+			$sent[ wc_format_coupon_code( wc_strtolower( (string) $sent_code ) ) ] = (string) $sent_code;
+		}
 		$applied = [];
 		foreach ( $cart->get_applied_coupons() as $code ) {
 			$applied[] = [
-				'code'   => (string) $code,
+				'code'   => $sent[ (string) $code ] ?? (string) $code,
 				/* translators: %s: discount code. */
-				'title'  => sprintf( __( 'Discount (%s)', 'coalition-google-ucp' ), $code ),
+				'title'  => sprintf( __( 'Discount (%s)', 'coalition-google-ucp' ), $sent[ (string) $code ] ?? (string) $code ),
 				'amount' => Money::to_minor( (float) $cart->get_coupon_discount_amount( $code, true ) ),
 			];
 		}
@@ -276,9 +302,25 @@ final class CartCalculator {
 	 * Remove the hooks a WC_Cart registers on construction, so the throwaway cart is not
 	 * recalculated by later events in the same request.
 	 *
-	 * @param \WC_Cart $cart Cart.
+	 * @param \WC_Cart $cart          Cart.
+	 * @param int[]    $keep_sessions Cart sessions hooked before the calculation (kept).
 	 */
-	private static function unhook( \WC_Cart $cart ): void {
+	private static function unhook( \WC_Cart $cart, array $keep_sessions ): void {
+		// The throwaway cart's WC_Cart_Session hooks itself into wp_loaded, shutdown (cart cookies),
+		// woocommerce_after_calculate_totals and more. Left in place, the shutdown hook runs on the
+		// restored (null on REST requests) WC()->cart: a fatal error and HTTP 500 after the response.
+		global $wp_filter;
+		foreach ( $wp_filter as $hook => $wp_hook ) {
+			foreach ( $wp_hook->callbacks as $priority => $callbacks ) {
+				foreach ( $callbacks as $callback ) {
+					$function = $callback['function'];
+					if ( is_array( $function ) && $function[0] instanceof \WC_Cart_Session && ! in_array( spl_object_id( $function[0] ), $keep_sessions, true ) ) {
+						remove_action( (string) $hook, $function, (int) $priority );
+					}
+				}
+			}
+		}
+
 		foreach ( [ 'woocommerce_add_to_cart', 'woocommerce_applied_coupon', 'woocommerce_removed_coupon', 'woocommerce_cart_item_removed', 'woocommerce_cart_item_restored' ] as $hook ) {
 			remove_action( $hook, [ $cart, 'calculate_totals' ], 20 );
 		}

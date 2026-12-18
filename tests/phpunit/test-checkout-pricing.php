@@ -230,6 +230,56 @@ class Test_Checkout_Pricing extends Cucp_Test_Case {
 		$this->assertSame( 409, $this->rest( 'PUT', '/ucp/v1/checkout-sessions/' . $created['id'], $this->body() )->get_status() );
 	}
 
+	public function test_incomplete_checkout_says_what_is_missing(): void {
+		$this->zone( 'US', 'country', [ 'flat_rate' => [ 'title' => 'Flat', 'cost' => '5' ] ] );
+		$created  = $this->rest( 'POST', '/ucp/v1/checkout-sessions', [ 'line_items' => [ [ 'item' => [ 'id' => (string) $this->mug->get_id() ], 'quantity' => 1 ] ] ] )->get_data();
+		$messages = array_column( $created['messages'], null, 'code' );
+		$this->assertSame( '$.buyer.email', $messages['missing_buyer_info']['path'] );
+		$this->assertSame( 'recoverable', $messages['missing_buyer_info']['severity'] );
+		$this->assertArrayHasKey( 'missing_fulfillment_info', $messages );
+
+		$done = $this->rest( 'POST', '/ucp/v1/checkout-sessions/' . $created['id'] . '/complete', $this->complete_body() );
+		$this->assertSame( 200, $done->get_status() );
+		$this->assertSame( 'incomplete', $done->get_data()['status'] );
+		$this->assertContains( 'missing_fulfillment_info', array_column( $done->get_data()['messages'], 'code' ), '/complete on an incomplete checkout explains why.' );
+	}
+
+	public function test_discount_codes_are_echoed_as_sent(): void {
+		$coupon = new WC_Coupon();
+		$coupon->set_code( 'ten' );
+		$coupon->set_discount_type( 'percent' );
+		$coupon->set_amount( 10 );
+		$coupon->save();
+		$data = $this->rest( 'POST', '/ucp/v1/checkout-sessions', [ 'line_items' => [ [ 'item' => [ 'id' => (string) $this->mug->get_id() ], 'quantity' => 1 ] ], 'discounts' => [ 'codes' => [ 'TEN' ] ] ] )->get_data();
+		$this->assertSame( [ 'TEN' ], $data['discounts']['codes'] );
+		$this->assertSame( 'TEN', $data['discounts']['applied'][0]['code'] );
+	}
+
+	public function test_pricing_leaves_no_cart_session_hooks_behind(): void {
+		$count = static function (): int {
+			global $wp_filter;
+			$n = 0;
+			foreach ( $wp_filter as $wp_hook ) {
+				foreach ( $wp_hook->callbacks as $callbacks ) {
+					foreach ( $callbacks as $callback ) {
+						$n += (int) ( is_array( $callback['function'] ) && $callback['function'][0] instanceof WC_Cart_Session );
+					}
+				}
+			}
+			return $n;
+		};
+		$before = $count();
+		$this->rest( 'POST', '/ucp/v1/checkout-sessions', [ 'line_items' => [ [ 'item' => [ 'id' => (string) $this->mug->get_id() ], 'quantity' => 1 ] ] ] );
+		$this->assertSame( $before, $count(), 'A leftover shutdown hook of the throwaway cart is a fatal error (HTTP 500) on REST requests.' );
+	}
+
+	public function test_closed_checkouts_do_not_ask_for_missing_information(): void {
+		$created  = $this->rest( 'POST', '/ucp/v1/checkout-sessions', [ 'line_items' => [ [ 'item' => [ 'id' => (string) $this->mug->get_id() ], 'quantity' => 1 ] ] ] )->get_data();
+		$canceled = $this->rest( 'POST', '/ucp/v1/checkout-sessions/' . $created['id'] . '/cancel' )->get_data();
+		$this->assertSame( 'canceled', $canceled['status'] );
+		$this->assertNotContains( 'missing_buyer_info', array_column( $canceled['messages'] ?? [], 'code' ) );
+	}
+
 	public function test_unknown_session_is_404(): void {
 		$this->assertSame( 404, $this->rest( 'GET', '/ucp/v1/checkout-sessions/chk_missing' )->get_status() );
 	}

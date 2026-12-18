@@ -728,6 +728,15 @@ class SessionManager {
 			&& ! empty( $session['buyer']['email'] )
 			&& ( ! $result['needs_shipping'] || ( $has_address && ! $undeliverable && null !== $result['selected'] ) );
 
+		// Say what is missing (Google codes, recoverable): the platform can collect it via the API.
+		// https://developers.google.com/merchant/ucp/guides/overview/error-codes
+		if ( empty( $session['buyer']['email'] ) ) {
+			$result['messages'][] = UcpMessages::error( 'missing_buyer_info', __( 'Buyer email is required.', 'coalition-google-ucp' ), UcpMessages::SEVERITY_RECOVERABLE, '$.buyer.email' );
+		}
+		if ( $result['needs_shipping'] && ! $has_address ) {
+			$result['messages'][] = UcpMessages::error( 'missing_fulfillment_info', __( 'A shipping address is required.', 'coalition-google-ucp' ), UcpMessages::SEVERITY_RECOVERABLE, '$.fulfillment.methods[0].destinations' );
+		}
+
 		$session['status']                      = $ready ? self::STATUS_READY_FOR_COMPLETE : self::STATUS_INCOMPLETE;
 		$session['currency']                    = get_woocommerce_currency();
 		$session['needs_shipping']              = $result['needs_shipping'];

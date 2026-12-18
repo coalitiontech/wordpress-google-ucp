@@ -179,7 +179,7 @@ Order is by launch risk: money safety first, then what Google needs to call you 
 | 10 | ~~Tests for steps 1–9~~ | Done |
 | 11 | ~~Admin restructure to the AGENTS.md tabs on the Settings API (fixes the save handler)~~ | Done |
 | 12 | ~~Log PII masking, retention cron, uninstall cleanup~~ | Done |
-| 13 | Conformance + SLO run on staging, ucp-schema validation, fixes | 3–4 d |
+| 13 | Conformance + SLO run on staging, ucp-schema validation, fixes | Partial: local conformance run done (see change log); staging run, SLO, ucp-schema pending |
 
 **Post-launch (deferred 2026-12-18 by decision):**
 - OAuth 2.0 bearer tokens (client credentials; Google's recommended method). Needs a token endpoint and token table.
@@ -244,6 +244,24 @@ Proposed final structure (option names keep the `cucp_` prefix): the AGENTS.md t
 Google MVP steps 1–12 are done on `feat/google-mvp`. Next: step 13 (conformance, SLO run, ucp-schema validation). Before launch: set the item-id format to match the store's Merchant Center feed plugin, and confirm the open spec points in section 6.
 
 ## 10. Change log
+
+### 2026-12-18: Google MVP step 13 (local part), UCP conformance suite (branch `feat/google-mvp`)
+
+- Suite: https://github.com/Universal-Commerce-Protocol/conformance (head of 2026-12-18, `ucp-sdk` 0.4.6), run against a throwaway local copy (own database `ucp_conformance`, PHP built-in server on localhost:8182, flower-shop fixtures as WooCommerce products/coupons/zones, simulated payments). The `ucp` site database was not used.
+- Local-only shim: the suite sends no platform credentials (RFC 9421 request signing is not covered yet), so a mu-plugin in the throwaway site adds `X-API-Key`. The plugin is unchanged.
+- Rounds: 1) 49 failures + 1 error · 2) 24 + 2 · 3) 20 + 2 · 4) 15 + 0 (131 tests, 60 skipped for optional fixtures/capabilities).
+- Fixed:
+  - **Fatal error on every pricing request** (HTTP 500 after the JSON was sent): the throwaway `WC_Cart`'s `WC_Cart_Session` stayed hooked into `shutdown` and called `get_cart_hash()` on the restored (null) cart. `CartCalculator` now removes the session hooks it added. Not visible in PHPUnit (no shutdown); regression test added.
+  - Incomplete checkouts now say what is missing: `missing_buyer_info` (`$.buyer.email`) and `missing_fulfillment_info`, recoverable (Google error codes); closed checkouts do not carry them.
+  - Applied discount codes are echoed as the platform sent them (WooCommerce lowercases).
+  - `GET /orders/{id}` (UCP 2026-04-08 REST binding `get_order`): the order entity, UCP orders only (others 404), 404 while the order capability is off.
+- Remaining failures and why:
+  - Order webhooks to the platform (9): we send to Google's fixed endpoint only (Google's design), never for simulated payments, HTTPS only. Needs staging with real test payments and Google's sandbox.
+  - Idempotency-Key replay/409 (3): deferred post-launch (decision 2026-12-18).
+  - Version negotiation via the `UCP-Agent` profile (1): needs profile fetch, part of the deferred inbound-auth work.
+  - Raw card credential / `mock_payment_handler` (2): refused by design (Google Pay tokens only; no raw card data).
+- `--platform=google` fails before running: the suite's `platforms/google.yaml` requires a handler named `google_pay`. Google's own example profile uses a business-chosen id (a UUID) under `com.google.pay` and echoes it as `handler_id` (https://developers.google.com/merchant/ucp/implementation/2026-04-08/publish-profile). Ours is `gpay`; kept. Confirm with Google.
+- ucp-schema not run yet: it is a Rust tool (`cargo install ucp-schema`) and Rust is not installed here. Responses were checked by the suite's SDK models (pydantic, generated from the schemas).
 
 ### 2026-12-18: capability switches and settings from section 8 (branch `feat/google-mvp`)
 

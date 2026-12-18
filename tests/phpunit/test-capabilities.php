@@ -190,6 +190,22 @@ class Test_Capabilities extends Cucp_Test_Case {
 		$this->assertSame( 'address_undeliverable', $codes['$.fulfillment.methods[0].destinations[0].address_country'] ?? null );
 	}
 
+	public function test_get_order_returns_the_order_entity_for_ucp_orders_only(): void {
+		$order_id = $this->paid_order();
+		$response = $this->rest( 'GET', '/ucp/v1/orders/' . $order_id );
+		$this->assertSame( 200, $response->get_status() );
+		$this->assertSame( (string) $order_id, $response->get_data()['id'] );
+		$this->assertArrayHasKey( 'line_items', $response->get_data() );
+		$this->assertArrayHasKey( 'totals', $response->get_data() );
+
+		$store_order = wc_create_order();
+		$this->assertSame( 404, $this->rest( 'GET', '/ucp/v1/orders/' . $store_order->get_id() )->get_status(), 'Non-UCP orders are not exposed.' );
+		$this->assertSame( 401, $this->rest( 'GET', '/ucp/v1/orders/' . $order_id, [], null )->get_status() );
+
+		$this->set_settings( [ 'cap_order' => 'no' ] );
+		$this->assertSame( 404, $this->rest( 'GET', '/ucp/v1/orders/' . $order_id )->get_status() );
+	}
+
 	public function test_profile_cache_time_is_a_setting_limited_to_60_s_to_one_day(): void {
 		$this->assertSame( 3600, Discovery::cache_seconds() );
 		$this->set_settings( [ 'profile_cache_seconds' => 10 ] );
