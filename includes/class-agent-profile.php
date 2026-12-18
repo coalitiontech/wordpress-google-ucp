@@ -33,6 +33,8 @@ final class AgentProfile {
 	public const MIN_TTL         = 60;
 	public const DEFAULT_TTL     = 300;
 	public const TIMEOUT_SECONDS = 5;
+	public const MAX_BYTES       = 65536;
+	public const DEFAULT_HOSTS   = 'ucp.goog, *.ucp.goog, google.com, *.google.com, *.googleapis.com';
 
 	/**
 	 * Check the request's platform profile.
@@ -56,6 +58,9 @@ final class AgentProfile {
 		$url = self::profile_url( $header );
 		if ( null === $url || ! self::url_allowed( $url ) ) {
 			return self::error( 'invalid_profile_url', __( 'The UCP-Agent profile URL is not valid.', 'coalition-google-ucp' ), 400 );
+		}
+		if ( ! self::host_trusted( (string) wp_parse_url( $url, PHP_URL_HOST ) ) ) {
+			return self::error( 'invalid_profile_url', __( 'The UCP-Agent profile URL is not on a host this business trusts.', 'coalition-google-ucp' ), 400 );
 		}
 
 		$version = self::platform_version( $url );
@@ -104,27 +109,69 @@ final class AgentProfile {
 	}
 
 	/**
-	 * HTTPS only, except in Sandbox (local testing).
+	 * HTTPS only, in every environment; no user info and no port other than 443.
 	 *
 	 * @param string $url URL.
 	 * @return bool
 	 */
 	private static function url_allowed( string $url ): bool {
-		$scheme = strtolower( (string) wp_parse_url( $url, PHP_URL_SCHEME ) );
-		$host   = (string) wp_parse_url( $url, PHP_URL_HOST );
-		if ( '' === $host ) {
+		$parts = wp_parse_url( $url );
+		if ( ! is_array( $parts ) || empty( $parts['host'] ) || 'https' !== strtolower( (string) ( $parts['scheme'] ?? '' ) ) ) {
 			return false;
 		}
-		return 'https' === $scheme || ( self::is_sandbox() && 'http' === $scheme );
+		return ! isset( $parts['user'] ) && ! isset( $parts['pass'] ) && ( ! isset( $parts['port'] ) || 443 === (int) $parts['port'] );
 	}
 
 	/**
-	 * Whether the store runs in the Sandbox environment.
+	 * Trusted platform hosts (setting agent_profile_hosts): exact names, or "*.example.com" for
+	 * any subdomain.
 	 *
+	 * @return string[]
+	 */
+	public static function trusted_hosts(): array {
+		$value = (string) Options::value( 'agent_profile_hosts' );
+		/**
+		 * Filter the hosts platform profiles may be fetched from.
+		 *
+		 * @param string[] $hosts Host patterns.
+		 */
+		return array_values( array_map( 'strval', (array) apply_filters( 'cucp_agent_profile_hosts', self::parse_hosts( $value ) ) ) );
+	}
+
+	/**
+	 * Parse a comma or whitespace separated host list; invalid entries are dropped.
+	 *
+	 * @param string $value List.
+	 * @return string[]
+	 */
+	public static function parse_hosts( string $value ): array {
+		$hosts = [];
+		foreach ( (array) preg_split( '/[\s,]+/', strtolower( $value ) ) as $host ) {
+			$host = rtrim( trim( (string) $host ), '.' );
+			if ( preg_match( '/^(\*\.)?([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,63}$/', $host ) ) {
+				$hosts[] = $host;
+			}
+		}
+		return array_values( array_unique( $hosts ) );
+	}
+
+	/**
+	 * Whether a host is on the trusted list.
+	 *
+	 * @param string $host Host.
 	 * @return bool
 	 */
-	private static function is_sandbox(): bool {
-		return 'production' !== Options::value( 'environment' );
+	public static function host_trusted( string $host ): bool {
+		$host = rtrim( strtolower( $host ), '.' );
+		if ( '' === $host ) {
+			return false;
+		}
+		foreach ( self::trusted_hosts() as $pattern ) {
+			if ( str_starts_with( $pattern, '*.' ) ? str_ends_with( $host, substr( $pattern, 1 ) ) : $host === $pattern ) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	/**
@@ -140,12 +187,16 @@ final class AgentProfile {
 			return $cached;
 		}
 
-		$args     = [
-			'timeout'     => self::TIMEOUT_SECONDS,
-			'redirection' => 0,
-			'headers'     => [ 'Accept' => 'application/json' ],
-		];
-		$response = self::is_sandbox() ? wp_remote_get( $url, $args ) : wp_safe_remote_get( $url, $args );
+		// wp_safe_remote_get() refuses private, loopback and reserved addresses (also after DNS).
+		$response = wp_safe_remote_get(
+			$url,
+			[
+				'timeout'             => self::TIMEOUT_SECONDS,
+				'redirection'         => 0,
+				'limit_response_size' => self::MAX_BYTES,
+				'headers'             => [ 'Accept' => 'application/json' ],
+			]
+		);
 		$code     = is_wp_error( $response ) ? 0 : (int) wp_remote_retrieve_response_code( $response );
 		if ( 200 !== $code ) {
 			return self::error( 'profile_unreachable', __( 'Unable to fetch the platform profile.', 'coalition-google-ucp' ), 424 );

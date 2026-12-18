@@ -50,6 +50,15 @@ class Test_Agent_Profile extends Cucp_Test_Case {
 	}
 
 	/**
+	 * Settings with the fake platform's hosts trusted (unless a test sets its own list).
+	 *
+	 * @param array $overrides Settings to override.
+	 */
+	protected function set_settings( array $overrides ): void {
+		parent::set_settings( $overrides + [ 'agent_profile_hosts' => 'platform.example' ] );
+	}
+
+	/**
 	 * Create a session with a UCP-Agent header.
 	 *
 	 * @param string|null $agent Header value, or null for none.
@@ -96,14 +105,52 @@ class Test_Agent_Profile extends Cucp_Test_Case {
 		$this->assertSame( 'invalid_profile_url', $this->create( 'agent="x"' )->get_data()['code'] );
 	}
 
-	public function test_http_profiles_only_in_sandbox(): void {
-		$this->profiles['http://localhost:8285/profiles/agent.json'] = [ 200, self::profile( '2026-04-08' ) ];
-		$this->assertSame( 201, $this->create( 'profile="http://localhost:8285/profiles/agent.json"' )->get_status() );
+	public function test_profiles_are_fetched_over_https_from_trusted_hosts_only_in_every_environment(): void {
+		$this->profiles['http://platform.example/agent.json']  = [ 200, self::profile( '2026-04-08' ) ];
+		$this->profiles['https://evil.example/agent.json']     = [ 200, self::profile( '2026-04-08' ) ];
+		$this->profiles['https://api.platform.example/a.json'] = [ 200, self::profile( '2026-04-08' ) ];
 
-		WC_Stripe_Mode::$test = false;
-		$this->set_settings( [ 'environment' => 'production' ] );
-		$response = $this->create( 'profile="http://localhost:8285/profiles/agent.json"' );
-		$this->assertSame( 'invalid_profile_url', $response->get_data()['code'] );
+		foreach ( [ 'sandbox' => true, 'production' => false ] as $environment => $stripe_test ) {
+			WC_Stripe_Mode::$test = $stripe_test;
+			$this->set_settings( [ 'environment' => $environment, 'agent_profile_hosts' => 'platform.example, *.platform.example' ] );
+			$this->assertSame( 'invalid_profile_url', $this->create( 'profile="http://platform.example/agent.json"' )->get_data()['code'], "$environment: HTTP refused" );
+			$this->assertSame( 'invalid_profile_url', $this->create( 'profile="https://evil.example/agent.json"' )->get_data()['code'], "$environment: untrusted host" );
+			$this->assertSame( 'invalid_profile_url', $this->create( 'profile="https://platform.example:8443/agent.json"' )->get_data()['code'], "$environment: other port" );
+			$this->assertSame( 'invalid_profile_url', $this->create( 'profile="https://user:pw@platform.example/agent.json"' )->get_data()['code'], "$environment: user info" );
+			$this->assertSame( 201, $this->create( 'profile="https://api.platform.example/a.json"' )->get_status(), "$environment: wildcard subdomain" );
+		}
+		$this->assertSame( [ 'https://api.platform.example/a.json' ], $this->fetched, 'Refused URLs are never fetched.' );
+	}
+
+	public function test_fetch_refuses_private_addresses_and_limits_the_size(): void {
+		$seen = [];
+		add_filter(
+			'pre_http_request',
+			static function ( $pre, $args, $url ) use ( &$seen ) {
+				$seen[] = $args;
+				return $pre;
+			},
+			5,
+			3
+		);
+		$this->set_settings( [ 'agent_profile_hosts' => 'localhost.platform.example' ] );
+		$this->create( 'profile="https://localhost.platform.example/p.json"' );
+		$this->assertNotEmpty( $seen );
+		$this->assertTrue( $seen[0]['reject_unsafe_urls'], 'wp_safe_remote_get: no private or loopback addresses.' );
+		$this->assertSame( AgentProfile::MAX_BYTES, $seen[0]['limit_response_size'] );
+		$this->assertSame( 0, $seen[0]['redirection'] );
+	}
+
+	public function test_trusted_host_list_parsing_and_default(): void {
+		$this->assertSame( [ 'ucp.goog', '*.ucp.goog', 'google.com', '*.google.com', '*.googleapis.com' ], AgentProfile::parse_hosts( AgentProfile::DEFAULT_HOSTS ) );
+		$this->assertSame( AgentProfile::DEFAULT_HOSTS, \Coalition\GoogleUCP\Options::defaults()['agent_profile_hosts'] );
+		$this->assertSame( [ 'a.example', '*.b.example' ], AgentProfile::parse_hosts( "A.Example., *.b.example\n bad_host, http://x.example, 10.0.0.1, *" ) );
+		$this->set_settings( [ 'agent_profile_hosts' => AgentProfile::DEFAULT_HOSTS ] );
+		$this->assertTrue( AgentProfile::host_trusted( 'ucp.goog' ) );
+		$this->assertTrue( AgentProfile::host_trusted( 'shopping.google.com' ) );
+		$this->assertTrue( AgentProfile::host_trusted( 'google.com' ) );
+		$this->assertFalse( AgentProfile::host_trusted( 'evilgoogle.com' ) );
+		$this->assertFalse( AgentProfile::host_trusted( 'google.com.evil.example' ) );
 	}
 
 	public function test_header_absent_and_modes(): void {

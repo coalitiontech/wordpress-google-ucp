@@ -161,6 +161,11 @@ class Test_Settings extends Cucp_Test_Case {
 		$this->assertSame( 'no', Options::get( 'sandbox_mode' ) );
 	}
 
+	public function test_trusted_platform_hosts_are_normalized_on_save(): void {
+		$this->save_tab( 'cucp_general', [ 'environment' => 'sandbox', 'agent_profile_hosts' => "Platform.Example, http://bad.example/x, *.b.example\n10.0.0.1 not_a_host" ] );
+		$this->assertSame( 'platform.example, *.b.example', Options::get( 'agent_profile_hosts' ) );
+	}
+
 	public function test_fields_are_typed_clamped_and_unknown_keys_dropped(): void {
 		$this->save_tab(
 			'cucp_checkout',

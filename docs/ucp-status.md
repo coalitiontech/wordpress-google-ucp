@@ -249,6 +249,14 @@ Google MVP steps 1–12 and the local part of step 13 are done on `feat/google-m
 
 ## 10. Change log
 
+### 2026-12-18: review finding 11: platform profile fetches cannot reach internal hosts (branch `feat/google-mvp`)
+
+- The `UCP-Agent` profile is fetched only over HTTPS (port 443, no user info) in every environment; the Sandbox exception for HTTP is gone.
+- Trusted-host allowlist: new General setting "Trusted platform hosts" (`agent_profile_hosts`, filter `cucp_agent_profile_hosts`). Exact names, or `*.example.com` for subdomains. Default: `ucp.goog, *.ucp.goog, google.com, *.google.com, *.googleapis.com` (Google lists its profiles at https://ucp.goog/.well-known/ucp.json; confirm the host Google sends, open question 8). A profile on another host gets `400 invalid_profile_url` and is never fetched.
+- Always `wp_safe_remote_get()` (refuses private, loopback and reserved addresses, also after DNS resolution), no redirects, 5 s timeout, response capped at 64 KB.
+- Effect on the local conformance run: the suite's platform profile is on `http://localhost`, so with "Platform version check" on it now gets `invalid_profile_url`. On the scratch site set the check to Off (or serve the profile over HTTPS from a trusted host).
+- Tests: test-agent-profile.php (3 new: HTTPS and allowlist in both environments, safe fetch arguments, host list parsing and default; the old "HTTP in sandbox" test is replaced) and test-settings.php (+1: host list normalized on save).
+
 ### 2026-12-18: review finding 10: session PII encrypted, privacy exporter and eraser (branch `feat/google-mvp`, schema 1.1.2)
 
 - Session payloads in `wp_cucp_sessions` (buyer name, email, phone, addresses) are encrypted at rest with AES-256-GCM (`Secrets`, the same key as the other stored secrets). A new column `email_hash` (keyed HMAC of the lower-case email) lets privacy requests find a person's sessions without decrypting every row.

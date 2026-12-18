@@ -16,6 +16,7 @@
 
 namespace Coalition\GoogleUCP\Admin;
 
+use Coalition\GoogleUCP\AgentProfile;
 use Coalition\GoogleUCP\Auth;
 use Coalition\GoogleUCP\Discovery;
 use Coalition\GoogleUCP\Eligibility;
@@ -164,6 +165,12 @@ class Settings {
 					],
 					'help'    => __( 'The platform profile named in UCP-Agent is fetched (cached for its max-age, at least 60 s) and its ucp.version must be one this store supports; otherwise the request gets 422 version_unsupported. HTTPS only in Production. Google does not document the UCP-Agent value it sends, so "Require" may block Google: test in Sandbox first.', 'coalition-google-ucp' ),
 					'ref'     => 'https://ucp.dev/2026-04-08/specification/overview/',
+				],
+				'agent_profile_hosts'   => [
+					'label' => __( 'Trusted platform hosts', 'coalition-google-ucp' ),
+					'type'  => 'text',
+					'help'  => __( 'Platform profiles are only fetched over HTTPS from these hosts (comma separated; "*.example.com" allows any subdomain), and never from private or local addresses. A profile on another host gets 400 invalid_profile_url. Default: ucp.goog (where Google publishes its profiles), google.com and googleapis.com with subdomains. Confirm Google\'s profile host before launch.', 'coalition-google-ucp' ),
+					'ref'   => 'https://ucp.dev/2026-04-08/specification/overview/',
 				],
 				'idempotency_required'  => [
 					'label'    => __( 'Require Idempotency-Key', 'coalition-google-ucp' ),
@@ -551,7 +558,8 @@ class Settings {
 	 * @return array
 	 */
 	private function sanitize_general( array $clean, array $current ): array {
-		$previous = (string) ( $current['environment'] ?? '' );
+		$clean['agent_profile_hosts'] = implode( ', ', AgentProfile::parse_hosts( (string) $clean['agent_profile_hosts'] ) );
+		$previous                     = (string) ( $current['environment'] ?? '' );
 		if ( '' === $clean['environment'] ) {
 			self::notice( 'cucp_general', 'cucp_environment_required', __( 'Choose an environment (Sandbox or Production). The UCP endpoints stay off until you do.', 'coalition-google-ucp' ), 'error' );
 		} elseif ( Environment::mismatch( $clean['environment'] ) ) {

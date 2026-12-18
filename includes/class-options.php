@@ -38,6 +38,7 @@ final class Options {
 			'ucp_version'           => '2026-04-08',
 			'profile_cache_seconds' => 3600,
 			'agent_profile_check'   => 'when_sent',
+			'agent_profile_hosts'   => 'ucp.goog, *.ucp.goog, google.com, *.google.com, *.googleapis.com',
 			'idempotency_required'  => 'no',
 		],
 		'cucp_capabilities' => [
