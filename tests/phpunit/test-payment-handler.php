@@ -17,14 +17,10 @@ class Test_Payment_Handler extends Cucp_Test_Case {
 		$this->logger = new Cucp_Recording_Logger();
 	}
 
-	/** A session as SessionManager would store it (no line items needed for payment tests). */
+	/** A real ready session (one 25.00 virtual product), with a payment instrument. */
 	private function session( string $handler = 'gpay', string $token = 'tok_ok' ): array {
-		return [
-			'id'         => 'sess-' . wp_generate_uuid4(),
-			'line_items' => [],
-			'currency'   => 'USD',
-			'amounts'    => [ 'total' => 5000 ],
-			'payment'    => [
+		return $this->create_ready_session() + [
+			'payment' => [
 				'instruments' => [
 					[
 						'handler_id' => $handler,

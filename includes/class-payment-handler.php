@@ -558,8 +558,18 @@ class PaymentHandler {
 		$prior_orders = self::unpaid_orders( (string) ( $session['id'] ?? '' ) );
 		$attempt      = max( 1, (int) ( $session['payment_attempt'] ?? 1 ) );
 
-		// 1. Create WooCommerce Order in 'pending' state.
+		// 1. Create WooCommerce Order in 'pending' state, from the same calculation as the session.
 		$order = $this->create_wc_order_from_session( $session, $billing_address );
+		if ( is_wp_error( $order ) && 'cucp_totals_changed' === $order->get_error_code() ) {
+			// The order would not match what the buyer approved: charge nothing.
+			$this->logger->warning( 'Order does not match the approved checkout; not charged', [ 'session_id' => $session['id'] ?? '', 'reason' => (string) $order->get_error_message() ] );
+			return [
+				'is_payment_error' => true,
+				'payload'          => UcpMessages::error_response(
+					[ UcpMessages::error( 'totals_changed', __( 'Prices or availability changed. Review the updated total before completing.', 'coalition-google-ucp' ), UcpMessages::SEVERITY_RECOVERABLE, '$.totals' ) ]
+				),
+			];
+		}
 		if ( is_wp_error( $order ) ) {
 			return $order;
 		}
@@ -568,9 +578,9 @@ class PaymentHandler {
 		$order->update_meta_data( '_cucp_payment_attempt', (string) $attempt );
 		$order->save();
 
-		// 2. Execute Payment Charge.
+		// 2. Execute Payment Charge: the ORDER total (checked equal to the approved session total).
 		$currency = (string) $session['currency'];
-		$amount   = Money::from_minor( (int) ( $session['amounts']['total'] ?? 0 ), $currency );
+		$amount   = (float) $order->get_total( 'edit' );
 
 		$charge_result = $adapter->charge( (string) $token, $amount, $currency, $order, [
 			'billing_address' => $billing_address,
@@ -813,41 +823,35 @@ class PaymentHandler {
 	 * @return \WC_Order|\WP_Error
 	 */
 	private function create_wc_order_from_session( array $session, array $billing_address ) {
+		$order = null;
 		try {
-			$order = wc_create_order();
+			$order = wc_create_order( [ 'created_via' => 'google_ucp' ] );
 			if ( is_wp_error( $order ) ) {
 				return $order;
 			}
 
-			$currency = (string) $session['currency'];
-
-			foreach ( $session['line_items'] as $item ) {
-				$product = wc_get_product( $item['product_id'] );
-				if ( ! $product ) {
-					continue;
-				}
-				$line_total = Money::from_minor( (int) $item['unit_price'] * (int) $item['quantity'], $currency );
-				$order_item_id = $order->add_product(
-					$product,
-					(int) $item['quantity'],
-					[
-						'subtotal' => $line_total,
-						'total'    => $line_total,
-					]
-				);
-				// Keep the checkout ids so order webhooks use the same line and item ids.
-				$order_item = $order->get_item( $order_item_id );
-				if ( $order_item instanceof \WC_Order_Item_Product ) {
-					$order_item->update_meta_data( OrderEntity::LINE_ID_META, (string) ( $item['id'] ?? '' ) );
-					$order_item->update_meta_data( OrderEntity::ITEM_ID_META, (string) ( $item['item_id'] ?? '' ) );
-					$order_item->save();
-				}
-			}
-
+			$currency    = (string) $session['currency'];
 			$buyer       = $session['buyer'] ?? [];
-			$destination = $session['destination'] ?? [];
-			$billing     = ! empty( $billing_address ) ? $billing_address : $destination;
+			$destination = is_array( $session['destination'] ?? null ) ? $session['destination'] : [];
+			$filled      = false;
 
+			// Recalculate with the same engine and inputs as the approved session, and copy that very
+			// cart into the order (WooCommerce's own checkout helpers): line totals and taxes, fees,
+			// the chosen shipping rate, tax lines and coupons. No order->calculate_totals(): it would
+			// re-tax against the billing address instead of the address the buyer approved.
+			$calc = CartCalculator::calculate(
+				$session['line_items'],
+				[] === $destination ? null : $destination,
+				$session['discount_codes'] ?? [],
+				$session['selected_fulfillment_option'] ?? null,
+				(string) ( $buyer['email'] ?? '' ),
+				function ( \WC_Cart $cart, array $keys, ?string $selected ) use ( $order, $session, &$filled ): void {
+					$this->fill_order_from_cart( $order, $cart, $keys, $session, $selected );
+					$filled = true;
+				}
+			);
+
+			$billing = ! empty( $billing_address ) ? $billing_address : $destination;
 			$order->set_address( self::to_wc_address( $destination, $buyer ), 'shipping' );
 			$order->set_address(
 				self::to_wc_address( $billing, $buyer ) + [
@@ -856,37 +860,93 @@ class PaymentHandler {
 				],
 				'billing'
 			);
-
-			$selected_option_id = $session['selected_fulfillment_option'] ?? '';
-			foreach ( $session['fulfillment_options'] ?? [] as $opt ) {
-				if ( $opt['id'] === $selected_option_id ) {
-					$shipping_item = new \WC_Order_Item_Shipping();
-					$shipping_item->set_method_title( $opt['title'] );
-					$shipping_item->set_method_id( 'cucp_shipping' );
-					$shipping_item->set_total( (string) Money::from_minor( (int) $opt['amount'], $currency ) );
-					$order->add_item( $shipping_item );
-					break;
-				}
-			}
-
-			foreach ( $session['discounts_applied'] ?? [] as $discount ) {
-				if ( ! empty( $discount['code'] ) ) {
-					$order->apply_coupon( sanitize_text_field( $discount['code'] ) );
-				}
-			}
-
 			$order->set_currency( $currency );
-			$order->calculate_totals();
 			$order->set_payment_method( 'cucp_google_pay' );
 			$order->set_payment_method_title( 'Google Pay (UCP)' );
 			$order->update_meta_data( '_cucp_session_id', $session['id'] );
 			$order->save();
 
+			$mismatch = self::order_mismatch( $order, $session, $calc, $filled );
+			if ( '' !== $mismatch ) {
+				$order->delete( true );
+				return new \WP_Error( 'cucp_totals_changed', $mismatch );
+			}
 			return $order;
 		} catch ( \Exception $e ) {
+			if ( $order instanceof \WC_Order && $order->get_id() ) {
+				$order->delete( true );
+			}
 			$this->logger->error( 'Exception creating WC Order', [ 'error' => $e->getMessage() ] );
 			return new \WP_Error( 'cucp_order_creation_failed', __( 'The order could not be created.', 'coalition-google-ucp' ), [ 'status' => 500 ] );
 		}
+	}
+
+	/**
+	 * Copy a calculated cart into the order, as WooCommerce's checkout does (WC_Checkout::
+	 * set_data_from_cart), keeping the checkout line and item ids on each product line.
+	 *
+	 * @param \WC_Order   $order   Order.
+	 * @param \WC_Cart    $cart    Calculated cart (live).
+	 * @param array       $keys    Line id => cart item key.
+	 * @param array       $session  Internal session.
+	 * @param string|null $selected Shipping rate id used by the calculation.
+	 */
+	private function fill_order_from_cart( \WC_Order $order, \WC_Cart $cart, array $keys, array $session, ?string $selected ): void {
+		$line_ids = array_flip( $keys );
+		$item_ids = array_column( $session['line_items'], 'item_id', 'id' );
+		$tag_line = static function ( $item, $cart_item_key ) use ( $line_ids, $item_ids ): void {
+			$line_id = (string) ( $line_ids[ $cart_item_key ] ?? '' );
+			if ( '' !== $line_id && $item instanceof \WC_Order_Item_Product ) {
+				// Order webhooks use the same line and item ids as checkout.
+				$item->update_meta_data( OrderEntity::LINE_ID_META, $line_id );
+				$item->update_meta_data( OrderEntity::ITEM_ID_META, (string) ( $item_ids[ $line_id ] ?? '' ) );
+			}
+		};
+		add_action( 'woocommerce_checkout_create_order_line_item', $tag_line, 10, 2 );
+		try {
+			$checkout = WC()->checkout();
+			$checkout->create_order_line_items( $order, $cart );
+			$checkout->create_order_fee_lines( $order, $cart );
+			$checkout->create_order_shipping_lines( $order, null === $selected ? [] : [ $selected ], WC()->shipping()->get_packages() );
+			$checkout->create_order_tax_lines( $order, $cart );
+			$checkout->create_order_coupon_lines( $order, $cart );
+		} finally {
+			remove_action( 'woocommerce_checkout_create_order_line_item', $tag_line, 10 );
+		}
+		$order->set_prices_include_tax( 'yes' === get_option( 'woocommerce_prices_include_tax' ) );
+		$order->set_shipping_total( (string) $cart->get_shipping_total() );
+		$order->set_discount_total( (string) $cart->get_discount_total() );
+		$order->set_discount_tax( (string) $cart->get_discount_tax() );
+		$order->set_cart_tax( (string) ( (float) $cart->get_cart_contents_tax() + (float) $cart->get_fee_tax() ) );
+		$order->set_shipping_tax( (string) $cart->get_shipping_tax() );
+		$order->set_total( (string) $cart->get_total( 'edit' ) );
+	}
+
+	/**
+	 * Why the order does not match the session the buyer approved ('' if it matches): an item
+	 * problem, an approved discount code that no longer applies, or a different total.
+	 *
+	 * @param \WC_Order $order   Built order.
+	 * @param array     $session Approved session.
+	 * @param array     $calc    CartCalculator result used for the order.
+	 * @param bool      $filled  Whether the order was filled from the cart.
+	 * @return string
+	 */
+	private static function order_mismatch( \WC_Order $order, array $session, array $calc, bool $filled ): string {
+		if ( ! $filled || ! empty( $calc['line_problems'] ) ) {
+			return 'line items';
+		}
+		$normalize = static fn( $code ): string => wc_format_coupon_code( wc_strtolower( (string) $code ) );
+		$approved  = array_map( $normalize, array_column( (array) ( $session['discounts_applied'] ?? [] ), 'code' ) );
+		$applied   = array_map( $normalize, $order->get_coupon_codes() );
+		if ( array_diff( $approved, $applied ) || array_diff( $applied, $approved ) ) {
+			return 'discount codes';
+		}
+		$currency = (string) $session['currency'];
+		if ( Money::to_minor( (float) $order->get_total( 'edit' ), $currency ) !== (int) ( $session['amounts']['total'] ?? -1 ) ) {
+			return 'total';
+		}
+		return '';
 	}
 
 	/**

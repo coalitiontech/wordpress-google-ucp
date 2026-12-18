@@ -249,6 +249,20 @@ Google MVP steps 1–12 and the local part of step 13 are done on `feat/google-m
 
 ## 10. Change log
 
+### 2026-12-18: review finding 3: the order is the approved checkout (branch `feat/google-mvp`)
+
+- The order is built from the same calculation as the session.
+  - `CartCalculator::calculate()` gets an optional callback that runs on the live, calculated cart.
+  - `PaymentHandler` copies that cart into the order with WooCommerce's checkout helpers (`create_order_line_items`, `create_order_fee_lines`, `create_order_shipping_lines`, `create_order_tax_lines`, `create_order_coupon_lines`) and the cart totals, as `WC_Checkout::set_data_from_cart` does.
+- What that fixes:
+  - Cart fees are now on the order.
+  - Line totals come from the cart, not from a per-unit rounded price.
+  - Tax stays on the approved shipping address. There is no `calculate_totals()` against the Google Pay billing address, which is still stored as the billing address.
+  - The chosen rate is the order's shipping line. Order items keep the checkout line and item ids.
+- Before charging: if an approved discount code is missing from the order (or an extra one appears), there is an item problem, or the order total differs from the approved session total, the order is deleted, nothing is charged, and the response is `totals_changed` (recoverable). The amount charged is the order total.
+- Bug found by the new tests: a non-default shipping option was ignored. WooCommerce keeps a chosen rate only while the session's `previous_shipping_methods` and `shipping_method_counts` match, and the throwaway cart's session cleared them after each calculation. So the totals used the first rate while the response named the chosen one. Fixed in `CartCalculator`.
+- Tests: tests/phpunit/test-order-totals.php (6: fee, tax-inclusive rounding with a billing address in another state, chosen rate, coupon line, coupon that stops applying, total mismatch). test-payment-handler now uses real sessions (its fake 50.00 session no longer matched an order, as intended).
+
 ### 2026-12-18: review findings 1, 2, 4: unknown payment outcomes, lock floor, status guards (branch `feat/google-mvp`)
 
 - Unknown outcome: a Stripe exception or timeout (the WooCommerce Stripe Gateway uses a 70 s timeout), an `api_error`, `idempotency_key_in_use`, or a `processing` / `requires_capture` PaymentIntent no longer counts as failed. The order stays pending (`_cucp_payment_unknown`, order note), the session stays `complete_in_progress`, and the response is the checkout in `complete_in_progress`, which is not stored under an Idempotency-Key.

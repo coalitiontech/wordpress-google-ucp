@@ -23,11 +23,15 @@ final class CartCalculator {
 	/**
 	 * Calculate a checkout.
 	 *
-	 * @param array      $line_items  Internal line items (id, product_id, quantity).
-	 * @param array|null $destination UCP postal address, or null.
-	 * @param array      $codes       Discount codes.
-	 * @param mixed      $selected    Selected fulfillment option id (WooCommerce rate id).
-	 * @param string     $email       Buyer email (for coupon email restrictions).
+	 * @param array         $line_items  Internal line items (id, product_id, quantity).
+	 * @param array|null    $destination UCP postal address, or null.
+	 * @param array         $codes       Discount codes.
+	 * @param mixed         $selected    Selected fulfillment option id (WooCommerce rate id).
+	 * @param string        $email       Buyer email (for coupon email restrictions).
+	 * @param callable|null $on_cart  Called with ( \WC_Cart $cart, array $keys, ?string $selected )
+	 *                                while the calculated cart is still live (keys: line id => cart
+	 *                                item key; selected: the shipping rate id used), e.g. to build the
+	 *                                order from exactly this calculation.
 	 * @return array{
 	 *   lines: array<string, array{unit_price: int, subtotal: int}>,
 	 *   line_problems: array<string, string>,
@@ -39,7 +43,7 @@ final class CartCalculator {
 	 *   amounts: array{subtotal: int, discount: int, fulfillment: int, fee: int, tax: int, total: int}
 	 * }
 	 */
-	public static function calculate( array $line_items, ?array $destination, array $codes, $selected, string $email = '' ): array {
+	public static function calculate( array $line_items, ?array $destination, array $codes, $selected, string $email = '', ?callable $on_cart = null ): array {
 		// Cart and notice functions are only loaded on the front end by default.
 		$wc_includes = WC()->plugin_path() . '/includes/';
 		include_once $wc_includes . 'wc-cart-functions.php';
@@ -55,7 +59,7 @@ final class CartCalculator {
 		$cart         = $wc->cart;
 
 		try {
-			return self::run( $cart, $line_items, $destination, $codes, is_string( $selected ) ? $selected : null, $email );
+			return self::run( $cart, $line_items, $destination, $codes, is_string( $selected ) ? $selected : null, $email, $on_cart );
 		} finally {
 			if ( function_exists( 'wc_clear_notices' ) ) {
 				wc_clear_notices();
@@ -103,15 +107,16 @@ final class CartCalculator {
 	/**
 	 * The calculation itself (cart already isolated).
 	 *
-	 * @param \WC_Cart    $cart        Throwaway cart.
-	 * @param array       $line_items  Internal line items.
-	 * @param array|null  $destination UCP postal address.
-	 * @param array       $codes       Discount codes.
-	 * @param string|null $selected    Selected rate id.
-	 * @param string      $email       Buyer email.
+	 * @param \WC_Cart      $cart        Throwaway cart.
+	 * @param array         $line_items  Internal line items.
+	 * @param array|null    $destination UCP postal address.
+	 * @param array         $codes       Discount codes.
+	 * @param string|null   $selected    Selected rate id.
+	 * @param string        $email       Buyer email.
+	 * @param callable|null $on_cart   See calculate().
 	 * @return array
 	 */
-	private static function run( \WC_Cart $cart, array $line_items, ?array $destination, array $codes, ?string $selected, string $email ): array {
+	private static function run( \WC_Cart $cart, array $line_items, ?array $destination, array $codes, ?string $selected, string $email, ?callable $on_cart = null ): array {
 		$customer = WC()->customer;
 		if ( is_array( $destination ) && ! empty( $destination['address_country'] ) ) {
 			$country  = (string) $destination['address_country'];
@@ -199,7 +204,12 @@ final class CartCalculator {
 				$selected = $ids[0] ?? null;
 			}
 			if ( null !== $selected ) {
+				// WooCommerce keeps a chosen rate only while the package's rate list is unchanged
+				// (previous_shipping_methods, shipping_method_counts); the throwaway cart's session
+				// clears both after each calculation, which made it fall back to the first rate.
 				WC()->session->set( 'chosen_shipping_methods', [ $selected ] );
+				WC()->session->set( 'previous_shipping_methods', [ $ids ] );
+				WC()->session->set( 'shipping_method_counts', [ count( $ids ) ] );
 			}
 			if ( empty( $options ) ) {
 				$messages[] = UcpMessages::error(
@@ -253,6 +263,12 @@ final class CartCalculator {
 		$total    = Money::to_minor( (float) $cart->get_total( 'edit' ) );
 		// Tax line absorbs per-line rounding so the parts always add up to the charged total.
 		$tax = $total - ( $subtotal - $discount + $shipping + $fee );
+
+		if ( null !== $on_cart ) {
+			// WooCommerce clears chosen_shipping_methods from the session after the totals are
+			// calculated (WC_Cart_Session), so the rate used is passed explicitly.
+			$on_cart( $cart, $keys, $selected );
+		}
 
 		return [
 			'lines'          => $lines,
