@@ -45,9 +45,11 @@ cart, identity linking, loyalty, MCP and A2A are not offered.
   created on the Security tab, or defined with `CUCP_OAUTH_CLIENT_ID` and
   `CUCP_OAUTH_CLIENT_SECRET` (at least 32 characters). On Apache, check that
   the `Authorization` header reaches PHP (some hosts strip it).
-- **Tax-inclusive stores:** order webhooks now follow Google's tax-inclusive
-  rules: the subtotal includes tax ("Subtotal (including taxes)") and there is
-  no separate tax line.
+- **Tax-inclusive stores** (WooCommerce prices entered with tax): checkout
+  sessions and order webhooks follow Google's tax-inclusive rules. The
+  subtotal includes tax ("Subtotal (including taxes)"), the fulfillment line
+  is labelled "Shipping", and there is no separate tax line. Line prices and
+  shipping options include tax too.
 - **Payments:** the mock-payment path is gone. Payments are charged through the
   WooCommerce Stripe Gateway (Google Pay). Simulated payments exist only in
   sandbox mode, and only with the Sandbox environment and Stripe in test mode.
@@ -236,6 +238,23 @@ cart, identity linking, loyalty, MCP and A2A are not offered.
   - Session order lookups are no longer capped at a fixed number of orders.
   - A "try again" response is not stored under its `Idempotency-Key`, so the
     platform's retry with the same key runs.
+- Fourth review round fixes:
+  - **A refused confirm is decided by the PaymentIntent's live status.** A
+    repeated create returns Stripe's saved original response, not the
+    PaymentIntent's current state. When Stripe refuses a confirm (any error
+    but a card error), the PaymentIntent is fetched by id: one that already
+    succeeded is linked, never read as "nothing charged".
+  - **Refunds.** A fully refunded payment counts as no payment and no longer
+    blocks the checkout. A partly refunded or disputed one waits for the
+    merchant: the Tools tab lists the session ("Waiting for you"), the
+    5-minute job stops checking it, and "Payment handled in Stripe, release"
+    frees it once the merchant has settled it in Stripe.
+  - **Checkout totals in tax-inclusive stores** follow Google's rule (see
+    the upgrade notes), with the same numbers as the order webhooks.
+  - **The PaymentIntent id is read back** from the database before the
+    confirm call; if it did not stick, nothing is confirmed.
+  - **Resending tracking** updates the shipped event that had none, instead
+    of adding a second shipped event.
 - Every bad line item is reported in one response as `messages[]` with paths,
   instead of failing on the first one.
 - Webhook and lock timestamps are in UTC. `Webhook-Timestamp` uses RFC 3339
@@ -266,8 +285,8 @@ cart, identity linking, loyalty, MCP and A2A are not offered.
 
 ### Verification
 
-- PHPUnit: 224 tests, 1,482 assertions (real WordPress and WooCommerce,
-  database `ucp_test`), including a simulated Stripe timeout, the
+- PHPUnit: 279 tests, 1,806 assertions after the fourth review round
+  (real WordPress and WooCommerce, database `ucp_test`), including a simulated Stripe timeout, the
   update/cancel races, a PUT between the read and the claim, and a claim
   lost before or during the charge. PHPStan: no new findings. PHPCS: 0 errors.
 - Stripe test mode, on demand (`composer test:stripe-live`): 9 of 9 pass on
@@ -277,6 +296,12 @@ cart, identity linking, loyalty, MCP and A2A are not offered.
   eventually consistent and had made one test flaky; the crash-recovery test
   no longer waits for Search indexing, so the plugin must find the earlier
   PaymentIntent through the List API. 3 runs in a row: 9 of 9 each.
+  After the third and fourth review rounds: 11 of 11 on 3 runs in a row (two new
+  tests: a lost confirm response is reconciled by id, and an unconfirmed
+  PaymentIntent is cancelled before a new attempt).
+- The offline Stripe stub now replays saved responses per idempotency key
+  like Stripe (the original response, errors included) and refuses to
+  confirm a succeeded, cancelled or processing PaymentIntent.
 - UCP conformance suite on localhost: 131 tests, 11 failures, 0 errors. After
   the review fixes: 12 failures, 0 errors. The extra one is version negotiation,
   which can't pass with "Platform version check" off; it is off on the local

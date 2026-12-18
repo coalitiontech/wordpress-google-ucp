@@ -47,7 +47,7 @@ just additions.
 | 2 Checkout | Create / get / update / complete / cancel routes | Done | class-rest-api.php:54-106 | https://ucp.dev/2026-04-08/specification/checkout-rest/ | Paths and verbs match. Update accepts POST/PUT/PATCH (broader than spec PUT). |
 | 2 Checkout | Request shape `line_items[].item.id` | Done | class-session-manager.php (resolve_line_items, parse_mutable_fields) | https://ucp.dev/2026-04-08/specification/checkout/ | Fixed 2026-12-18, branch `feat/google-mvp`: `item.id`, `buyer`, `fulfillment.methods[0]` destinations/groups, `discounts.codes`, `context`. PUT is a full replacement; line item ids are kept. |
 | 2 Checkout | Status lifecycle | Done | class-session-manager.php (recalculate_session) | same | Fixed 2026-12-18, branch `feat/google-mvp`: incomplete, ready_for_complete, complete_in_progress, completed, canceled (expired reads as canceled). `requires_escalation` not used yet. No messages yet explain *why* a checkout is incomplete (missing email/address); add when Google's expected codes are known. |
-| 2 Checkout | Amounts in minor units, totals as typed array | Done | includes/class-money.php, class-checkout.php | same | Fixed 2026-12-18, branch `feat/google-mvp`: ISO 4217 exponent (not the store's display decimals); `totals[]` subtotal, discount (negative), fulfillment, fee, tax, total. Tax-exclusive line prices; tax-inclusive stores show net prices plus a tax line. |
+| 2 Checkout | Amounts in minor units, totals as typed array (tax-inclusive stores: subtotal with tax, labelled subtotal and fulfillment, no tax line; review round 4) | Done | includes/class-money.php, class-cart-calculator.php, class-checkout.php (totals) | same | Fixed 2026-12-18, branch `feat/google-mvp`: ISO 4217 exponent (not the store's display decimals); `totals[]` subtotal, discount (negative), fulfillment, fee, tax, total. Tax-exclusive line prices; tax-inclusive stores show net prices plus a tax line. |
 | 2 Checkout | RFC 3339 dates | Done | class-session-manager.php | same | Fixed 2026-12-18, branch `feat/google-mvp`: stored in UTC, `expires_at` RFC 3339 in responses (B11). Default TTL 6 h (UCP default). |
 | 2 Checkout | Business errors: HTTP 200 + `messages[]` with Google codes | Partial | includes/class-ucp-messages.php; class-cart-calculator.php; class-checkout.php | https://developers.google.com/merchant/ucp/guides/overview/error-codes | Items (`item_unavailable`, `out_of_stock` incl. quantity above stock), payments, `address_undeliverable`, discount warnings: done. Closed/expired/in-progress sessions and a missing payment instrument are still protocol 4xx (`{code, content}`). No messages yet for why a checkout is `incomplete`. |
 | 2 Checkout | Payment decline / failure response | Done | class-payment-handler.php (build_payment_error_payload, decline branch) | https://developers.google.com/merchant/ucp/guides/overview/error-codes | Fixed 2026-12-18: HTTP 200 + `ucp.status=error` + `messages[]`; `payment_declined` (recoverable) for declines, `payment_failed` (unrecoverable) for technical failures / no gateway. Path `$.payment.instruments[0]`. Rest of the checkout payload still to be rewritten (rank 8). |
@@ -255,6 +255,16 @@ Google MVP steps 1–12 and the local part of step 13 are done on `feat/google-m
 
 ## 10. Change log
 
+### 2026-12-18: review round 4 (branch `feat/google-mvp`)
+
+- A: a confirm refused with any error but a card error is decided by the PaymentIntent's live status (fetched by id); one that already succeeded is linked. A repeated create returns Stripe's saved original response (https://docs.stripe.com/api/idempotent_requests), so the create-replay branches were dead and are removed. The Stripe stub replays saved responses per key like Stripe. Tests: test-refused-confirm.php.
+- B: a fully refunded charge counts as no payment. Partly refunded and disputed payments wait for the merchant: Tools tab "Waiting for you", skipped by the sweep, released with "Payment handled in Stripe, release" (accepted PaymentIntent recorded on its order). Tests in test-charge-after-release.php.
+- C: checkout totals follow Google's tax-inclusive rule when WooCommerce prices are entered with tax: subtotal with tax and "Subtotal (including taxes)", fulfillment labelled "Shipping", no tax line; line prices and shipping options with tax. Checkout and order totals match. https://developers.google.com/merchant/ucp/implementation/2026-04-08/native-checkout-api ("Tax-inclusive pricing"). Tests in test-order-totals.php.
+- D: order webhook fulfillment line labelled "Shipping" in tax-inclusive stores.
+- E: the PaymentIntent id is read back from the database before the confirm call; nothing is confirmed if it did not stick. Test in test-intent-flow.php.
+- F: "send shipped again with tracking" fills in the shipped event that had no tracking instead of adding a second one. Tests in test-tracking.php.
+- Judgment call: Google does not say whether line prices and shipping option totals include tax; they do here, so the checkout adds up the way the buyer sees it (ucp.dev defines the subtotal as the sum of line item prices).
+
 ### 2026-12-18: review round 3 (branch `feat/google-mvp`, schema 1.1.4)
 
 - Findings 1 + 6 (`3d4c26b`): PaymentIntent created unconfirmed with the attempt key, id saved on the order, claim re-checked, then confirmed; reconciliation by id with cancel-before-"not paid"; Search/List only for older orders; lookups capped at 20 s. Tests: test-intent-flow.php, plus 2 live tests (lost confirm response, unconfirmed PaymentIntent cancelled).
@@ -263,7 +273,7 @@ Google MVP steps 1–12 and the local part of step 13 are done on `feat/google-m
 - Finding 4 (`04122e8`): tracking URL from Shipment Tracking's formatted provider link, then "Tracking URL per carrier"; Overview warning and order action for shipped orders without tracking. Tests: test-tracking.php.
 - Finding 5 (`b94e493`): order webhook totals tax-inclusive per Google (subtotal includes tax, no tax line) and one `fee` line per fee. Tests in test-order-totals.php. https://developers.google.com/merchant/ucp/implementation/2026-04-08/order-lifecycle
 - Lows (`e6189d4`): custom adapter reconciliation needs `cucp_reconcile_charge_result`; Overview alert for charged-after-release orders; no fixed cap on session order lookups; "try again" not stored under its Idempotency-Key; `CUCP_API_KEY` at least 32 characters. Digital orders: open question 12. Tests: test-review-round3-lows.php.
-- Not changed: checkout session totals keep a separate tax line in tax-inclusive stores (Google's tax-inclusive rule is stated for the order entity).
+- ~~Not changed: checkout session totals keep a separate tax line in tax-inclusive stores~~ Wrong reason, corrected in review round 4: Google's native-checkout-api page has its own "Tax-inclusive pricing" section for checkout sessions.
 
 ### 2026-12-18: conformance round 7, after the review fixes (branch `feat/google-mvp`)
 
