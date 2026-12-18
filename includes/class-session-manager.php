@@ -786,14 +786,15 @@ class SessionManager {
 			return new \WP_Error( 'cucp_cannot_cancel', __( 'Completed sessions cannot be canceled.', 'coalition-google-ucp' ), [ 'status' => 409 ] );
 		}
 
-		do_action( 'cucp_session_cancelled', $session_id, $session );
-
 		// Only from an open (or already canceled) status: a /complete that claimed the session
 		// meanwhile wins, so a paid session is never labelled canceled.
 		$session['status'] = self::STATUS_CANCELED;
 		if ( ! $this->guarded_write( $session_id, self::STATUS_CANCELED, $session, array_merge( self::OPEN_STATUSES, [ self::STATUS_CANCELED ] ) ) ) {
 			return new \WP_Error( 'cucp_cannot_cancel', __( 'Completed sessions cannot be canceled.', 'coalition-google-ucp' ), [ 'status' => 409 ] );
 		}
+
+		// Fired only once the session really is canceled (review round 2, F).
+		do_action( 'cucp_session_cancelled', $session_id, $session );
 
 		$this->logger->info( 'Checkout session canceled', [ 'session_id' => $session_id ] );
 		return $session;

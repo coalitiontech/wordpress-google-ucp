@@ -254,15 +254,33 @@ class Test_Payment_Outcomes extends Cucp_Test_Case {
 	public function test_cancel_racing_a_complete_claim_is_refused(): void {
 		$session = $this->create_ready_session();
 		$manager = Plugin::instance()->session_manager;
-		$race    = static function () use ( $manager, $session ) {
-			$manager->claim_for_completion( $session['id'], SessionManager::STATUS_READY_FOR_COMPLETE );
+		$done    = false;
+		// The /complete claim lands between the cancel's read and its guarded write.
+		$race  = static function ( $sql ) use ( $manager, $session, &$done ) {
+			if ( ! $done && str_contains( (string) $sql, "SET status = 'canceled'" ) ) {
+				$done = true;
+				$manager->claim_for_completion( $session['id'], SessionManager::STATUS_READY_FOR_COMPLETE );
+			}
+			return $sql;
 		};
-		add_action( 'cucp_session_cancelled', $race );
+		$fired = 0;
+		$hook  = static function () use ( &$fired ) {
+			++$fired;
+		};
+		add_filter( 'query', $race );
+		add_action( 'cucp_session_cancelled', $hook );
 		$response = $this->rest( 'POST', '/ucp/v1/checkout-sessions/' . $session['id'] . '/cancel' );
-		remove_action( 'cucp_session_cancelled', $race );
+		remove_filter( 'query', $race );
 
+		$this->assertTrue( $done, 'The race was injected.' );
 		$this->assertSame( 409, $response->get_status() );
 		$this->assertSame( 'complete_in_progress', $this->status( $session['id'] ), 'A session being paid is never labelled canceled.' );
+		$this->assertSame( 0, $fired, 'cucp_session_cancelled is not fired for a refused cancel (review round 2, F).' );
+
+		$other = $this->create_ready_session();
+		$this->assertSame( 200, $this->rest( 'POST', '/ucp/v1/checkout-sessions/' . $other['id'] . '/cancel' )->get_status() );
+		remove_action( 'cucp_session_cancelled', $hook );
+		$this->assertSame( 1, $fired, 'Fired once the cancel is stored.' );
 	}
 
 	public function test_mark_completed_needs_the_claim(): void {
