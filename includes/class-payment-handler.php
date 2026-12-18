@@ -354,15 +354,17 @@ class StripePaymentAdapter implements PaymentAdapterInterface {
 		if ( ! empty( $response->error ) ) {
 			$type = (string) ( $response->error->type ?? '' );
 			$code = (string) ( $response->error->decline_code ?? $response->error->code ?? ( '' !== $type ? $type : 'stripe_error' ) );
-			// api_error (Stripe-side failure) and a key still in use by another request: Stripe may
-			// have charged or may still charge. Unknown.
-			if ( 'api_error' === $type || 'idempotency_key_in_use' === (string) ( $response->error->code ?? '' ) ) {
+			// Unknown (Stripe may have charged or may still charge): api_error (Stripe-side failure),
+			// a key still in use by another request, and idempotency_error. An idempotency_error
+			// means this key was already used with other parameters: that earlier request may have
+			// charged, so it is reconciled, never treated as "nothing charged" (review round 2, D).
+			if ( in_array( $type, [ 'api_error', 'idempotency_error' ], true ) || 'idempotency_key_in_use' === (string) ( $response->error->code ?? '' ) ) {
 				return self::failure( $code, (string) ( $response->error->message ?? '' ), false, true );
 			}
 			// card_error is a decision about the card (decline, 3DS required, fraud). An invalid
-			// request (including idempotency_error) was refused by Stripe without charging. Invalid
-			// keys and rate limits are technical failures that Stripe never executed.
-			$no_charge = in_array( $type, [ 'invalid_request_error', 'idempotency_error' ], true );
+			// request was refused by Stripe without charging. Invalid keys and rate limits are
+			// technical failures that Stripe never executed.
+			$no_charge = 'invalid_request_error' === $type;
 			return self::failure( $code, (string) ( $response->error->message ?? '' ), 'card_error' === $type, false, $no_charge );
 		}
 

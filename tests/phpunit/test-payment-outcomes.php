@@ -114,6 +114,21 @@ class Test_Payment_Outcomes extends Cucp_Test_Case {
 		$this->assertSame( 'complete_in_progress', $this->complete( $other['id'] )->get_data()['status'] );
 	}
 
+	public function test_an_idempotency_error_is_unknown_and_never_advances_the_attempt(): void {
+		$session             = $this->create_ready_session();
+		$before              = $this->count_orders();
+		WC_Stripe_API::$next = (object) [ 'error' => (object) [ 'type' => 'idempotency_error', 'message' => 'Keys for idempotent requests can only be used with the same parameters.' ] ];
+
+		$data = $this->complete( $session['id'] )->get_data();
+
+		$this->assertSame( 'complete_in_progress', $data['status'], 'The earlier request with this key may have charged.' );
+		$this->assertSame( 'complete_in_progress', $this->status( $session['id'] ), 'The claim is kept for reconciliation.' );
+		$this->assertSame( $before + 1, $this->count_orders(), 'The order is kept.' );
+		$this->assertSame( 'yes', $this->unpaid( $session['id'] )[0]->get_meta( '_cucp_payment_unknown' ) );
+		$stored = Plugin::instance()->session_manager->get_session( $session['id'] );
+		$this->assertSame( 1, (int) ( $stored['payment_attempt'] ?? 1 ), 'No new key: the attempt is not advanced.' );
+	}
+
 	public function test_after_the_lock_a_succeeded_intent_completes_without_a_new_charge(): void {
 		[ $session ] = $this->timed_out_session();
 		$order_id    = $this->unpaid( $session['id'] )[0]->get_id();
