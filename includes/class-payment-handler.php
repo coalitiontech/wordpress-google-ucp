@@ -783,6 +783,13 @@ class StripePaymentAdapter implements PaymentAdapterInterface {
 		// reconciled by fetching this PaymentIntent, never by searching.
 		$order->update_meta_data( self::INTENT_META, $intent_id );
 		$order->save();
+		if ( self::stored_intent_id( $order->get_id() ) !== $intent_id ) {
+			// Read back from the database: if the id did not stick, an unknown outcome could not be
+			// reconciled by id and the order would look "never confirmed" (a lost payment read as
+			// unpaid). Nothing is confirmed; the same attempt key finds this PaymentIntent again on
+			// the next try (review round 4, E).
+			return self::failure( 'intent_not_saved', __( 'The payment could not be started.', 'coalition-google-ucp' ), false );
+		}
 
 		// 4. Last check right before money moves: the caller still holds the checkout, with time left
 		// for the whole confirm call (review round 3, finding 1).
@@ -893,6 +900,17 @@ class StripePaymentAdapter implements PaymentAdapterInterface {
 			return self::failure( $code, $message, false, false, 'invalid_request_error' === $type );
 		}
 		return self::failure( '' !== $status ? $code : 'intent_unreadable', $message, false, true );
+	}
+
+	/**
+	 * The PaymentIntent id stored on an order, read from the database (not the object in memory).
+	 *
+	 * @param int $order_id Order id.
+	 * @return string
+	 */
+	private static function stored_intent_id( int $order_id ): string {
+		$order = PaymentHandler::fresh_order( $order_id );
+		return null === $order ? '' : (string) $order->get_meta( self::INTENT_META );
 	}
 
 	/**
@@ -1760,7 +1778,7 @@ class PaymentHandler {
 	 * @param int $order_id Order id.
 	 * @return \WC_Order|null
 	 */
-	private static function fresh_order( int $order_id ): ?\WC_Order {
+	public static function fresh_order( int $order_id ): ?\WC_Order {
 		if ( class_exists( \Automattic\WooCommerce\Caches\OrderCache::class ) && function_exists( 'wc_get_container' ) ) {
 			wc_get_container()->get( \Automattic\WooCommerce\Caches\OrderCache::class )->remove( $order_id );
 		}

@@ -163,6 +163,35 @@ class Test_Intent_Flow extends Cucp_Test_Case {
 		$this->assertSame( 0, WC_Stripe_API::$searches, 'No Search for orders of the new flow.' );
 	}
 
+	public function test_the_payment_intent_id_must_be_in_the_database_before_confirming(): void {
+		// The save "succeeds" but the id never reaches the database.
+		$drop = static function ( $order ) {
+			if ( '' === (string) $order->get_meta( StripePaymentAdapter::INTENT_META ) ) {
+				return;
+			}
+			global $wpdb;
+			if ( \Automattic\WooCommerce\Utilities\OrderUtil::custom_orders_table_usage_is_enabled() ) {
+				$wpdb->delete( $wpdb->prefix . 'wc_orders_meta', [ 'order_id' => $order->get_id(), 'meta_key' => StripePaymentAdapter::INTENT_META ] );
+			} else {
+				$wpdb->delete( $wpdb->postmeta, [ 'post_id' => $order->get_id(), 'meta_key' => StripePaymentAdapter::INTENT_META ] );
+			}
+		};
+		add_action( 'woocommerce_after_order_object_save', $drop );
+		$session = $this->create_ready_session();
+		$data    = $this->complete( $session['id'] )->get_data();
+		remove_action( 'woocommerce_after_order_object_save', $drop );
+
+		$this->assertSame( 'payment_failed', $data['messages'][0]['code'] ?? '' );
+		$this->assertCount( 0, WC_Stripe_API::confirms(), 'Never confirmed without the id in the database.' );
+		$this->assertSame( 'requires_payment_method', WC_Stripe_API::$intents['pi_stub_1']->status );
+
+		// The next try saves the id and charges the same PaymentIntent (same attempt key).
+		$data = $this->complete( $session['id'] )->get_data();
+		$this->assertSame( 'completed', $data['status'] );
+		$this->assertCount( 1, WC_Stripe_API::confirms() );
+		$this->assertCount( 1, WC_Stripe_API::$intents );
+	}
+
 	public function test_lookups_share_one_time_cap(): void {
 		[ $timeouts, $other ] = [ [], null ];
 		add_filter( 'cucp_stripe_lookup_seconds', static fn() => 7 );
