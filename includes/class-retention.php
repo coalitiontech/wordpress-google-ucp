@@ -95,6 +95,8 @@ final class Retention {
 
 		// Idempotency keys follow their own, shorter retention (Idempotency::retention_hours()).
 		$keys = Idempotency::cleanup();
+		// Expired OAuth access tokens are useless: removed whatever the retention setting.
+		OAuth::cleanup();
 
 		if ( $logs > 0 || $sess > 0 || $keys > 0 ) {
 			$this->logger->info( 'Retention cleanup', [ 'days' => $days, 'webhook_logs' => $logs, 'sessions' => $sess, 'idempotency_keys' => $keys ] );

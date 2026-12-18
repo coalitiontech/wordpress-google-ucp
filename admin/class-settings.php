@@ -21,6 +21,7 @@ use Coalition\GoogleUCP\Auth;
 use Coalition\GoogleUCP\Discovery;
 use Coalition\GoogleUCP\Eligibility;
 use Coalition\GoogleUCP\Environment;
+use Coalition\GoogleUCP\OAuth;
 use Coalition\GoogleUCP\Options;
 use Coalition\GoogleUCP\OrderWebhooks;
 use Coalition\GoogleUCP\PaymentHandler;
@@ -59,6 +60,7 @@ class Settings {
 		'products'     => 'cucp_products',
 		'checkout'     => 'cucp_checkout',
 		'payments'     => 'cucp_payments',
+		'security'     => 'cucp_auth',
 		'webhooks'     => 'cucp_webhooks',
 		'feed'         => 'cucp_feed',
 		'logs'         => 'cucp_logs',
@@ -70,6 +72,13 @@ class Settings {
 	 * @var string
 	 */
 	private string $new_api_key = '';
+
+	/**
+	 * A newly generated OAuth client, shown once on this request only (client_id, client_secret).
+	 *
+	 * @var array<string, string>
+	 */
+	private array $new_oauth_client = [];
 
 	/**
 	 * Constructor.
@@ -178,6 +187,16 @@ class Settings {
 					'checkbox' => __( 'Reject create, update, complete and cancel requests without an Idempotency-Key header (400)', 'coalition-google-ucp' ),
 					'help'     => __( 'The UCP spec requires the header on POST and PUT. Requests without it are always logged; while this is off they still run. Turn it on once the logs show Google always sends it.', 'coalition-google-ucp' ),
 					'ref'      => 'https://ucp.dev/2026-04-08/specification/checkout-rest/',
+				],
+			],
+			'cucp_auth'         => [
+				'oauth_token_lifetime' => [
+					'label' => __( 'Access token lifetime (seconds)', 'coalition-google-ucp' ),
+					'type'  => 'number',
+					'min'   => 300,
+					'max'   => DAY_IN_SECONDS,
+					'help'  => __( 'How long an OAuth access token issued to Google stays valid (expires_in). Google requests a new one when it expires. Default 3600.', 'coalition-google-ucp' ),
+					'ref'   => $docs . 'guides/overview/authentication',
 				],
 			],
 			'cucp_capabilities' => [
@@ -814,6 +833,20 @@ class Settings {
 			}
 		}
 
+		// OAuth 2.0 client (Security tab): the secret is shown once, then only its hash is kept.
+		if ( isset( $_POST['cucp_oauth_action'] ) ) {
+			check_admin_referer( 'cucp_oauth_action', 'cucp_oauth_nonce' );
+			if ( OAuth::client_from_constants() ) {
+				add_settings_error( 'cucp_messages', 'cucp_oauth_constant', __( 'The OAuth client is defined in wp-config.php (CUCP_OAUTH_CLIENT_ID, CUCP_OAUTH_CLIENT_SECRET). Change it there.', 'coalition-google-ucp' ), 'error' );
+			} elseif ( 'remove' === sanitize_key( wp_unslash( $_POST['cucp_oauth_action'] ) ) ) {
+				OAuth::remove_client();
+				add_settings_error( 'cucp_messages', 'cucp_oauth_removed', __( 'OAuth client removed. Its access tokens no longer work.', 'coalition-google-ucp' ), 'updated' );
+			} else {
+				$this->new_oauth_client = OAuth::rotate_client();
+				add_settings_error( 'cucp_messages', 'cucp_oauth_generated', __( 'New OAuth client secret generated. Copy it now: it will not be shown again. The previous secret and all access tokens stop working immediately.', 'coalition-google-ucp' ), 'updated' );
+			}
+		}
+
 		// Google order-webhook API key (Webhooks tab): stored encrypted, never shown again.
 		if ( isset( $_POST['cucp_save_webhook_key'] ) ) {
 			check_admin_referer( 'cucp_webhook_key_action', 'cucp_webhook_key_nonce' );
@@ -1100,7 +1133,11 @@ class Settings {
 						printf( esc_html__( 'Configured: key ending in %1$s, created %2$s.', 'coalition-google-ucp' ), '<code>' . esc_html( $last4 ) . '</code>', esc_html( $created ) );
 						?>
 					<?php else : ?>
-						<strong style="color: #b32d2e;"><?php esc_html_e( 'Not set. All UCP requests are rejected until you generate a key.', 'coalition-google-ucp' ); ?></strong>
+						<?php if ( OAuth::is_configured() ) : ?>
+							<?php esc_html_e( 'Not set. Only OAuth access tokens are accepted.', 'coalition-google-ucp' ); ?>
+						<?php else : ?>
+							<strong style="color: #b32d2e;"><?php esc_html_e( 'Not set. All UCP requests are rejected until you generate a key or create an OAuth client.', 'coalition-google-ucp' ); ?></strong>
+						<?php endif; ?>
 					<?php endif; ?>
 				</td>
 			</tr>
@@ -1133,6 +1170,10 @@ class Settings {
 
 		<hr style="margin: 30px 0;" />
 
+		<?php $this->render_oauth_section(); ?>
+
+		<hr style="margin: 30px 0;" />
+
 		<h2><?php esc_html_e( 'Signing key (ES256)', 'coalition-google-ucp' ); ?></h2>
 		<?php
 		Auth::ensure_keys();
@@ -1160,6 +1201,86 @@ class Settings {
 			<?php wp_nonce_field( 'cucp_rotate_keys_action', 'cucp_rotate_keys_nonce' ); ?>
 			<?php submit_button( __( 'Rotate signing key', 'coalition-google-ucp' ), 'secondary', 'cucp_rotate_keys', false, [ 'onclick' => "return confirm('" . esc_js( __( 'Create a new signing key? The current key stays published for 7 days.', 'coalition-google-ucp' ) ) . "');" ] ); ?>
 		</form>
+		<?php
+	}
+
+	/**
+	 * Security tab: OAuth 2.0 client credentials for Google (token endpoint, client id, secret).
+	 */
+	private function render_oauth_section(): void {
+		$from_constants = OAuth::client_from_constants();
+		$client_id      = OAuth::client_id();
+		$last4          = (string) Secrets::get( 'oauth_client_last4', '' );
+		$created        = (string) Secrets::get( 'oauth_client_created', '' );
+		?>
+		<h2><?php esc_html_e( 'OAuth 2.0 (Authorization: Bearer)', 'coalition-google-ucp' ); ?></h2>
+		<p class="description">
+			<?php esc_html_e( 'Google recommends OAuth 2.0: it gets an access token from the token endpoint below with the client id and secret (client credentials grant), then sends "Authorization: Bearer <token>" on every UCP request. Give Google the token endpoint, client id and client secret in Merchant Center. The API key above keeps working; either credential is accepted. Only a hash of the secret and of each token is stored.', 'coalition-google-ucp' ); ?>
+			<a href="<?php echo esc_url( self::GOOGLE_DOCS . 'guides/overview/authentication' ); ?>" target="_blank" rel="noopener noreferrer"><?php esc_html_e( 'Google: authentication', 'coalition-google-ucp' ); ?></a>
+		</p>
+
+		<?php if ( [] !== $this->new_oauth_client ) : ?>
+			<div class="notice notice-warning inline" style="padding: 12px;">
+				<p><strong><?php esc_html_e( 'Your OAuth client secret (shown once):', 'coalition-google-ucp' ); ?></strong></p>
+				<input type="text" readonly class="large-text code" value="<?php echo esc_attr( $this->new_oauth_client['client_secret'] ); ?>" onclick="this.select();" autocomplete="off" />
+			</div>
+		<?php endif; ?>
+
+		<?php if ( OAuth::constants_invalid() ) : ?>
+			<div class="notice notice-error inline"><p>
+				<?php
+				/* translators: %d: minimum length. */
+				echo esc_html( sprintf( __( 'CUCP_OAUTH_CLIENT_ID and CUCP_OAUTH_CLIENT_SECRET must both be set in wp-config.php, and the secret must be at least %d characters. They are ignored until then.', 'coalition-google-ucp' ), OAuth::MIN_SECRET_LENGTH ) );
+				?>
+			</p></div>
+		<?php endif; ?>
+
+		<table class="form-table" role="presentation">
+			<tr>
+				<th scope="row"><?php esc_html_e( 'Token endpoint', 'coalition-google-ucp' ); ?></th>
+				<td><code><?php echo esc_html( OAuth::token_url() ); ?></code></td>
+			</tr>
+			<tr>
+				<th scope="row"><?php esc_html_e( 'Client ID', 'coalition-google-ucp' ); ?></th>
+				<td>
+					<?php if ( '' !== $client_id ) : ?>
+						<code><?php echo esc_html( $client_id ); ?></code>
+					<?php else : ?>
+						<?php esc_html_e( 'Not set (OAuth is off; only the API key is accepted).', 'coalition-google-ucp' ); ?>
+					<?php endif; ?>
+				</td>
+			</tr>
+			<tr>
+				<th scope="row"><?php esc_html_e( 'Client secret', 'coalition-google-ucp' ); ?></th>
+				<td>
+					<?php if ( $from_constants ) : ?>
+						<?php esc_html_e( 'Defined in wp-config.php (CUCP_OAUTH_CLIENT_SECRET).', 'coalition-google-ucp' ); ?>
+					<?php elseif ( '' !== $client_id ) : ?>
+						<?php
+						/* translators: 1: last 4 characters of the secret, 2: creation date. */
+						printf( esc_html__( 'Secret ending in %1$s, created %2$s.', 'coalition-google-ucp' ), '<code>' . esc_html( $last4 ) . '</code>', esc_html( $created ) );
+						?>
+					<?php endif; ?>
+				</td>
+			</tr>
+		</table>
+
+		<?php if ( ! $from_constants ) : ?>
+			<form method="post" action="<?php echo esc_url( self::tab_url( 'security' ) ); ?>" style="display: inline-block;">
+				<?php wp_nonce_field( 'cucp_oauth_action', 'cucp_oauth_nonce' ); ?>
+				<input type="hidden" name="cucp_oauth_action" value="rotate" />
+				<?php submit_button( '' !== $client_id ? __( 'Rotate client secret', 'coalition-google-ucp' ) : __( 'Create OAuth client', 'coalition-google-ucp' ), 'secondary', 'cucp_oauth_submit', false, [ 'onclick' => "return confirm('" . esc_js( __( 'Create a new client secret? The current secret and all access tokens stop working immediately; update the secret in Google Merchant Center.', 'coalition-google-ucp' ) ) . "');" ] ); ?>
+			</form>
+			<?php if ( '' !== $client_id ) : ?>
+				<form method="post" action="<?php echo esc_url( self::tab_url( 'security' ) ); ?>" style="display: inline-block; margin-left: 8px;">
+					<?php wp_nonce_field( 'cucp_oauth_action', 'cucp_oauth_nonce' ); ?>
+					<input type="hidden" name="cucp_oauth_action" value="remove" />
+					<?php submit_button( __( 'Remove OAuth client', 'coalition-google-ucp' ), 'delete', 'cucp_oauth_remove', false, [ 'onclick' => "return confirm('" . esc_js( __( 'Remove the OAuth client? Google requests with access tokens stop working.', 'coalition-google-ucp' ) ) . "');" ] ); ?>
+				</form>
+			<?php endif; ?>
+		<?php endif; ?>
+
+		<?php $this->render_settings_form( 'security' ); ?>
 		<?php
 	}
 

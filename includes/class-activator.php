@@ -14,7 +14,7 @@ class Activator {
 	/**
 	 * Database schema version (1.1.0: Idempotency-Key table; 1.1.3: session row version).
 	 */
-	public const DB_VERSION = '1.1.3';
+	public const DB_VERSION = '1.1.4';
 
 	/** Payload encryption migration: rows per query, rows per call, progress option. */
 	public const ENCRYPT_BATCH   = 200;
@@ -109,9 +109,23 @@ class Activator {
 			KEY created_at (created_at)
 		) {$charset_collate};";
 
+		// 4. OAuth 2.0 access tokens (since 1.1.4): keyed hashes only, with their expiry.
+		$table_oauth = $wpdb->prefix . OAuth::TABLE;
+		$sql_oauth   = "CREATE TABLE {$table_oauth} (
+			id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+			token_hash char(64) NOT NULL,
+			client_id varchar(64) NOT NULL,
+			expires_at datetime NOT NULL,
+			created_at datetime NOT NULL,
+			PRIMARY KEY (id),
+			UNIQUE KEY token_hash (token_hash),
+			KEY expires_at (expires_at)
+		) {$charset_collate};";
+
 		dbDelta( $sql_sessions );
 		dbDelta( $sql_logs );
 		dbDelta( $sql_idem );
+		dbDelta( $sql_oauth );
 
 		// 1.1.1: delivery state per webhook event. Older rows: 2xx delivered; rows tried and past
 		// their retry window are failed. Every other row stays pending with no due time, so the

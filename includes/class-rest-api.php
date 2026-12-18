@@ -45,6 +45,8 @@ class RestApi {
 
 		add_action( 'rest_api_init', [ $this, 'register_routes' ] );
 		add_filter( 'rest_post_dispatch', [ $this, 'format_protocol_error' ], 10, 3 );
+		// HTTP Basic on the OAuth token endpoint carries the OAuth client, not a WordPress user.
+		add_filter( 'rest_authentication_errors', [ OAuth::class, 'allow_client_basic_auth' ], 200 );
 	}
 
 	/**
@@ -114,6 +116,17 @@ class RestApi {
 				'methods'             => \WP_REST_Server::READABLE,
 				'callback'            => [ $this, 'get_order' ],
 				'permission_callback' => [ $this->auth, 'validate_rest_request' ],
+			]
+		);
+
+		// 7. OAuth 2.0 token endpoint (client_credentials). Clients authenticate in the request.
+		register_rest_route(
+			self::REST_NAMESPACE,
+			OAuth::ROUTE,
+			[
+				'methods'             => \WP_REST_Server::CREATABLE,
+				'callback'            => [ OAuth::class, 'token_endpoint' ],
+				'permission_callback' => '__return_true',
 			]
 		);
 	}

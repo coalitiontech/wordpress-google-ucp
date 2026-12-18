@@ -38,13 +38,14 @@ class Auth {
 	/**
 	 * Authenticate a UCP REST request (permission_callback).
 	 *
-	 * Google's API-key method: the platform sends the shared secret in the X-API-Key header.
-	 * The key is compared in constant time against a stored hash (Secrets). The old
-	 * "Authorization: Bearer <api key>" form is no longer accepted.
+	 * Google's two methods: the shared secret in the X-API-Key header, compared in constant time
+	 * against a stored hash (Secrets), or "Authorization: Bearer <access token>" with a token from
+	 * the OAuth 2.0 token endpoint (OAuth, client_credentials). Either valid credential is enough:
+	 * Google's docs do not say which one it sends, so both stay accepted.
 	 * https://developers.google.com/merchant/ucp/guides/overview/authentication
 	 *
-	 * Deferred (post-launch, see docs/ucp-status.md): OAuth 2.0 bearer tokens, RFC 9421 request
-	 * signatures, failed-auth rate limiting.
+	 * Deferred (post-launch, see docs/ucp-status.md): RFC 9421 request signatures, failed-auth
+	 * rate limiting.
 	 *
 	 * @param \WP_REST_Request $request Request.
 	 * @return true|\WP_Error
@@ -56,28 +57,30 @@ class Auth {
 			return $problem;
 		}
 
-		if ( ! Secrets::has_api_key() ) {
-			// Fail closed: with no key configured nobody can call the endpoints.
+		if ( ! Secrets::has_api_key() && ! OAuth::is_configured() ) {
+			// Fail closed: with no credential configured nobody can call the endpoints.
 			return new \WP_Error(
 				'cucp_unauthorized',
-				__( 'UCP API key is not configured on this store.', 'coalition-google-ucp' ),
+				__( 'Neither a UCP API key nor an OAuth client is configured on this store.', 'coalition-google-ucp' ),
 				[ 'status' => 401 ]
 			);
 		}
 
 		$api_key = trim( (string) $request->get_header( 'x_api_key' ) );
-		if ( '' === $api_key ) {
+		$bearer  = OAuth::bearer_token( $request );
+		if ( '' === $api_key && '' === $bearer ) {
 			return new \WP_Error(
 				'cucp_unauthorized',
-				__( 'Missing X-API-Key header.', 'coalition-google-ucp' ),
+				__( 'Missing credentials: send X-API-Key or Authorization: Bearer.', 'coalition-google-ucp' ),
 				[ 'status' => 401 ]
 			);
 		}
 
-		if ( ! Secrets::verify_api_key( $api_key ) ) {
+		$valid = ( '' !== $api_key && Secrets::verify_api_key( $api_key ) ) || ( '' !== $bearer && OAuth::verify_token( $bearer ) );
+		if ( ! $valid ) {
 			return new \WP_Error(
 				'cucp_unauthorized',
-				__( 'Invalid API key.', 'coalition-google-ucp' ),
+				'' !== $bearer && '' === $api_key ? __( 'Invalid or expired access token.', 'coalition-google-ucp' ) : __( 'Invalid API key.', 'coalition-google-ucp' ),
 				[ 'status' => 401 ]
 			);
 		}

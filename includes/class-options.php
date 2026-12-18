@@ -83,6 +83,10 @@ final class Options {
 			'debug_logging'      => 'yes',
 			'log_retention_days' => 30,
 		],
+		// Security tab (the secrets themselves are in Secrets::OPTION, never in a settings group).
+		'cucp_auth'     => [
+			'oauth_token_lifetime' => 3600,
+		],
 	];
 
 	/**
