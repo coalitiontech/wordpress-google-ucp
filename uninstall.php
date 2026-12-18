@@ -34,6 +34,7 @@ function cucp_uninstall_site(): void {
 	// feed state, schema and options versions.
 	$options = [
 		'cucp_general',
+		'cucp_capabilities',
 		'cucp_products',
 		'cucp_checkout',
 		'cucp_payments',

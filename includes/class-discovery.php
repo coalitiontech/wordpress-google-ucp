@@ -92,7 +92,8 @@ class Discovery {
 	/**
 	 * Build the business profile served at /.well-known/ucp (UCP 2026-04-08 shape).
 	 *
-	 * Capabilities: checkout plus the fulfillment and discount extensions, and order. Cart,
+	 * Capabilities: checkout, plus the fulfillment and discount extensions and order when switched
+	 * on (Capabilities tab). Cart,
 	 * catalog and identity linking are out of scope and never advertised.
 	 * https://developers.google.com/merchant/ucp/implementation/2026-04-08/publish-profile
 	 * https://ucp.dev/2026-04-08/specification/overview/
@@ -130,12 +131,14 @@ class Discovery {
 						],
 					],
 				],
-				'capabilities'     => [
-					'dev.ucp.shopping.checkout'    => $capability( 'checkout' ),
-					'dev.ucp.shopping.fulfillment' => $capability( 'fulfillment', 'dev.ucp.shopping.checkout' ),
-					'dev.ucp.shopping.discount'    => $capability( 'discount', 'dev.ucp.shopping.checkout' ),
-					'dev.ucp.shopping.order'       => $capability( 'order' ),
-				],
+				'capabilities'     => array_filter(
+					[
+						'dev.ucp.shopping.checkout'    => $capability( 'checkout' ),
+						'dev.ucp.shopping.fulfillment' => Options::enabled( 'cap_fulfillment' ) ? $capability( 'fulfillment', 'dev.ucp.shopping.checkout' ) : null,
+						'dev.ucp.shopping.discount'    => Options::enabled( 'cap_discount' ) ? $capability( 'discount', 'dev.ucp.shopping.checkout' ) : null,
+						'dev.ucp.shopping.order'       => Options::enabled( 'cap_order' ) ? $capability( 'order' ) : null,
+					]
+				),
 				'payment_handlers' => self::get_payment_handlers(),
 			],
 			'signing_keys' => $this->auth->get_public_jwks(),
@@ -223,6 +226,15 @@ class Discovery {
 	}
 
 	/**
+	 * Profile cache lifetime (General tab), 60 s to 1 day.
+	 *
+	 * @return int
+	 */
+	public static function cache_seconds(): int {
+		return max( 60, min( DAY_IN_SECONDS, (int) Options::value( 'profile_cache_seconds' ) ) );
+	}
+
+	/**
 	 * Output JSON response and exit cleanly.
 	 */
 	public function render_profile(): void {
@@ -231,7 +243,7 @@ class Discovery {
 		// Apply security and caching headers.
 		if ( ! headers_sent() ) {
 			header( 'Content-Type: application/json; charset=utf-8' );
-			header( 'Cache-Control: public, max-age=3600' ); // UCP: public, max-age >= 60.
+			header( 'Cache-Control: public, max-age=' . self::cache_seconds() ); // UCP: public, max-age >= 60.
 			header( 'Access-Control-Allow-Origin: *' );
 			header( 'Access-Control-Allow-Methods: GET, OPTIONS' );
 			header( 'X-Content-Type-Options: nosniff' );

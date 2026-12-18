@@ -24,24 +24,23 @@ final class Checkout {
 	 */
 	public static function envelope( string $status = 'success' ): array {
 		$version = Discovery::UCP_VERSION;
+		$extension    = [
+			[
+				'version' => $version,
+				'extends' => 'dev.ucp.shopping.checkout',
+			],
+		];
+		$capabilities = [ 'dev.ucp.shopping.checkout' => [ [ 'version' => $version ] ] ];
+		if ( Options::enabled( 'cap_fulfillment' ) ) {
+			$capabilities['dev.ucp.shopping.fulfillment'] = $extension;
+		}
+		if ( Options::enabled( 'cap_discount' ) ) {
+			$capabilities['dev.ucp.shopping.discount'] = $extension;
+		}
 		return [
 			'version'          => $version,
 			'status'           => $status,
-			'capabilities'     => [
-				'dev.ucp.shopping.checkout'    => [ [ 'version' => $version ] ],
-				'dev.ucp.shopping.fulfillment' => [
-					[
-						'version' => $version,
-						'extends' => 'dev.ucp.shopping.checkout',
-					],
-				],
-				'dev.ucp.shopping.discount'    => [
-					[
-						'version' => $version,
-						'extends' => 'dev.ucp.shopping.checkout',
-					],
-				],
-			],
+			'capabilities'     => $capabilities,
 			'payment_handlers' => Discovery::get_payment_handlers(),
 		];
 	}
@@ -96,7 +95,7 @@ final class Checkout {
 				$response['order'] = [
 					'id'            => (string) $order->get_id(),
 					'label'         => (string) $order->get_order_number(),
-					'permalink_url' => $order->get_checkout_order_received_url(),
+					'permalink_url' => OrderEntity::permalink( $order ),
 				];
 			}
 		}

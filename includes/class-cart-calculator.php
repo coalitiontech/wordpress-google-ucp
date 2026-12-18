@@ -65,6 +65,21 @@ final class CartCalculator {
 	}
 
 	/**
+	 * Whether the store ships to a country: the "Allowed countries" setting (Checkout tab), or
+	 * WooCommerce's shipping countries when it is empty.
+	 *
+	 * @param string $country ISO 3166-1 alpha-2 code.
+	 * @return bool
+	 */
+	public static function country_allowed( string $country ): bool {
+		$allowed = array_map( 'strval', (array) Options::value( 'allowed_countries' ) );
+		if ( empty( $allowed ) ) {
+			$allowed = array_keys( WC()->countries->get_shipping_countries() );
+		}
+		return in_array( strtoupper( $country ), $allowed, true );
+	}
+
+	/**
 	 * The calculation itself (cart already isolated).
 	 *
 	 * @param \WC_Cart    $cart        Throwaway cart.
@@ -136,7 +151,15 @@ final class CartCalculator {
 		$needs_shipping = $cart->needs_shipping();
 		$options        = [];
 		$has_address    = is_array( $destination ) && ! empty( $destination['address_country'] ) && ! empty( $destination['postal_code'] );
-		if ( $needs_shipping && $has_address ) {
+		if ( $needs_shipping && $has_address && ! self::country_allowed( (string) $destination['address_country'] ) ) {
+			$selected   = null;
+			$messages[] = UcpMessages::error(
+				'address_undeliverable',
+				__( "We can't ship to this country.", 'coalition-google-ucp' ),
+				UcpMessages::SEVERITY_RECOVERABLE,
+				'$.fulfillment.methods[0].destinations[0].address_country'
+			);
+		} elseif ( $needs_shipping && $has_address ) {
 			$cart->calculate_totals();
 			foreach ( WC()->shipping()->get_packages() as $package ) {
 				foreach ( $package['rates'] ?? [] as $rate ) {

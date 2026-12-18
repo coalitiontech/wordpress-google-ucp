@@ -51,13 +51,14 @@ class Settings {
 	 * Settings tab slug => option group (option name).
 	 */
 	public const TAB_GROUPS = [
-		'general'  => 'cucp_general',
-		'products' => 'cucp_products',
-		'checkout' => 'cucp_checkout',
-		'payments' => 'cucp_payments',
-		'webhooks' => 'cucp_webhooks',
-		'feed'     => 'cucp_feed',
-		'logs'     => 'cucp_logs',
+		'general'      => 'cucp_general',
+		'capabilities' => 'cucp_capabilities',
+		'products'     => 'cucp_products',
+		'checkout'     => 'cucp_checkout',
+		'payments'     => 'cucp_payments',
+		'webhooks'     => 'cucp_webhooks',
+		'feed'         => 'cucp_feed',
+		'logs'         => 'cucp_logs',
 	];
 
 	/**
@@ -141,6 +142,37 @@ class Settings {
 					'help'     => __( 'Protocol version this plugin implements and advertises in /.well-known/ucp. Changes with plugin updates, not here.', 'coalition-google-ucp' ),
 					'ref'      => $docs . 'implementation/2026-04-08/publish-profile',
 				],
+				'profile_cache_seconds' => [
+					'label' => __( 'Profile cache (seconds)', 'coalition-google-ucp' ),
+					'type'  => 'number',
+					'min'   => 60,
+					'max'   => DAY_IN_SECONDS,
+					'help'  => __( 'Cache-Control max-age of /.well-known/ucp. Platforms may keep the profile this long, so capability changes and key rotations reach them after at most this time. UCP requires at least 60. Default 3600.', 'coalition-google-ucp' ),
+					'ref'   => 'https://ucp.dev/2026-04-08/specification/overview/',
+				],
+			],
+			'cucp_capabilities' => [
+				'cap_fulfillment' => [
+					'label'    => __( 'Fulfillment', 'coalition-google-ucp' ),
+					'type'     => 'checkbox',
+					'checkbox' => __( 'Advertise dev.ucp.shopping.fulfillment (shipping and delivery options from WooCommerce)', 'coalition-google-ucp' ),
+					'help'     => __( 'When off, no shipping address can be collected: products that need shipping become ineligible (item_ineligible, and ineligible in the feed). Only virtual and downloadable products can be bought.', 'coalition-google-ucp' ),
+					'ref'      => 'https://ucp.dev/2026-04-08/specification/fulfillment/',
+				],
+				'cap_discount'    => [
+					'label'    => __( 'Discounts', 'coalition-google-ucp' ),
+					'type'     => 'checkbox',
+					'checkbox' => __( 'Advertise dev.ucp.shopping.discount (promo codes validated as WooCommerce coupons)', 'coalition-google-ucp' ),
+					'help'     => __( 'When off, promo codes sent by the platform are ignored.', 'coalition-google-ucp' ),
+					'ref'      => $docs . 'guides/overview/promo-codes',
+				],
+				'cap_order'       => [
+					'label'    => __( 'Order webhooks', 'coalition-google-ucp' ),
+					'type'     => 'checkbox',
+					'checkbox' => __( 'Advertise dev.ucp.shopping.order and send order updates to Google', 'coalition-google-ucp' ),
+					'help'     => __( 'Google requires order updates after checkout (order created, shipped, delivered). Turn off only for testing. Which optional events are sent is set on the Webhooks tab.', 'coalition-google-ucp' ),
+					'ref'      => $docs . 'guides/overview/order-lifecycle',
+				],
 			],
 			'cucp_products' => [
 				'product_id_mapping'     => [
@@ -205,6 +237,12 @@ class Settings {
 					'type'  => 'url',
 					'help'  => __( 'Sent as a link on every checkout session. Empty: the WooCommerce terms page.', 'coalition-google-ucp' ),
 				],
+				'allowed_countries'     => [
+					'label' => __( 'Ship to countries', 'coalition-google-ucp' ),
+					'type'  => 'countries',
+					'help'  => __( 'Destinations Google checkout accepts. Other countries get address_undeliverable. None selected: the countries WooCommerce ships to (WooCommerce > Settings > General). Ctrl/Cmd-click to select several.', 'coalition-google-ucp' ),
+					'ref'   => $docs . 'guides/overview/error-codes',
+				],
 			],
 			'cucp_payments' => [
 				'gpay_merchant_id' => [
@@ -234,6 +272,12 @@ class Settings {
 					'min'   => 1,
 					'max'   => 10,
 					'help'  => __( 'Timeouts, 429 and 5xx are retried with exponential backoff (30 s, 60 s, 120 s, ...). Other 4xx are not retried. Default 5.', 'coalition-google-ucp' ),
+				],
+				'webhook_events'       => [
+					'label' => __( 'Events', 'coalition-google-ucp' ),
+					'type'  => 'events',
+					'help'  => __( 'Order created, shipped and delivered are required by Google and always sent while order webhooks are on (Capabilities tab). Cancellations, refunds, returns and disputes are recommended.', 'coalition-google-ucp' ),
+					'ref'   => $docs . 'guides/overview/order-lifecycle',
 				],
 			],
 			'cucp_feed'     => [
@@ -320,7 +364,7 @@ class Settings {
 						'group'     => $group,
 						'key'       => $key,
 						'field'     => $field,
-						'label_for' => in_array( $field['type'], [ 'checkbox', 'product_types' ], true ) ? '' : $group . '_' . $key,
+						'label_for' => in_array( $field['type'], [ 'checkbox', 'product_types', 'events' ], true ) ? '' : $group . '_' . $key,
 					]
 				);
 			}
@@ -330,6 +374,9 @@ class Settings {
 		add_action( 'update_option_cucp_feed', [ $this, 'after_feed_settings_saved' ] );
 		add_action( 'add_option_cucp_feed', [ $this, 'after_feed_settings_saved' ] );
 		add_action( 'update_option_cucp_products', [ $this, 'after_product_settings_saved' ] );
+		// Fulfillment on/off changes which products are eligible.
+		add_action( 'update_option_cucp_capabilities', [ $this, 'after_product_settings_saved' ] );
+		add_action( 'add_option_cucp_capabilities', [ $this, 'after_product_settings_saved' ] );
 	}
 
 	/**
@@ -395,6 +442,14 @@ class Settings {
 				case 'product_categories':
 					$clean[ $key ] = array_values( array_filter( array_map( 'absint', (array) $value ) ) );
 					break;
+				case 'countries':
+					$codes         = array_map( 'strtoupper', array_map( 'sanitize_key', array_map( 'strval', (array) $value ) ) );
+					$clean[ $key ] = array_values( array_intersect( $codes, array_keys( WC()->countries->get_countries() ) ) );
+					break;
+				case 'events':
+					$events        = array_map( 'sanitize_key', array_map( 'strval', (array) $value ) );
+					$clean[ $key ] = array_values( array_intersect( OrderWebhooks::OPTIONAL_EVENTS, $events ) );
+					break;
 				default:
 					$clean[ $key ] = ! empty( $field['readonly'] ) ? (string) ( $defaults[ $key ] ?? '' ) : sanitize_text_field( (string) $value );
 			}
@@ -406,6 +461,11 @@ class Settings {
 				break;
 			case 'cucp_products':
 				$clean = $this->sanitize_products( $clean, $current );
+				break;
+			case 'cucp_capabilities':
+				if ( 'no' === $clean['cap_order'] ) {
+					self::notice( $group, 'cucp_order_off', __( 'Order webhooks are off. Google requires order updates after checkout; turn them back on before going live.', 'coalition-google-ucp' ), 'warning' );
+				}
 				break;
 			case 'cucp_payments':
 				if ( 'yes' === $clean['sandbox_mode'] && 'production' === Options::get( 'environment', 'sandbox' ) ) {
@@ -544,6 +604,33 @@ class Settings {
 					echo '<option value="' . esc_attr( (string) $term->term_id ) . '"' . selected( in_array( (int) $term->term_id, array_map( 'intval', (array) $value ), true ), true, false ) . '>' . esc_html( $term->name ) . '</option>';
 				}
 				echo '</select>';
+				break;
+			case 'countries':
+				echo '<select id="' . esc_attr( $id ) . '" name="' . esc_attr( $name ) . '[]" multiple size="8" style="min-width: 320px;">';
+				foreach ( WC()->countries->get_countries() as $code => $country ) {
+					echo '<option value="' . esc_attr( (string) $code ) . '"' . selected( in_array( (string) $code, array_map( 'strval', (array) $value ), true ), true, false ) . '>' . esc_html( (string) $country ) . '</option>';
+				}
+				echo '</select>';
+				break;
+			case 'events':
+				$labels = [
+					'order_created' => __( 'Order created', 'coalition-google-ucp' ),
+					'shipped'       => __( 'Shipped', 'coalition-google-ucp' ),
+					'delivered'     => __( 'Delivered', 'coalition-google-ucp' ),
+					'cancellation'  => __( 'Canceled', 'coalition-google-ucp' ),
+					'refund'        => __( 'Refund', 'coalition-google-ucp' ),
+					'return'        => __( 'Return', 'coalition-google-ucp' ),
+					'dispute'       => __( 'Dispute', 'coalition-google-ucp' ),
+				];
+				echo '<fieldset>';
+				foreach ( OrderWebhooks::MANDATORY_EVENTS as $event ) {
+					echo '<label style="display: inline-block; min-width: 160px;"><input type="checkbox" checked disabled /> ' . esc_html( $labels[ $event ] ) . ' <em>(' . esc_html__( 'required', 'coalition-google-ucp' ) . ')</em></label>';
+				}
+				echo '<br />';
+				foreach ( OrderWebhooks::OPTIONAL_EVENTS as $event ) {
+					echo '<label style="display: inline-block; min-width: 160px;"><input type="checkbox" name="' . esc_attr( $name ) . '[]" value="' . esc_attr( $event ) . '"' . checked( in_array( $event, (array) $value, true ), true, false ) . ' /> ' . esc_html( $labels[ $event ] ) . '</label>';
+				}
+				echo '</fieldset>';
 				break;
 			default:
 				$type     = 'url' === $field['type'] ? 'url' : 'text';
@@ -767,9 +854,16 @@ class Settings {
 	}
 
 	/**
-	 * Capabilities advertised in the profile (fixed: Google's checkout needs all four).
+	 * Capabilities advertised in the profile: switches, then what is advertised now.
 	 */
 	private function render_capabilities_tab(): void {
+		$this->render_settings_form( 'capabilities' );
+		$on = [
+			'dev.ucp.shopping.checkout'    => true,
+			'dev.ucp.shopping.fulfillment' => Options::enabled( 'cap_fulfillment' ),
+			'dev.ucp.shopping.discount'    => Options::enabled( 'cap_discount' ),
+			'dev.ucp.shopping.order'       => Options::enabled( 'cap_order' ),
+		];
 		$rows = [
 			'dev.ucp.shopping.checkout'    => [ __( 'Native checkout: create, update, complete and cancel sessions.', 'coalition-google-ucp' ), 'https://ucp.dev/2026-04-08/specification/checkout/' ],
 			'dev.ucp.shopping.fulfillment' => [ __( 'Shipping and digital delivery options with WooCommerce rates.', 'coalition-google-ucp' ), 'https://ucp.dev/2026-04-08/specification/fulfillment/' ],
@@ -781,6 +875,7 @@ class Settings {
 		<table class="widefat striped" style="max-width: 900px;">
 			<thead><tr>
 				<th><?php esc_html_e( 'Capability', 'coalition-google-ucp' ); ?></th>
+				<th><?php esc_html_e( 'Advertised', 'coalition-google-ucp' ); ?></th>
 				<th><?php esc_html_e( 'What it does', 'coalition-google-ucp' ); ?></th>
 				<th><?php esc_html_e( 'Reference', 'coalition-google-ucp' ); ?></th>
 			</tr></thead>
@@ -788,6 +883,7 @@ class Settings {
 				<?php foreach ( $rows as $name => [ $text, $url ] ) : ?>
 					<tr>
 						<td><code><?php echo esc_html( $name ); ?></code></td>
+						<td><?php echo 'dev.ucp.shopping.checkout' === $name ? esc_html__( 'Always', 'coalition-google-ucp' ) : ( $on[ $name ] ? esc_html__( 'Yes', 'coalition-google-ucp' ) : esc_html__( 'No', 'coalition-google-ucp' ) ); ?></td>
 						<td><?php echo esc_html( $text ); ?></td>
 						<td><a href="<?php echo esc_url( $url ); ?>" target="_blank" rel="noopener noreferrer"><?php esc_html_e( 'Spec', 'coalition-google-ucp' ); ?></a></td>
 					</tr>

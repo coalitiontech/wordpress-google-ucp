@@ -236,4 +236,19 @@ class Test_Settings extends Cucp_Test_Case {
 		$this->assertStringNotContainsString( 'AIzaSECRET9876', $html );
 		$this->assertStringNotContainsString( self::API_KEY, $html );
 	}
+
+	public function test_capabilities_events_and_countries_are_sanitized(): void {
+		$this->save_tab( 'cucp_capabilities', [ 'cap_fulfillment' => 'yes', 'cap_order' => '' ] );
+		$this->assertSame( [ 'cap_fulfillment' => 'yes', 'cap_discount' => 'no', 'cap_order' => 'no' ], get_option( 'cucp_capabilities' ) );
+		$this->assertContains( 'cucp_order_off', $this->notice_codes(), 'Google requires order webhooks: the admin is warned.' );
+
+		$this->save_tab( 'cucp_webhooks', [ 'webhook_events' => [ 'refund', 'order_created', 'bogus', 'dispute' ] ] );
+		$this->assertSame( [ 'refund', 'dispute' ], get_option( 'cucp_webhooks' )['webhook_events'], 'Only optional events are stored.' );
+
+		$this->save_tab( 'cucp_checkout', [ 'allowed_countries' => [ 'us', 'CA', 'XX', '<b>' ] ] );
+		$this->assertSame( [ 'US', 'CA' ], get_option( 'cucp_checkout' )['allowed_countries'] );
+
+		$this->save_tab( 'cucp_general', [ 'profile_cache_seconds' => '5' ] );
+		$this->assertSame( 60, get_option( 'cucp_general' )['profile_cache_seconds'] );
+	}
 }

@@ -28,6 +28,17 @@ class OrderWebhooks {
 	public const CREATED_SENT_META    = '_cucp_webhook_created_sent';
 
 	/**
+	 * Events Google requires (order created, shipped, delivered): always sent while the order
+	 * capability is on. https://developers.google.com/merchant/ucp/guides/overview/order-lifecycle
+	 */
+	public const MANDATORY_EVENTS = [ 'order_created', 'shipped', 'delivered' ];
+
+	/**
+	 * Recommended or optional events, each with its own switch (Webhooks tab).
+	 */
+	public const OPTIONAL_EVENTS = [ 'cancellation', 'refund', 'return', 'dispute' ];
+
+	/**
 	 * Logger.
 	 *
 	 * @var Logger
@@ -81,11 +92,30 @@ class OrderWebhooks {
 	}
 
 	/**
+	 * Whether an event is sent: the order capability is on and, for an optional event, its switch.
+	 *
+	 * @param string $event_type order_created, shipped, delivered, cancellation, refund, return, dispute.
+	 * @return bool
+	 */
+	public static function sends( string $event_type ): bool {
+		if ( ! Options::enabled( 'cap_order' ) ) {
+			return false;
+		}
+		if ( in_array( $event_type, self::OPTIONAL_EVENTS, true ) ) {
+			return in_array( $event_type, (array) Options::value( 'webhook_events' ), true );
+		}
+		return true;
+	}
+
+	/**
 	 * Order created: sent once, right after the payment is confirmed (status processing).
 	 *
 	 * @param int $order_id Order id.
 	 */
 	public function on_payment_complete( int $order_id ): void {
+		if ( ! self::sends( 'order_created' ) ) {
+			return;
+		}
 		$order = wc_get_order( $order_id );
 		if ( ! $order instanceof \WC_Order || ! $this->is_ucp_order( $order ) || 'yes' === $order->get_meta( self::CREATED_SENT_META ) ) {
 			return;
@@ -104,6 +134,9 @@ class OrderWebhooks {
 	 * @param \WC_Order|null $order    Order.
 	 */
 	public function on_order_completed( int $order_id, $order = null ): void {
+		if ( ! self::sends( 'shipped' ) ) {
+			return;
+		}
 		$order = $order instanceof \WC_Order ? $order : wc_get_order( $order_id );
 		if ( ! $order instanceof \WC_Order || ! $this->is_ucp_order( $order ) ) {
 			return;
@@ -127,6 +160,9 @@ class OrderWebhooks {
 	 * @param array $tracking tracking_number, tracking_url, carrier.
 	 */
 	public function on_order_shipped( int $order_id, array $tracking = [] ): void {
+		if ( ! self::sends( 'shipped' ) ) {
+			return;
+		}
 		$order = wc_get_order( $order_id );
 		if ( $order instanceof \WC_Order && $this->is_ucp_order( $order ) ) {
 			$this->record_fulfillment( $order, 'shipped', $tracking );
@@ -139,6 +175,9 @@ class OrderWebhooks {
 	 * @param int $order_id Order id.
 	 */
 	public function on_order_delivered( int $order_id ): void {
+		if ( ! self::sends( 'delivered' ) ) {
+			return;
+		}
 		$order = wc_get_order( $order_id );
 		if ( ! $order instanceof \WC_Order || ! $this->is_ucp_order( $order ) ) {
 			return;
@@ -160,6 +199,9 @@ class OrderWebhooks {
 	 * @param \WC_Order|null $order    Order.
 	 */
 	public function on_order_cancelled( int $order_id, $order = null ): void {
+		if ( ! self::sends( 'cancellation' ) ) {
+			return;
+		}
 		$order = $order instanceof \WC_Order ? $order : wc_get_order( $order_id );
 		if ( ! $order instanceof \WC_Order || ! $this->is_ucp_order( $order ) || 'yes' !== $order->get_meta( self::CREATED_SENT_META ) ) {
 			return;
@@ -183,6 +225,9 @@ class OrderWebhooks {
 	 * @param int $refund_id Refund id.
 	 */
 	public function on_order_refunded( int $order_id, int $refund_id ): void {
+		if ( ! self::sends( 'refund' ) ) {
+			return;
+		}
 		$order  = wc_get_order( $order_id );
 		$refund = wc_get_order( $refund_id );
 		if ( ! $order instanceof \WC_Order || ! $refund instanceof \WC_Order_Refund || ! $this->is_ucp_order( $order ) ) {
@@ -281,6 +326,9 @@ class OrderWebhooks {
 	 * @param array  $details  Adjustment fields.
 	 */
 	private function record_adjustment( int $order_id, string $type, array $details ): void {
+		if ( ! self::sends( $type ) ) {
+			return;
+		}
 		$order = wc_get_order( $order_id );
 		if ( ! $order instanceof \WC_Order || ! $this->is_ucp_order( $order ) ) {
 			return;

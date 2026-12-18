@@ -59,6 +59,8 @@ final class Eligibility {
 			$reason = 'any_attribute'; // "Any colour" variations need a choice the platform cannot send.
 		} elseif ( ! $product->is_purchasable() ) {
 			$reason = 'not_purchasable';
+		} elseif ( $product->needs_shipping() && ! Options::enabled( 'cap_fulfillment' ) ) {
+			$reason = 'needs_shipping'; // Without the fulfillment capability no shipping address can be collected.
 		}
 
 		/**

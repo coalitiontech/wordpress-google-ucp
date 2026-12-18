@@ -33,9 +33,15 @@ final class Options {
 	 */
 	public const GROUPS = [
 		'cucp_general'  => [
-			'environment' => 'sandbox',
-			'partner_id'  => '',
-			'ucp_version' => '2026-04-08',
+			'environment'           => 'sandbox',
+			'partner_id'            => '',
+			'ucp_version'           => '2026-04-08',
+			'profile_cache_seconds' => 3600,
+		],
+		'cucp_capabilities' => [
+			'cap_fulfillment' => 'yes',
+			'cap_discount'    => 'yes',
+			'cap_order'       => 'yes',
 		],
 		'cucp_products' => [
 			'product_id_mapping'     => 'format',
@@ -49,6 +55,7 @@ final class Options {
 			'complete_lock_timeout' => 120,
 			'privacy_policy_url'    => '',
 			'terms_of_service_url'  => '',
+			'allowed_countries'     => [],
 		],
 		'cucp_payments' => [
 			'gpay_merchant_id' => '',
@@ -57,6 +64,7 @@ final class Options {
 		'cucp_webhooks' => [
 			'webhook_url'          => '',
 			'webhook_max_attempts' => 5,
+			'webhook_events'       => [ 'cancellation', 'refund', 'return', 'dispute' ],
 		],
 		'cucp_feed'     => [
 			'feed_enabled'         => 'no',
@@ -86,6 +94,27 @@ final class Options {
 			}
 		}
 		return $all;
+	}
+
+	/**
+	 * One setting, or its default when it is not stored (e.g. added by a later plugin version).
+	 *
+	 * @param string $key Key.
+	 * @return mixed
+	 */
+	public static function value( string $key ) {
+		$group = self::group_of( $key );
+		return self::get( $key, null !== $group ? self::GROUPS[ $group ][ $key ] : null );
+	}
+
+	/**
+	 * Whether a yes/no setting is on (its default when not stored).
+	 *
+	 * @param string $key Key.
+	 * @return bool
+	 */
+	public static function enabled( string $key ): bool {
+		return 'yes' === self::value( $key );
 	}
 
 	/**

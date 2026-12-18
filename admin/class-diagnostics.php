@@ -275,6 +275,19 @@ class Diagnostics {
 			];
 		}
 
+		// Order webhooks: Google requires order updates after checkout.
+		$checks[] = \Coalition\GoogleUCP\Options::enabled( 'cap_order' )
+			? [
+				'label'   => __( 'Order webhooks', 'coalition-google-ucp' ),
+				'status'  => 'ok',
+				'message' => __( 'On: order created, shipped and delivered are sent to Google.', 'coalition-google-ucp' ),
+			]
+			: [
+				'label'   => __( 'Order webhooks', 'coalition-google-ucp' ),
+				'status'  => $is_production ? 'fail' : 'warning',
+				'message' => __( 'Off (Capabilities tab). Google requires order updates after checkout.', 'coalition-google-ucp' ),
+			];
+
 		return $checks;
 	}
 

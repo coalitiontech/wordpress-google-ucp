@@ -216,18 +216,18 @@ The plugin has no feed yet. These are *proposed* rows for the supplementary data
 
 | Hardcoded value | Where | Target tab | Suggested setting |
 |---|---|---|---|
-| Capabilities always on: checkout/fulfillment/order | discovery.php:92 | Capabilities | Toggles for checkout, fulfillment, discount, order only (remove cart/identity toggles) |
+| Capabilities always on: checkout/fulfillment/order | Done: `cap_fulfillment`, `cap_discount`, `cap_order` (`cucp_capabilities`) | Capabilities | Checkout is always on. Off removes the capability from the profile and the checkout envelope; fulfillment off makes products that need shipping ineligible; discount off ignores codes; order off stops all webhooks (Google requires them: warning on save, health check fails in Production). |
 | Payment handler (Stripe, networks, auth methods, `google_pay`) | discovery.php:101-110 | Payments | Handler list, gateway mapping, networks |
 | Stripe as default adapter and fallback | payment-handler.php:156,216 | Payments | Selected gateway; no silent fallback |
 | Mock/sandbox payment mode | payment-handler.php:109 | Payments / Tools | "Test mode only" switch, off in production |
 | Session TTL default 24 (limit 1–72) | session-manager.php:27; settings.php:64 | Checkout | TTL minutes |
-| Shipping fallback "Standard Shipping", 0.00, "3-5 business days" | session-manager.php:564 | Checkout | Disable fallback or set cost/text |
-| Rate cache 600 s | session-manager.php:580 | General | Cache TTLs |
-| Discovery cache `max-age=3600` | discovery.php:148 | General | Profile TTL |
+| Shipping fallback "Standard Shipping", 0.00, "3-5 business days" | Removed in step 5 | – | No fallback: rates come only from WooCommerce shipping zones; no rate = `address_undeliverable`. Nothing to configure. |
+| Rate cache 600 s | Removed in step 5 | – | Rates are computed by WooCommerce on every request (no plugin cache). |
+| Discovery cache `max-age=3600` | Done: `profile_cache_seconds` (General, 60–86400, default 3600) | General | |
 | Webhook hosts / path | webhooks.php:327-331 | Webhooks | Endpoint URL, API key |
 | Webhook timeout 10 s, max attempts 5, backoff 30 s | webhooks.php:15,345,386 | Webhooks | Timeout, retries, base delay |
-| Event subscriptions (all events always on) | webhooks.php:31-43 | Webhooks | Per-event toggles |
-| Allowed countries/currencies | session-manager.php:496-498 default `US` | Checkout | Allowed lists |
+| Event subscriptions (all events always on) | Done: `webhook_events` (Webhooks) | Webhooks | Created, shipped, delivered are required by Google and always on; cancellation, refund, return, dispute have switches. |
+| Allowed countries/currencies | Countries done: `allowed_countries` (Checkout; empty = WooCommerce ship-to countries). Currency = the WooCommerce store currency. | Checkout | |
 | Order status on completion (WC default) | payment-handler.php:260 | Checkout | Status mapping |
 | Guest email `guest@ucp.google.com` | payment-handler.php:329 | Checkout | Require real email |
 | `unit_price` rounding to 2 dp | session-manager.php:374 | derived | Use currency decimals |
@@ -244,6 +244,15 @@ Proposed final structure (option names keep the `cucp_` prefix): the AGENTS.md t
 Google MVP steps 1–12 are done on `feat/google-mvp`. Next: step 13 (conformance, SLO run, ucp-schema validation). Before launch: set the item-id format to match the store's Merchant Center feed plugin, and confirm the open spec points in section 6.
 
 ## 10. Change log
+
+### 2026-12-18: capability switches and settings from section 8 (branch `feat/google-mvp`)
+
+- Capabilities tab: switches for fulfillment, discount and order webhooks (`cucp_capabilities`), reflected in `/.well-known/ucp` and in the checkout `ucp` envelope. Checkout is always on. Settings stored before this change keep everything on (`Options::value()` falls back to defaults).
+- Google requires order webhooks ("you must push status updates to Google using the order webhook", https://developers.google.com/merchant/ucp/guides/overview/order-lifecycle), so the order switch defaults to on, warns when saved off, and fails the Production health check. Per-event switches exist only for the recommended events (cancellation, refund, return, dispute); created, shipped and delivered cannot be switched off while order webhooks are on.
+- Fulfillment off: products that need shipping are ineligible (`needs_shipping` → `item_ineligible`, and ineligible in the feed); the feed is rebuilt on save. Discount off: promo codes are ignored.
+- New settings: profile cache time (General), ship-to countries (Checkout; destinations outside get `address_undeliverable` on `$.fulfillment.methods[0].destinations[0].address_country`).
+- The checkout response's order permalink now goes through `cucp_order_permalink` like the webhook entity.
+- Tests: tests/phpunit/test-capabilities.php (10) and a settings sanitize test. Suite 123 tests.
 
 ### 2026-12-18: Google MVP step 11, settings tabs (branch `feat/google-mvp`)
 

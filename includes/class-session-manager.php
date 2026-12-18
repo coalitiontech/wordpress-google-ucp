@@ -264,7 +264,8 @@ class SessionManager {
 
 		$destination        = null;
 		$selected_option_id = null;
-		$method             = $data['fulfillment']['methods'][0] ?? null;
+		// Fulfillment and discount input is ignored while the capability is switched off.
+		$method             = Options::enabled( 'cap_fulfillment' ) ? ( $data['fulfillment']['methods'][0] ?? null ) : null;
 		if ( is_array( $method ) ) {
 			$destinations = isset( $method['destinations'] ) && is_array( $method['destinations'] ) ? $method['destinations'] : [];
 			$chosen       = null;
@@ -285,7 +286,7 @@ class SessionManager {
 		}
 
 		$codes = [];
-		if ( isset( $data['discounts']['codes'] ) && is_array( $data['discounts']['codes'] ) ) {
+		if ( Options::enabled( 'cap_discount' ) && isset( $data['discounts']['codes'] ) && is_array( $data['discounts']['codes'] ) ) {
 			foreach ( $data['discounts']['codes'] as $code ) {
 				if ( is_string( $code ) && '' !== trim( $code ) ) {
 					$codes[] = sanitize_text_field( $code );
