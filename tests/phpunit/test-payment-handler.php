@@ -18,7 +18,7 @@ class Test_Payment_Handler extends Cucp_Test_Case {
 	}
 
 	/** A session as SessionManager would store it (no line items needed for payment tests). */
-	private function session( string $handler = 'stripe', string $token = 'tok_ok' ): array {
+	private function session( string $handler = 'gpay', string $token = 'tok_ok' ): array {
 		return [
 			'id'         => 'sess-' . wp_generate_uuid4(),
 			'line_items' => [],
@@ -103,7 +103,8 @@ class Test_Payment_Handler extends Cucp_Test_Case {
 
 		$result = $this->complete( null, $this->session( 'simulated' ) );
 
-		$this->assert_payment_failed( $result );
+		$this->assertTrue( $result['is_payment_error'] );
+		$this->assertSame( 'payment_ineligible', $result['payload']['messages'][0]['code'] );
 		$this->assertSame( $before, $this->count_orders() );
 	}
 
@@ -148,7 +149,7 @@ class Test_Payment_Handler extends Cucp_Test_Case {
 	public function test_simulated_decline_token_returns_payment_declined(): void {
 		$this->set_settings( [ 'sandbox_mode' => 'yes' ] );
 
-		$result  = $this->complete( null, $this->session( 'stripe', 'tok_chargeDeclined' ) );
+		$result  = $this->complete( null, $this->session( 'gpay', 'tok_chargeDeclined' ) );
 		$message = $result['payload']['messages'][0];
 
 		$this->assertTrue( $result['is_payment_error'] );

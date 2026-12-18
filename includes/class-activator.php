@@ -107,6 +107,7 @@ class Activator {
 				'privacy_policy_url'  => get_privacy_policy_url(),
 				'terms_of_service_url'=> '',
 				'debug_logging'       => 'yes',
+				'complete_lock_timeout' => 120,
 				'sandbox_mode'        => 'no', // 'yes' = simulated payments (TEST ONLY, blocked in production).
 			];
 			add_option( 'cucp_settings', $defaults );

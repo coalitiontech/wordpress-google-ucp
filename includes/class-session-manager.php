@@ -31,6 +31,11 @@ class SessionManager {
 	public const SESSION_TTL_HOURS = 6;
 
 	/**
+	 * Default time (seconds) after which a /complete claim counts as stuck and may be recovered.
+	 */
+	public const DEFAULT_LOCK_TIMEOUT = 120;
+
+	/**
 	 * Fixed ids for the single shipping method / group this store offers.
 	 */
 	public const FULFILLMENT_METHOD_ID = 'fm_shipping';
@@ -344,7 +349,7 @@ class SessionManager {
 			$wpdb->prepare(
 				"UPDATE {$table_name} SET status = %s, updated_at = %s WHERE session_id = %s AND status = %s AND status NOT IN (%s, %s, %s)", // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
 				self::STATUS_COMPLETE_IN_PROGRESS,
-				current_time( 'mysql' ),
+				current_time( 'mysql', true ),
 				$session_id,
 				$from_status,
 				self::STATUS_COMPLETED,
@@ -372,10 +377,106 @@ class SessionManager {
 			$wpdb->prepare(
 				"UPDATE {$table_name} SET status = %s, updated_at = %s WHERE session_id = %s AND status = %s", // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
 				$to_status,
-				current_time( 'mysql' ),
+				current_time( 'mysql', true ),
 				$session_id,
 				self::STATUS_COMPLETE_IN_PROGRESS
 			)
+		);
+	}
+
+	/**
+	 * Seconds after which a complete_in_progress claim is treated as stuck (setting
+	 * complete_lock_timeout, default 120, limited to 30..3600).
+	 *
+	 * @return int
+	 */
+	public static function lock_timeout(): int {
+		$settings = get_option( 'cucp_settings', [] );
+		$seconds  = (int) ( is_array( $settings ) ? ( $settings['complete_lock_timeout'] ?? self::DEFAULT_LOCK_TIMEOUT ) : self::DEFAULT_LOCK_TIMEOUT );
+		return max( 30, min( 3600, $seconds ) );
+	}
+
+	/**
+	 * Paid WooCommerce order already created for a session, if any.
+	 *
+	 * @param string $session_id Session UUID.
+	 * @return \WC_Order|null
+	 */
+	public static function find_paid_order( string $session_id ): ?\WC_Order {
+		$orders = wc_get_orders(
+			[
+				'limit'      => 1,
+				'status'     => wc_get_is_paid_statuses(),
+				'meta_key'   => '_cucp_session_id', // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_key
+				'meta_value' => $session_id, // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_value
+			]
+		);
+		$order  = is_array( $orders ) ? ( $orders[0] ?? null ) : null;
+		return $order instanceof \WC_Order ? $order : null;
+	}
+
+	/**
+	 * Recover a session left in complete_in_progress (e.g. after a PHP fatal error or timeout).
+	 *
+	 * If a paid order exists for the session, the session is marked completed (the payment went
+	 * through). Otherwise the claim is released to ready_for_complete so the buyer can retry; the
+	 * Stripe idempotency key (session + token) stops a retry with the same token from charging twice.
+	 *
+	 * @param string $session_id Session UUID.
+	 * @param bool   $force      Ignore the lock timeout (admin action).
+	 * @return string 'completed', 'released', 'too_recent' or 'not_stuck'.
+	 */
+	public function recover_stuck_session( string $session_id, bool $force = false ): string {
+		global $wpdb;
+
+		$table_name = $wpdb->prefix . 'cucp_sessions';
+		$row        = $wpdb->get_row( $wpdb->prepare( "SELECT status, updated_at FROM {$table_name} WHERE session_id = %s", $session_id ), ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		if ( ! is_array( $row ) || self::STATUS_COMPLETE_IN_PROGRESS !== $row['status'] ) {
+			return 'not_stuck';
+		}
+
+		$cutoff = gmdate( 'Y-m-d H:i:s', time() - self::lock_timeout() );
+		if ( ! $force && (string) $row['updated_at'] > $cutoff ) {
+			return 'too_recent';
+		}
+
+		$paid = self::find_paid_order( $session_id );
+		if ( $paid ) {
+			$this->mark_completed( $session_id, $paid->get_id() );
+			$this->logger->warning( 'Stuck /complete recovered: paid order found, session completed', [ 'session_id' => $session_id ] );
+			return 'completed';
+		}
+
+		// Conditional: only the caller that still sees the same stuck row releases it.
+		$updated = $wpdb->query(
+			$wpdb->prepare(
+				"UPDATE {$table_name} SET status = %s, updated_at = %s WHERE session_id = %s AND status = %s AND updated_at = %s", // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+				self::STATUS_READY_FOR_COMPLETE,
+				current_time( 'mysql', true ),
+				$session_id,
+				self::STATUS_COMPLETE_IN_PROGRESS,
+				(string) $row['updated_at']
+			)
+		);
+		if ( 1 !== $updated ) {
+			return 'not_stuck';
+		}
+		$this->logger->warning( 'Stuck /complete released; no paid order found', [ 'session_id' => $session_id, 'forced' => $force ] );
+		return 'released';
+	}
+
+	/**
+	 * Sessions currently in complete_in_progress (for the admin "release stuck session" list).
+	 *
+	 * @return array<int, array{session_id: string, updated_at: string}>
+	 */
+	public static function in_progress_sessions(): array {
+		global $wpdb;
+
+		$table_name = $wpdb->prefix . 'cucp_sessions';
+		return (array) $wpdb->get_results(
+			$wpdb->prepare( "SELECT session_id, updated_at FROM {$table_name} WHERE status = %s ORDER BY updated_at ASC LIMIT 50", self::STATUS_COMPLETE_IN_PROGRESS ), // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+			ARRAY_A
 		);
 	}
 
@@ -685,7 +786,8 @@ class SessionManager {
 
 		$fresh['messages'][] = [
 			'type'    => 'warning',
-			'code'    => 'price_changed',
+			'code'    => 'totals_changed',
+			'path'    => '$.totals',
 			'content' => __( 'Prices or availability changed. Review the updated total before completing.', 'coalition-google-ucp' ),
 		];
 		$wpdb->update(

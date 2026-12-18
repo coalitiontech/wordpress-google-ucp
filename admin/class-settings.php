@@ -108,6 +108,7 @@ class Settings {
 				'terms_of_service_url'=> $terms_url,
 				'debug_logging'       => ! empty( $_POST['debug_logging'] ) ? 'yes' : 'no',
 				'sandbox_mode'        => ! empty( $_POST['sandbox_mode'] ) ? 'yes' : 'no',
+				'complete_lock_timeout' => max( 30, min( 3600, absint( $_POST['complete_lock_timeout'] ?? \Coalition\GoogleUCP\SessionManager::DEFAULT_LOCK_TIMEOUT ) ) ),
 			];
 
 			// Simulated payments are never allowed in production.
@@ -268,6 +269,14 @@ class Settings {
 					<td>
 						<input name="session_ttl_hours" type="number" id="session_ttl_hours" min="1" max="72" value="<?php echo esc_attr( $settings['session_ttl_hours'] ?? 24 ); ?>" class="small-text" />
 						<span class="description"><?php esc_html_e( 'Hours before an uncompleted checkout session expires (default: 24).', 'coalition-google-ucp' ); ?></span>
+					</td>
+				</tr>
+
+				<tr>
+					<th scope="row"><label for="complete_lock_timeout"><?php esc_html_e( 'Complete lock timeout (seconds)', 'coalition-google-ucp' ); ?></label></th>
+					<td>
+						<input name="complete_lock_timeout" type="number" id="complete_lock_timeout" min="30" max="3600" value="<?php echo esc_attr( (string) \Coalition\GoogleUCP\SessionManager::lock_timeout() ); ?>" class="small-text" />
+						<p class="description"><?php esc_html_e( 'While a payment runs, the session is locked so it cannot be charged twice. If the request crashes, the lock is recovered after this time (default 120). Stuck sessions can also be released on the Diagnostics tab.', 'coalition-google-ucp' ); ?></p>
 					</td>
 				</tr>
 
@@ -446,6 +455,8 @@ class Settings {
 			<input type="hidden" name="gpay_merchant_id" value="<?php echo esc_attr( $settings['gpay_merchant_id'] ?? '' ); ?>" />
 			<input type="hidden" name="privacy_policy_url" value="<?php echo esc_attr( $settings['privacy_policy_url'] ?? '' ); ?>" />
 			<input type="hidden" name="terms_of_service_url" value="<?php echo esc_attr( $settings['terms_of_service_url'] ?? '' ); ?>" />
+			<input type="hidden" name="session_ttl_hours" value="<?php echo esc_attr( (string) ( $settings['session_ttl_hours'] ?? 24 ) ); ?>" />
+			<input type="hidden" name="complete_lock_timeout" value="<?php echo esc_attr( (string) \Coalition\GoogleUCP\SessionManager::lock_timeout() ); ?>" />
 			<?php if ( ! empty( $settings['debug_logging'] ) && 'yes' === $settings['debug_logging'] ) : ?>
 				<input type="hidden" name="debug_logging" value="1" />
 			<?php endif; ?>

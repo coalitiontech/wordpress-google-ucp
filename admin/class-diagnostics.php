@@ -11,6 +11,9 @@ use Coalition\GoogleUCP\Discovery;
 use Coalition\GoogleUCP\Auth;
 use Coalition\GoogleUCP\OrderWebhooks;
 use Coalition\GoogleUCP\PaymentHandler;
+use Coalition\GoogleUCP\Plugin;
+use Coalition\GoogleUCP\SessionManager;
+use Coalition\GoogleUCP\StripePaymentAdapter;
 
 defined( 'ABSPATH' ) || exit;
 
@@ -49,6 +52,20 @@ class Diagnostics {
 				as_schedule_single_action( time(), OrderWebhooks::ACTION_HOOK, [ 'event_id' => $event_id, 'attempt' => 1 ] );
 				add_settings_error( 'cucp_messages', 'cucp_retried', sprintf( __( 'Webhook event %s re-queued for immediate dispatch.', 'coalition-google-ucp' ), esc_html( $event_id ) ), 'updated' );
 			}
+		}
+
+		// Release a stuck /complete session (admin decision: ignores the lock timeout).
+		if ( isset( $_POST['cucp_release_session'] ) ) {
+			check_admin_referer( 'cucp_release_session_action', 'cucp_release_session_nonce' );
+			$session_id = sanitize_text_field( wp_unslash( $_POST['cucp_release_session'] ) );
+			$manager    = Plugin::instance()->session_manager;
+			$outcome    = $manager ? $manager->recover_stuck_session( $session_id, true ) : 'not_stuck';
+			$messages   = [
+				'completed' => __( 'A paid order exists for this session, so it was marked completed.', 'coalition-google-ucp' ),
+				'released'  => __( 'Session released. No paid order was found; the buyer can complete it again. Check Stripe for a payment with metadata cucp_session_id before refunding anything.', 'coalition-google-ucp' ),
+				'not_stuck' => __( 'This session is no longer in progress.', 'coalition-google-ucp' ),
+			];
+			add_settings_error( 'cucp_messages', 'cucp_release_session', $messages[ $outcome ] ?? $messages['not_stuck'], 'not_stuck' === $outcome ? 'warning' : 'updated' );
 		}
 
 		// Flush Rewrite Rules Action.
@@ -106,6 +123,11 @@ class Diagnostics {
 
 			<h2><?php esc_html_e( 'Live /.well-known/ucp Profile Output', 'coalition-google-ucp' ); ?></h2>
 			<pre style="background: #f0f0f1; padding: 15px; border-radius: 4px; overflow-x: auto; max-width: 900px;"><?php echo esc_html( wp_json_encode( $profile_data, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES ) ); ?></pre>
+
+			<hr style="margin: 30px 0;" />
+
+			<h2><?php esc_html_e( 'Sessions stuck in complete_in_progress', 'coalition-google-ucp' ); ?></h2>
+			<?php $this->render_stuck_sessions(); ?>
 
 			<hr style="margin: 30px 0;" />
 
@@ -182,12 +204,27 @@ class Diagnostics {
 			'message' => $has_as ? __( 'Action Scheduler is operational for async webhooks.', 'coalition-google-ucp' ) : __( 'Action Scheduler functions missing.', 'coalition-google-ucp' ),
 		];
 
-		// 5. Payment Gateway (Stripe).
-		$stripe_active = class_exists( '\WC_Gateway_Stripe' );
-		$checks[] = [
+		// 5. Payment Gateway (WooCommerce Stripe Gateway: charges the Google Pay token).
+		$stripe_ready = ( new StripePaymentAdapter() )->is_available();
+		$checks[]     = [
 			'label'   => __( 'WooCommerce Stripe Gateway', 'coalition-google-ucp' ),
-			'status'  => $stripe_active ? 'ok' : 'warning',
-			'message' => $stripe_active ? __( 'WooCommerce Stripe plugin detected.', 'coalition-google-ucp' ) : __( 'Stripe gateway not detected; sandbox simulation fallback will be used.', 'coalition-google-ucp' ),
+			'status'  => $stripe_ready ? 'ok' : ( $is_production ? 'fail' : 'warning' ),
+			'message' => $stripe_ready
+				? ( class_exists( '\WC_Stripe_Mode' ) && \WC_Stripe_Mode::is_test() ? __( 'Connected in Stripe TEST mode. Google Pay environment must be TEST.', 'coalition-google-ucp' ) : __( 'Connected in Stripe LIVE mode.', 'coalition-google-ucp' ) )
+				: __( 'The WooCommerce Stripe Gateway plugin is not active or not connected. Google Pay payments cannot be charged.', 'coalition-google-ucp' ),
+		];
+		$pk       = StripePaymentAdapter::publishable_key();
+		$checks[] = [
+			'label'   => __( 'Google Pay tokenization', 'coalition-google-ucp' ),
+			'status'  => '' !== $pk ? 'ok' : ( $is_production ? 'fail' : 'warning' ),
+			'message' => '' !== $pk ? __( 'Profile publishes gateway "stripe" with the Stripe publishable key.', 'coalition-google-ucp' ) : __( 'No Stripe publishable key: Google Pay cannot tokenize cards for this store.', 'coalition-google-ucp' ),
+		];
+		$stuck    = count( SessionManager::in_progress_sessions() );
+		$checks[] = [
+			'label'   => __( 'Stuck /complete sessions', 'coalition-google-ucp' ),
+			'status'  => 0 === $stuck ? 'ok' : 'warning',
+			/* translators: %d: number of sessions. */
+			'message' => 0 === $stuck ? __( 'None.', 'coalition-google-ucp' ) : sprintf( __( '%d session(s) in complete_in_progress. See the list below.', 'coalition-google-ucp' ), $stuck ),
 		];
 
 		// 6. Sandbox mode (simulated payments).
@@ -213,6 +250,44 @@ class Diagnostics {
 		}
 
 		return $checks;
+	}
+
+	/**
+	 * List sessions locked by /complete, with a Release button each.
+	 */
+	private function render_stuck_sessions(): void {
+		$sessions = SessionManager::in_progress_sessions();
+		if ( empty( $sessions ) ) {
+			echo '<p>' . esc_html__( 'None.', 'coalition-google-ucp' ) . '</p>';
+			return;
+		}
+		/* translators: %d: lock timeout in seconds. */
+		echo '<p class="description">' . esc_html( sprintf( __( 'A /complete request locks its session while the payment runs. Locks older than %d seconds are recovered automatically on the next /complete. Release checks for a paid order first: if one exists the session is marked completed, otherwise it goes back to ready_for_complete.', 'coalition-google-ucp' ), SessionManager::lock_timeout() ) ) . '</p>';
+		?>
+		<table class="widefat striped" style="max-width: 900px;">
+			<thead>
+				<tr>
+					<th><?php esc_html_e( 'Session ID', 'coalition-google-ucp' ); ?></th>
+					<th><?php esc_html_e( 'Locked since (UTC)', 'coalition-google-ucp' ); ?></th>
+					<th></th>
+				</tr>
+			</thead>
+			<tbody>
+				<?php foreach ( $sessions as $sess ) : ?>
+					<tr>
+						<td><code><?php echo esc_html( $sess['session_id'] ); ?></code></td>
+						<td><?php echo esc_html( $sess['updated_at'] ); ?></td>
+						<td>
+							<form method="post" action="">
+								<?php wp_nonce_field( 'cucp_release_session_action', 'cucp_release_session_nonce' ); ?>
+								<button type="submit" class="button" name="cucp_release_session" value="<?php echo esc_attr( $sess['session_id'] ); ?>" onclick="return confirm('<?php echo esc_js( __( 'Release this session? Only do this if the payment request is no longer running.', 'coalition-google-ucp' ) ); ?>');"><?php esc_html_e( 'Release stuck session', 'coalition-google-ucp' ); ?></button>
+							</form>
+						</td>
+					</tr>
+				<?php endforeach; ?>
+			</tbody>
+		</table>
+		<?php
 	}
 
 	/**

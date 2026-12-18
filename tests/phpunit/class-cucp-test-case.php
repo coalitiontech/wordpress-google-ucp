@@ -140,7 +140,7 @@ abstract class Cucp_Test_Case extends WP_UnitTestCase {
 	 * @param string $token      Payment credential token.
 	 * @return array
 	 */
-	protected function complete_body( string $handler_id = 'stripe', string $token = 'tok_test' ): array {
+	protected function complete_body( string $handler_id = 'gpay', string $token = 'tok_test' ): array {
 		return [
 			'payment' => [
 				'instruments' => [

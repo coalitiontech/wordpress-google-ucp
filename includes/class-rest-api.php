@@ -229,6 +229,15 @@ class RestApi {
 			return $session;
 		}
 
+		// A claim older than the lock timeout is stuck (crash or timeout mid-/complete): recover it.
+		if ( SessionManager::STATUS_COMPLETE_IN_PROGRESS === $session['status']
+			&& 'too_recent' !== $this->session_manager->recover_stuck_session( $session_id ) ) {
+			$session = $this->session_manager->get_session( $session_id );
+			if ( is_wp_error( $session ) ) {
+				return $session;
+			}
+		}
+
 		// Already completed: return the completed checkout again (safe retry, no second charge).
 		if ( SessionManager::STATUS_COMPLETED === $session['status'] ) {
 			return new \WP_REST_Response( Checkout::to_response( $session ), 200 );
@@ -263,8 +272,8 @@ class RestApi {
 		try {
 			$completion_result = $this->payment_handler->process_payment_and_create_order( $session, $body );
 		} catch ( \Throwable $e ) {
-			// Unknown outcome: keep the claim (do not allow a second charge) and log for review.
-			$this->logger->error( 'Exception during /complete; session left in complete_in_progress', [ 'session_id' => $session_id ] );
+			// Unknown outcome: keep the claim until the lock timeout, then recover_stuck_session() decides.
+			$this->logger->error( 'Exception during /complete; session left in complete_in_progress until the lock timeout', [ 'session_id' => $session_id ] );
 			throw $e;
 		}
 

@@ -152,8 +152,8 @@ class Discovery {
 	/**
 	 * Payment handlers registry (map keyed by handler namespace). Google Pay only.
 	 *
-	 * Tokenization (gateway and gateway merchant id) depends on the payment provider and is
-	 * set by the payment adapter through the cucp_gpay_tokenization_specification filter.
+	 * Tokenization is for Stripe (WooCommerce Stripe Gateway plugin): gateway "stripe", the
+	 * Stripe API version and the publishable key of the active Stripe mode.
 	 *
 	 * @return array
 	 */
@@ -168,13 +168,7 @@ class Discovery {
 		 */
 		$tokenization = apply_filters(
 			'cucp_gpay_tokenization_specification',
-			[
-				'type'       => 'PAYMENT_GATEWAY',
-				'parameters' => [
-					'gateway'           => (string) ( $settings['gpay_gateway'] ?? '' ),
-					'gatewayMerchantId' => (string) ( $settings['gpay_gateway_merchant_id'] ?? '' ),
-				],
-			]
+			StripePaymentAdapter::tokenization_specification()
 		);
 
 		$config = [

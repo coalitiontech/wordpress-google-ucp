@@ -69,10 +69,10 @@ just additions.
 | 4 WC mapping | Tax from WC engine | Done | class-cart-calculator.php | same | Fixed 2026-12-18, branch `feat/google-mvp`: WooCommerce cart tax (classes, compound, shipping tax). Cache leak removed (B8). |
 | 4 WC mapping | Shipping from WC engine | Done | class-cart-calculator.php | same | See Fulfillment row. |
 | 4 WC mapping | Stock validation on create/update/complete | Done | class-cart-calculator.php; class-session-manager.php (revalidate_for_completion) | same | Fixed 2026-12-18, branch `feat/google-mvp`: WooCommerce add_to_cart stock/quantity rules on create and update, re-checked at `/complete`. No stock reservation before payment. |
-| 4 WC mapping | **Price recalculated from WC, never from agent** | Done | class-session-manager.php (revalidate_for_completion) | same | Fixed 2026-12-18, branch `feat/google-mvp` (B7): re-priced at `/complete`; if the total changed, nothing is charged and the updated checkout is returned with a `price_changed` warning. The order is still built with `wc_create_order()` + `calculate_totals()`; the charged amount is the cart total (to review in the payments step). |
+| 4 WC mapping | **Price recalculated from WC, never from agent** | Done | class-session-manager.php (revalidate_for_completion) | same | Fixed 2026-12-18, branch `feat/google-mvp` (B7): re-priced at `/complete`; if the total changed, nothing is charged and the updated checkout is returned with a `totals_changed` warning (`path` `$.totals`; Google code, was our own `price_changed`). The order is still built with `wc_create_order()` + `calculate_totals()`; the charged amount is the cart total (to review in the payments step). |
 | 4 WC mapping | Orders via `wc_create_order()`, session ID in meta | Done | class-payment-handler.php:288,262-263,363 | same | HPOS-safe CRUD. Created *before* payment, left as `failed` on decline (clutter). Session ID saved with `_cucp_` meta. |
 | 4 WC mapping | HPOS declared and tested | Partial | coalition-google-ucp.php:33-38 | same | Declared. Not tested. Diagnostics (diagnostics.php:227) uses `get_edit_post_link` for order links, wrong under HPOS. |
-| 4 WC mapping | Charge via gateway API | Wrong | class-payment-handler.php (StripePaymentAdapter) | https://developers.google.com/merchant/ucp/guides/overview/native-checkout | Still calls the legacy Stripe `charges` API with `source` = Google Pay token (needs PaymentIntents / PaymentMethod, 3DS): rank 10. The always-succeeding mock fallback is **removed** (see S2). |
+| 4 WC mapping | Charge via gateway API | Done | class-payment-handler.php (StripePaymentAdapter) | https://developers.google.com/merchant/ucp/guides/overview/native-checkout ; https://docs.stripe.com/google-pay | Step 6: one confirmed PaymentIntent through the WooCommerce Stripe Gateway plugin (card token from the Google Pay token, `error_on_requires_action`, idempotency key = session + token + amount). Before charging, Stripe Search looks for a succeeded PaymentIntent with the session id in metadata and links it instead of charging again. Profile tokenization: `gateway: stripe`, `stripe:version 2018-10-31`, publishable key of the active Stripe mode. Verified in Stripe test mode 2026-12-18 (WooCommerce 11.4.1, Stripe Gateway 11.3.0). |
 | 4 WC mapping | Coupon / email / guest defaults | Done | class-payment-handler.php | same | Fixed 2026-12-18, branch `feat/google-mvp`: no `guest@ucp.google.com` fallback; a checkout is only ready with a buyer email. |
 | 5 Security | RFC 9421 verify inbound (ES256), Content-Digest | Missing | none | https://ucp.dev/2026-04-08/specification/signatures/ | **Deferred post-launch** (2026-12-18). Google says signing is optional; `X-API-Key` is the launch auth. |
 | 5 Security | Sign outbound responses/webhooks | Partial | class-auth.php (sign_raw); class-order-webhooks.php | same | ES256 key and raw r‖s signing ready (2026-12-18). Webhooks still use the custom header: RFC 9421 signing comes in step 7. |
@@ -101,7 +101,7 @@ just additions.
 | 8 Admin | Export/import, uninstall cleanup, multisite | Missing | none | same | No `uninstall.php`. No import/export. |
 | 8 Admin | i18n | Partial | all | https://developer.wordpress.org/plugins/internationalization/ | Text domain used; `Domain Path: /languages` declared, folder absent; a few inline JS strings are not translated (settings.php:216-218). `load_plugin_textdomain` never called. |
 | 8 Admin | Dashboard tabs per AGENTS.md | Partial | settings.php:135-145 | AGENTS.md | Present: General, Feed (mapping only), Diagnostics. Missing: Overview, Capabilities (checkout/fulfillment/discount/order only), Products, Checkout, Payments, Security, Webhooks, MC feed, Tools. |
-| 4 WC mapping | Unknown `handler_id` falls back to Stripe | Partial | class-payment-handler.php (resolve_adapter) | https://developers.google.com/merchant/ucp/guides/overview/native-checkout | Deferred. An unknown or unsupported handler silently uses Stripe. Should return `payment_ineligible`. Fix in the payment-handler rework (rank 10). |
+| 4 WC mapping | Unknown `handler_id` falls back to Stripe | Done | class-payment-handler.php (resolve_adapter) | https://developers.google.com/merchant/ucp/guides/overview/native-checkout | Step 6: only `gpay` (mapped to Stripe, filter `cucp_payment_handler_map`) is accepted; anything else gets `payment_ineligible` (recoverable, as Google's error-codes page describes it). |
 | 8 Admin | Settings save handler resets keys missing from POST | Wrong | admin/class-settings.php (handle_form_actions) | https://developer.wordpress.org/plugins/settings/settings-api/ | Fragile. The handler rebuilds *every* key from `$_POST`, so any form that omits a field silently resets it to its default (checkboxes become `no`). The Feed tab works around it with hidden inputs, and `sandbox_mode` had to be added there too. Fix in the settings rework (rank 14): per-tab option groups via the Settings API. |
 | 7 Testing | Old baseline: 3 of 5 tests failed | Done | tests/bootstrap.php, includes/class-auth.php | n/a | Cause was the environment (Windows CLI PHP cannot find `openssl.cnf`), not the plugin. Fixed 2026-12-18 through config: `Auth::openssl_options()` adds `config` when the `CUCP_OPENSSL_CONFIG` constant is defined; the test bootstrap finds `openssl.cnf` automatically. (A runtime `putenv('OPENSSL_CONF')` does not work: OpenSSL reads it at PHP start.) The old standalone script is deleted; all its tests were ported. |
 | 3 Order | Webhooks for simulated orders | Partial | class-order-webhooks.php:55-58 | https://developers.google.com/merchant/ucp/guides/overview/order-lifecycle | Unchanged by decision. Orders from the simulated adapter carry `_cucp_session_id`, so they still count as UCP orders and webhooks are sent to Google for fake orders. Decide in the webhook rework (rank 11): skip when `_cucp_simulated_payment` = yes. |
@@ -121,7 +121,7 @@ just additions.
 10. **B10. Cart / identity linking advertised but not implemented** (discovery.php:93-98). Resolution: remove (out of scope). FIXED 2026-12-18 (step 3).
 11. **B11. Session expiry mixes timezones** (session-manager.php:67,70,132): `current_time('mysql')` is local, `expires_at` is UTC and compared with `strtotime()` + `time()`. Early or late expiry on non-UTC sites. FIXED 2026-12-18 (step 4).
 12. **B12. Update silently ignores invalid line items** (session-manager.php:189-194): FIXED 2026-12-18 with B19.
-13. **B13. Declined payment leaves orphan `failed` orders and the session stays reusable** (payment-handler.php:242). `complete` creates a fresh order on every retry.
+13. **B13. Declined payment leaves orphan `failed` orders: FIXED (step 6).** The failed attempt is logged (session id, error code, amount, currency) and the unpaid order is deleted. Unpaid orders left by an interrupted attempt are cancelled when a later attempt succeeds.
 14. **B14. `cancel_session` cannot find an order** to cancel: `order_id` is only added after completion and completed sessions are rejected (session-manager.php:266-280), so the stock-release code is dead. OBSOLETE 2026-12-18: cancel no longer touches orders (orders exist only after completion).
 15. **B15. HPOS order links in admin** use `get_edit_post_link` (diagnostics.php:227).
 16. **B16. Webhook `attempts` default/insert mismatch; retry button always sends `attempt=1`** (order-webhooks.php:275; diagnostics.php:48).
@@ -172,7 +172,7 @@ Order is by launch risk: money safety first, then what Google needs to call you 
 | 3 | ~~ES256 signing key + profile in the 2026-04-08 shape; cart/identity removed~~ (B1, B10) | Done |
 | 4 | ~~Checkout payload: `item.id`, minor units, `totals[]`, statuses, envelope, links~~ (B3, B4, B11, B17) | Done |
 | 5 | ~~Prices, tax, shipping, coupons via WooCommerce; stock; re-price at complete~~ (B7, B8, B9, B20) | Done |
-| 6 | Google Pay charge through the chosen payment provider (Stripe or WooPayments); fill the Google Pay tokenization config; `payment_ineligible` for unknown handlers; orphan failed orders (B13). **Stop for review.** | 3–4 d |
+| 6 | ~~Google Pay charge via the WooCommerce Stripe Gateway; tokenization config; `payment_ineligible`; B13; lock timeout + admin release~~ | Done |
 | 7 | Order webhooks: Google endpoint, RFC 9421 signing with the ES256 key, `Webhook-Id`/`Webhook-Timestamp`, retries as settings (B6, B16) | 2–3 d |
 | 8 | Variations + product eligibility (type/category/product) | 2–3 d |
 | 9 | Merchant Center supplementary feed (`native_commerce`, scheduled, protected URL); needs the feed plugin name | 4–5 d |
@@ -195,7 +195,7 @@ Dropped from the earlier plan (out of scope): cart, identity linking, loyalty, c
 
 1. Which existing Google feed plugin is on the store, and what ID format does it emit (product ID, SKU, `woocommerce_gpf_`-style, variation IDs)? Required before the feed and the ID mapping can be finished.
 2. ~~Which Google auth method?~~ Decided 2026-12-18: `X-API-Key` for launch, OAuth 2.0 post-launch. (It decided the auth step.)
-3. Which PSP is the real target (Stripe, PayPal, others)? Google Pay handler config in the profile depends on it.
+3. ~~Which PSP?~~ Decided 2026-12-18: WooCommerce Stripe Gateway. The dev site was updated to WooCommerce 11.4.1 + Stripe Gateway 11.3.0 (Stripe 11.x refuses to start on WooCommerce < 11.1). Production needs the same.
 4. Are subscription, bookable or personalised products sold? They must be marked ineligible.
 5. 2026-04-08 vs 2026-08-25: not compared (latest page unavailable at audit time). Google's updates page mentions a grocery guide for 2026-08-25 and mandatory `Webhook-Id`/`Webhook-Timestamp` headers on the order webhook since June 2026. Re-check the schema diff before coding.
 6. Spec still moving: Google's updates page shows changes in each month of 2026 (promo codes, risk signals, loyalty, webhook ack/retry rules). Pin the version and re-audit before launch.
@@ -241,9 +241,19 @@ Proposed final structure (option names keep the `cucp_` prefix): the AGENTS.md t
 
 ## 9. Next step
 
-Step 6 (payments) on `feat/google-mvp`: waiting for review and the choice of payment provider (Stripe or WooPayments; both plugins are installed on the dev site).
+Step 6 done and verified in Stripe test mode. Next: steps 7 (order webhooks), 8 (variations, eligibility), 9 (supplementary feed).
 
 ## 10. Change log
+
+### 2026-12-18: Google MVP step 6, payments (branch `feat/google-mvp`)
+
+- Google Pay charged through the WooCommerce Stripe Gateway plugin (PaymentIntents, 3DS-required cards declined as recoverable, idempotency key per session + token + amount, no `receipt_email`). The order gets payment method `stripe`, `_stripe_intent_id` and the charge id, so refunds can go through the Stripe plugin.
+- Double-charge guard: before every charge, Stripe Search looks up a succeeded PaymentIntent with `metadata.cucp_session_id`; if found, it is linked to the order and nothing is charged. If an earlier attempt left an unpaid order and the lookup fails, the charge is refused (`payment_failed`).
+- Error codes per Google's list: `payment_declined` (Stripe `card_error`), `rejected_for_fraud` (decline code `fraudulent`), `payment_failed` (technical: invalid keys, API errors, network), `payment_ineligible` (unknown handler), `totals_changed` (replaces `price_changed`).
+- B13: failed attempts are logged (session id, error code, amount) and their unpaid order deleted.
+- `/complete` lock timeout (setting `complete_lock_timeout`, default 120 s): a stale lock is recovered on the next `/complete` (paid order found → completed; else back to `ready_for_complete`). Diagnostics lists stuck sessions with a "Release stuck session" button (nonce, `manage_woocommerce`). Lock timestamps are now UTC.
+- Diagnostics: Stripe connected/mode, publishable key, stuck sessions.
+- Verified against Stripe test mode (WooCommerce 11.4.1, Stripe Gateway 11.3.0): Google Pay token with `tok_visa` and bare `tok_mastercard` complete; `tok_chargeDeclined`, insufficient funds, expired card and `tok_threeDSecure2Required` → `payment_declined` (no order left); `tok_chargeDeclinedFraudulent` → `rejected_for_fraud`; retry after a decline completes; unknown handler → `payment_ineligible` with no PaymentIntent; a charge followed by a simulated crash is found by Stripe Search (~30 s) and linked on retry with another card: one PaymentIntent, no second charge, stale order cancelled. Suite, PHPStan and PHPCS pass on WooCommerce 11.4.1.
 
 ### 2026-12-18: Google MVP steps 1–5 (branch `feat/google-mvp`)
 
@@ -255,7 +265,7 @@ Built functionality first by decision; tests for the new behaviour are deferred 
 - Step 4 `6af1af4`: checkout payload rewrite (B3, B4, B5 partly, B11, B17, S14).
 - Step 5 `00164eb`: WooCommerce engines for price, tax, shipping, coupons, stock (B7, B8, B9, B20).
 - Test environment: leftover MyISAM WooCommerce tables in `ucp_test` ignored the per-test rollback (order items and shipping zones leaked between runs); the bootstrap now converts them to InnoDB.
-- Spec gaps to confirm with Google: which message codes explain an `incomplete` checkout; our own warning code `price_changed`; Google's examples disagree on `extends` (string vs array) and on payment-handler versions.
+- Spec gaps to confirm with Google: which message codes explain an `incomplete` checkout; ~~our own warning code `price_changed`~~ (replaced by Google's `totals_changed` in step 6); Google's examples disagree on `extends` (string vs array) and on payment-handler versions.
 
 ### 2026-12-18: unknown or sold-out items return UCP errors (B19, B12)
 
