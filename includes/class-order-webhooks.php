@@ -333,7 +333,8 @@ class OrderWebhooks {
 				'wc_order_id'     => $order->get_id(),
 				'http_status'     => 0,
 				'attempts'        => 0,
-				'request_payload' => (string) wp_json_encode( OrderEntity::build( $order ), JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE ),
+				// Encrypted at rest until delivered (it carries buyer PII); retries send the exact bytes.
+				'request_payload' => Secrets::encrypt( (string) wp_json_encode( OrderEntity::build( $order ), JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE ) ),
 				'created_at'      => $now,
 				'updated_at'      => $now,
 			],
@@ -423,7 +424,12 @@ class OrderWebhooks {
 			return;
 		}
 
-		$body    = (string) $row['request_payload'];
+		$body = self::payload_body( (string) $row['request_payload'] );
+		if ( null === $body ) {
+			$this->save_result( (int) $row['id'], $attempt, 0, '', 'payload_unreadable: the encryption key changed' );
+			$this->logger->error( 'Order webhook not sent: stored payload cannot be decrypted', [ 'event_id' => $event_id ] );
+			return;
+		}
 		$headers = [
 			'Content-Type'      => 'application/json',
 			'UCP-Agent'         => 'profile="' . home_url( '/.well-known/ucp' ) . '"',
@@ -451,9 +457,11 @@ class OrderWebhooks {
 
 		$code  = is_wp_error( $response ) ? 0 : (int) wp_remote_retrieve_response_code( $response );
 		$error = is_wp_error( $response ) ? $response->get_error_code() : '';
-		$this->save_result( (int) $row['id'], $attempt, $code, is_wp_error( $response ) ? '' : substr( (string) wp_remote_retrieve_body( $response ), 0, 2000 ), $error );
+		$this->save_result( (int) $row['id'], $attempt, $code, is_wp_error( $response ) ? '' : PiiMasker::mask_string( substr( (string) wp_remote_retrieve_body( $response ), 0, 2000 ) ), $error );
 
 		if ( $code >= 200 && $code < 300 ) {
+			// Delivered: the exact bytes are no longer needed, keep only a masked copy for support.
+			$wpdb->update( $table, [ 'request_payload' => PiiMasker::mask_json( $body ) ], [ 'id' => (int) $row['id'] ], [ '%s' ], [ '%d' ] );
 			$this->logger->info( 'Order webhook delivered', [ 'event_id' => $event_id, 'attempt' => $attempt ] );
 			return;
 		}
@@ -465,6 +473,30 @@ class OrderWebhooks {
 			as_schedule_single_action( time() + $delay, self::ACTION_HOOK, [ 'event_id' => $event_id, 'attempt' => $attempt + 1 ], 'cucp' );
 		}
 		$this->logger->warning( 'Order webhook failed', [ 'event_id' => $event_id, 'attempt' => $attempt, 'http_status' => $code, 'will_retry' => $retryable && $attempt < self::max_attempts() ] );
+	}
+
+	/**
+	 * Plain JSON body of a stored payload: decrypted while pending, masked after delivery.
+	 *
+	 * @param string $stored Stored request_payload.
+	 * @return string|null Null when it is encrypted with a key that no longer matches.
+	 */
+	public static function payload_body( string $stored ): ?string {
+		if ( '' === $stored || '{' === $stored[0] || '[' === $stored[0] ) {
+			return $stored;
+		}
+		return Secrets::decrypt( $stored );
+	}
+
+	/**
+	 * Masked payload for display in the admin.
+	 *
+	 * @param string $stored Stored request_payload.
+	 * @return string
+	 */
+	public static function payload_for_display( string $stored ): string {
+		$body = self::payload_body( $stored );
+		return null === $body ? '' : PiiMasker::mask_json( $body );
 	}
 
 	/**

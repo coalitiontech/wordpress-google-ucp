@@ -100,6 +100,7 @@ final class Plugin {
 	public ?PaymentHandler $payment_handler = null;
 	public ?OrderWebhooks $order_webhooks = null;
 	public ?SupplementaryFeed $feed = null;
+	public ?Retention $retention = null;
 	public ?Logger $logger = null;
 	public ?Admin\Settings $settings = null;
 	public ?Admin\Diagnostics $diagnostics = null;
@@ -152,6 +153,7 @@ final class Plugin {
 		$this->rest_api        = new RestApi( $this->session_manager, $this->payment_handler, $this->auth, $this->logger );
 		$this->order_webhooks  = new OrderWebhooks( $this->logger, $this->auth );
 		$this->feed            = new SupplementaryFeed( $this->logger );
+		$this->retention       = new Retention( $this->logger );
 
 		if ( is_admin() ) {
 			$this->settings    = new Admin\Settings();

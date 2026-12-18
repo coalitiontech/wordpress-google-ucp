@@ -9,6 +9,9 @@ namespace Coalition\GoogleUCP;
 
 defined( 'ABSPATH' ) || exit;
 
+/**
+ * Structured logger; every entry is masked by PiiMasker before it is written.
+ */
 class Logger {
 
 	/**
@@ -54,8 +57,11 @@ class Logger {
 			return;
 		}
 
+		// Every entry is masked: no names, emails, addresses, phones, tokens or keys reach the log.
+		$context           = PiiMasker::mask_array( $context );
+		$message           = PiiMasker::mask_string( $message );
 		$formatted_context = ! empty( $context ) ? wp_json_encode( $context, JSON_UNESCAPED_SLASHES ) : '';
-		$entry = sprintf( '[%s] %s %s', strtoupper( $level ), $message, $formatted_context );
+		$entry             = sprintf( '[%s] %s %s', strtoupper( $level ), $message, $formatted_context );
 
 		if ( $this->wc_logger ) {
 			$this->wc_logger->log( $level, $entry, [ 'source' => self::SOURCE ] );
@@ -64,18 +70,42 @@ class Logger {
 		}
 	}
 
+	/**
+	 * Log at debug level.
+	 *
+	 * @param string $message Message.
+	 * @param array  $context Context (masked before writing).
+	 */
 	public function debug( string $message, array $context = [] ): void {
 		$this->log( 'debug', $message, $context );
 	}
 
+	/**
+	 * Log at info level.
+	 *
+	 * @param string $message Message.
+	 * @param array  $context Context (masked before writing).
+	 */
 	public function info( string $message, array $context = [] ): void {
 		$this->log( 'info', $message, $context );
 	}
 
+	/**
+	 * Log at warning level.
+	 *
+	 * @param string $message Message.
+	 * @param array  $context Context (masked before writing).
+	 */
 	public function warning( string $message, array $context = [] ): void {
 		$this->log( 'warning', $message, $context );
 	}
 
+	/**
+	 * Log at error level.
+	 *
+	 * @param string $message Message.
+	 * @param array  $context Context (masked before writing).
+	 */
 	public function error( string $message, array $context = [] ): void {
 		$this->log( 'error', $message, $context );
 	}

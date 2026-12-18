@@ -127,6 +127,7 @@ class Settings {
 				'privacy_policy_url'  => $privacy_url,
 				'terms_of_service_url'=> $terms_url,
 				'debug_logging'       => ! empty( $_POST['debug_logging'] ) ? 'yes' : 'no',
+				'log_retention_days'  => max( \Coalition\GoogleUCP\Retention::MIN_DAYS, min( \Coalition\GoogleUCP\Retention::MAX_DAYS, absint( $_POST['log_retention_days'] ?? \Coalition\GoogleUCP\Retention::DEFAULT_DAYS ) ) ),
 				'sandbox_mode'        => ! empty( $_POST['sandbox_mode'] ) ? 'yes' : 'no',
 				'complete_lock_timeout' => max( 30, min( 3600, absint( $_POST['complete_lock_timeout'] ?? \Coalition\GoogleUCP\SessionManager::DEFAULT_LOCK_TIMEOUT ) ) ),
 				'webhook_url'           => esc_url_raw( str_replace( '%7Bpartner_id%7D', '{partner_id}', wp_unslash( $_POST['webhook_url'] ?? '' ) ), [ 'https' ] ),
@@ -378,6 +379,15 @@ class Settings {
 							<input name="debug_logging" type="checkbox" id="debug_logging" value="1" <?php checked( $debug_logging ); ?> />
 							<?php esc_html_e( 'Enable Detailed Debug Logging in WooCommerce Logs', 'coalition-google-ucp' ); ?>
 						</label>
+						<p class="description"><?php esc_html_e( 'Log entries never contain names, emails, phone numbers, addresses, payment tokens or keys: they are masked before writing.', 'coalition-google-ucp' ); ?></p>
+					</td>
+				</tr>
+
+				<tr>
+					<th scope="row"><label for="log_retention_days"><?php esc_html_e( 'Data retention (days)', 'coalition-google-ucp' ); ?></label></th>
+					<td>
+						<input name="log_retention_days" type="number" min="<?php echo esc_attr( (string) \Coalition\GoogleUCP\Retention::MIN_DAYS ); ?>" max="<?php echo esc_attr( (string) \Coalition\GoogleUCP\Retention::MAX_DAYS ); ?>" id="log_retention_days" value="<?php echo esc_attr( (string) \Coalition\GoogleUCP\Retention::days() ); ?>" class="small-text" />
+						<p class="description"><?php esc_html_e( 'Webhook delivery logs and expired checkout sessions older than this are deleted daily (default 30). Orders are not affected. The plugin\'s WooCommerce log files follow WooCommerce\'s own log retention (WooCommerce > Status > Logs > Settings).', 'coalition-google-ucp' ); ?></p>
 					</td>
 				</tr>
 			</table>

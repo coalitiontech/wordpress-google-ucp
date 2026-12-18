@@ -342,7 +342,7 @@ class Diagnostics {
 			</thead>
 			<tbody>
 				<?php foreach ( $sessions as $sess ) :
-					$decoded_payload = json_decode( $sess['payload'] );
+					$decoded_payload = json_decode( \Coalition\GoogleUCP\PiiMasker::mask_json( (string) $sess['payload'] ) );
 				?>
 					<tr>
 						<td><code><?php echo esc_html( $sess['session_id'] ); ?></code></td>

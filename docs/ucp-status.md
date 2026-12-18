@@ -82,7 +82,7 @@ just additions.
 | 5 Security | Never trust agent prices/totals/stock | Partial | see Woo mapping | n/a | Agent never supplies prices; see WC rows. |
 | 5 Security | Admin hardening (caps, nonces, sanitize, escape) | Partial | settings.php:44-50,92 | https://developer.wordpress.org/apis/security/ | Caps + nonces present. Several gaps: see Security findings S5-S9. |
 | 5 Security | Secrets at rest | Done | includes/class-secrets.php; admin/class-settings.php (Security tab) | same | Fixed 2026-12-18, branch `feat/google-mvp`: API key stored as a hash only (shown once); private signing key AES-256-GCM encrypted; key from `CUCP_ENCRYPTION_KEY` or `wp_salt()`; options not autoloaded; changed key detected. |
-| 5 Security | No PII in logs | Partial | class-logger.php:52-65 | same | No masking layer. Current log calls carry IDs only, but webhook table stores full payloads and `response_body` unredacted. No retention. |
+| 5 Security | No PII in logs | Done | class-pii-masker.php; class-logger.php:52-71; class-order-webhooks.php (payload_body, payload_for_display); class-retention.php | same | Every log entry masked (keys + free-text emails, phones, Luhn card numbers, Stripe keys, order keys). Webhook payloads encrypted at rest until delivered, then replaced by a masked copy; responses masked. Daily retention (default 30 days). Step 12. |
 | 5 Security | Rate limiting; WAF notes | Missing | none | https://developers.google.com/merchant/ucp/guides/overview/network-and-waf | Failed-auth rate limit **deferred post-launch**. |
 | 5 Security | PCI scope | Partial | class-payment-handler.php | same | Raw card not handled (token only). Tokens are not logged. Good. Sandbox mock accepts anything. |
 | 6 Merchant Center | Supplementary feed (generator, URL, schedule) | Done | class-supplementary-feed.php; settings.php (Products & feed tab) | https://developers.google.com/merchant/ucp/guides/overview/merchant-center ; https://support.google.com/merchants/answer/17251586 | Step 9: TSV or XML, one row per simple product/variation (variable parents and unpublished items skipped), built in batches of 200 through Action Scheduler every N hours (default 24) into a protected uploads folder, served at a secret-token URL (`/?cucp_feed=…`, rotatable). Diagnostics shows the last build. |
@@ -98,7 +98,7 @@ just additions.
 | 8 Admin | Sanitize / validate / help text with reference links | Partial | settings.php:53-71 | same | Sanitizing present; no validation of `environment`, `ucp_version`, `product_id_mapping` (any string accepted). No reference links. |
 | 8 Admin | Feed tab re-posts secrets as hidden fields | Done | admin/class-settings.php | same | Fixed 2026-12-18, branch `feat/google-mvp`: the API key is no longer in any form; it lives on the Security tab (own option). Other settings are still re-posted (see the save-handler row). |
 | 8 Admin | Cache invalidation on save | Missing | settings.php:87 | same | Rate/tax transients (`cucp_rate_*`) never cleared on settings or WC changes. |
-| 8 Admin | Export/import, uninstall cleanup, multisite | Missing | none | same | No `uninstall.php`. No import/export. |
+| 8 Admin | Export/import, uninstall cleanup, multisite | Partial | uninstall.php | same | Uninstall cleanup done (step 12, multisite-aware; order meta kept; `CUCP_KEEP_DATA_ON_UNINSTALL` opt-out). No import/export. |
 | 8 Admin | i18n | Partial | all | https://developer.wordpress.org/plugins/internationalization/ | Text domain used; `Domain Path: /languages` declared, folder absent; a few inline JS strings are not translated (settings.php:216-218). `load_plugin_textdomain` never called. |
 | 8 Admin | Dashboard tabs per AGENTS.md | Partial | settings.php:135-145 | AGENTS.md | Present: General, Feed (mapping only), Diagnostics. Missing: Overview, Capabilities (checkout/fulfillment/discount/order only), Products, Checkout, Payments, Security, Webhooks, MC feed, Tools. |
 | 4 WC mapping | Unknown `handler_id` falls back to Stripe | Done | class-payment-handler.php (resolve_adapter) | https://developers.google.com/merchant/ucp/guides/overview/native-checkout | Step 6: only `gpay` (mapped to Stripe, filter `cucp_payment_handler_map`) is accepted; anything else gets `payment_ineligible` (recoverable, as Google's error-codes page describes it). |
@@ -149,10 +149,10 @@ just additions.
 | S7 | Medium | **Static CSRF-like exposure in retry link**: `check_admin_referer( 'cucp_retry_' . $_GET[..] )` uses unsanitized input in the nonce action (diagnostics.php:44). Low impact, but it should be sanitized first. | class-diagnostics.php:44 |
 | S8 | Medium | **Settings page saves on any `admin_init` request carrying the POST field** and re-posts secrets as hidden inputs; no whitelist validation of `environment` (any string) which also decides whether HTTPS is enforced. | settings.php:50-71 |
 | S9 | Medium | **HTTPS is enforced only when `environment` = production, and only for REST.** Discovery and sandbox accept HTTP; default environment is sandbox (activator:101), so a fresh install accepts HTTP bearer tokens. | class-auth.php:24-33 |
-| S10 | Medium | **Session IDs/PII.** Full payload (addresses, email) stored in `payload` with 24 h TTL; no purge cron for expired sessions; webhook logs hold full payloads and responses forever. | class-activator.php:42; webhooks.php:276 |
+| S10 | Fixed (step 12) | **Session IDs/PII.** Full payload (addresses, email) stored in `payload` with 24 h TTL; no purge cron for expired sessions; webhook logs hold full payloads and responses forever. | class-activator.php:42; webhooks.php:276 |
 | S11 | Medium | **Webhook target host is filterable** (`cucp_order_webhook_url`) while the request carries a signed body; acceptable if filtered by trusted code, but there is no allow-list. | class-order-webhooks.php:328 |
 | S12 | Low | **`Access-Control-Allow-Origin: *` and public cache on discovery** is fine for a public profile, but the profile also exposes `partner_id` and the Google Pay merchant ID. | class-discovery.php:89,149 |
-| S13 | Low | **No uninstall cleanup of keys/tables/options.** | none |
+| S13 | Fixed (step 12) | **No uninstall cleanup of keys/tables/options.** | none |
 | S14 | Low | **Error messages leak internals** (`$e->getMessage()` returned to the caller). **FIXED 2026-12-18.** | class-payment-handler.php:369 |
 
 SQL: all queries use `$wpdb->prepare()` or `$wpdb->insert/update`; no `eval`. Positive findings.
@@ -178,7 +178,7 @@ Order is by launch risk: money safety first, then what Google needs to call you 
 | 9 | ~~Merchant Center supplementary feed (`native_commerce`, scheduled, protected URL); configurable item-id format~~ | Done |
 | 10 | Tests for steps 1–9 (deferred by decision: functionality first) | 4–5 d |
 | 11 | Admin restructure to the AGENTS.md tabs on the Settings API (fixes the save handler) | 4–5 d |
-| 12 | Log PII masking, retention cron, uninstall cleanup | 1–2 d |
+| 12 | ~~Log PII masking, retention cron, uninstall cleanup~~ | Done |
 | 13 | Conformance + SLO run on staging, ucp-schema validation, fixes | 3–4 d |
 
 **Post-launch (deferred 2026-12-18 by decision):**
@@ -233,7 +233,7 @@ The plugin has no feed yet. These are *proposed* rows for the supplementary data
 | `unit_price` rounding to 2 dp | session-manager.php:374 | derived | Use currency decimals |
 | Rate limits, idempotency retention, IP allow-list | none | Security | New settings |
 | Signature enforcement level, allowed platform profiles | none | Security | New settings |
-| Log level / retention / PII masking | logger.php:41 (debug only) | Logs | Level, retention, masking |
+| Log level / retention / PII masking | Retention: `log_retention_days` (General, step 12); masking always on | Logs | Move to Logs & debugging tab (step 11) |
 | Feed URL/format/schedule | none | Merchant Center feed | New settings |
 | Statement descriptor `substr(blogname,0,22)` | payment-handler.php:60 | Payments | Descriptor |
 
@@ -244,6 +244,15 @@ Proposed final structure (option names keep the `cucp_` prefix): the AGENTS.md t
 Google MVP steps 1–9 are done on `feat/google-mvp` (not pushed). Next: step 10 (tests for steps 1–9), then 11–13. Before launch: set the item-id format to match the store's Merchant Center feed plugin, and confirm the open spec points in section 6.
 
 ## 10. Change log
+
+### 2026-12-18: Google MVP step 12, privacy (branch `feat/google-mvp`)
+
+- `PiiMasker`: masks values under personal-data and secret keys at any depth (email, phone, names, company, street/locality/postal code, token, credential, API keys, authorization, card, IP, user agent, tracking number, order key); emails become `j***@e***.org`. In free text it masks emails, phone numbers (9–15 digits with `+` or separators; ISO dates, bare ids and amounts are left alone), Luhn-valid card numbers, Stripe keys and WooCommerce order keys.
+- `Logger` masks every entry (message and context) before writing, so no call site can leak PII.
+- Webhook log: the order entity is stored encrypted (`Secrets`, AES-256-GCM) while pending, so retries still send the exact bytes; after a 2xx it is replaced by a masked copy. Response bodies are masked. Diagnostics shows session payloads masked.
+- Retention: setting `log_retention_days` (General, default 30, 1–365). Daily Action Scheduler job `cucp_retention_cleanup` deletes webhook log rows and expired sessions older than that (sessions with a completion in progress are kept). WooCommerce log files follow WooCommerce's own retention.
+- `uninstall.php`: drops both tables, deletes all `cucp_*` options and transients, unschedules the plugin's Action Scheduler jobs, removes the feed files and the per-product exclude flag; keeps order meta. Multisite: every site. Opt-out: `define( 'CUCP_KEEP_DATA_ON_UNINSTALL', true )`.
+- Tests: `tests/phpunit/test-privacy.php` (masking, logger, encrypted/masked webhook payload, retry keeps the encrypted payload, retention, uninstall). Table drop verified separately on `ucp_test` (the WordPress test case turns DROP TABLE into a temporary-table drop).
 
 ### 2026-12-18: Google MVP step 9, supplementary feed (branch `feat/google-mvp`)
 
@@ -266,7 +275,7 @@ Google MVP steps 1–9 are done on `feat/google-mvp` (not pushed). Next: step 10
 - Events: order created (payment complete, once), shipped, delivered (order action "Google UCP: send delivered"), canceled + cancellation, refund, return/dispute hooks. Simulated orders never sent. Unconfigured endpoint/key: event logged as `not_configured`, resend from Diagnostics later.
 - Retries: setting `webhook_max_attempts` (default 5), 429/5xx/timeouts only, frozen body. B16 fixed. Diagnostics shows errors and a webhook health check; log times are UTC.
 - Order items now keep the checkout line id and item id (`_cucp_line_item_id`, `_cucp_item_id`); simulated-order meta is set before `payment_complete()`.
-- `permalink_url`: WooCommerce's guest-accessible order-received page with the order key (decided 2026-12-18; filter `cucp_order_permalink`). Open: no sandbox endpoint is documented by Google; webhook logs still hold full payloads (PII masking is step 12).
+- `permalink_url`: WooCommerce's guest-accessible order-received page with the order key (decided 2026-12-18; filter `cucp_order_permalink`). Open: no sandbox endpoint is documented by Google; webhook payloads are masked since step 12.
 
 ### 2026-12-18: Google MVP step 6, payments (branch `feat/google-mvp`)
 

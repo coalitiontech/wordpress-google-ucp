@@ -3,6 +3,7 @@
 	<description>WordPress Coding Standards for Coalition Google UCP.</description>
 
 	<file>./coalition-google-ucp.php</file>
+	<file>./uninstall.php</file>
 	<file>./includes</file>
 	<file>./admin</file>
 	<file>./tests</file>

@@ -115,6 +115,7 @@ class Activator {
 				'privacy_policy_url'  => get_privacy_policy_url(),
 				'terms_of_service_url'=> '',
 				'debug_logging'       => 'yes',
+				'log_retention_days'  => 30,
 				'complete_lock_timeout' => 120,
 				'webhook_url'          => '',
 				'webhook_max_attempts' => 5,

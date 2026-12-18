@@ -5,6 +5,7 @@ parameters:
 	level: 5
 	paths:
 		- coalition-google-ucp.php
+		- uninstall.php
 		- includes
 		- admin
 	bootstrapFiles:
