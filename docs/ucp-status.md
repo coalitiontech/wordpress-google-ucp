@@ -205,6 +205,8 @@ Dropped from the earlier plan (out of scope): cart, identity linking, loyalty, c
 6. Spec still moving: Google's updates page shows changes in each month of 2026 (promo codes, risk signals, loyalty, webhook ack/retry rules). Pin the version and re-audit before launch.
 7. **Confirm with Google: Google Pay handler id.** We keep `gpay` (decision 2026-12-18). Google's example profile uses a business-chosen id (a UUID) under `com.google.pay` and echoes it as `handler_id` in `/complete`; the conformance suite's `platforms/google.yaml` expects `google_pay`. Ask Google which value its platform expects before go-live; changing it is one constant (`Discovery::GPAY_HANDLER_ID`) plus `cucp_payment_handler_map`.
 8. **Confirm with Google: UCP-Agent.** Google's docs do not say which `UCP-Agent` profile URL Google sends (its profiles are listed at https://ucp.goog/.well-known/ucp.json). Version negotiation runs when the header is sent; keep "Platform version check" on the default until this is confirmed.
+9. **Confirm with Google: ucp.goog trusted host.** Platform profiles are only fetched from "Trusted platform hosts" (review finding 11). The default trusts `ucp.goog` and `*.ucp.goog` because Google lists its profiles at https://ucp.goog/.well-known/ucp.json, plus `google.com`, `googleapis.com` and their subdomains. Confirm with Google which host its `UCP-Agent` profile URL uses, and trim the default to it.
+10. ~~Judgment calls from the review fixes~~ Accepted 2026-12-18: the payment attempt also advances after Stripe-confirmed no-charge errors and reconciliation "not paid"; existing installs keep their stored environment; the trusted-host default above; the Overview alert counts webhook failures from the last 7 days; the privacy eraser keeps sessions being completed and webhook events not yet delivered.
 
 ## 7. Sample supplementary feed rows
 
@@ -250,6 +252,11 @@ Proposed final structure (option names keep the `cucp_` prefix): the AGENTS.md t
 Google MVP steps 1–12 and the local part of step 13 are done on `feat/google-mvp` (conformance: 11 failures left, all needing staging or refused by design; ucp-schema: all responses valid). Next, needs a public HTTPS staging site and Google access: order-webhook conformance tests against Google's sandbox, SLO/latency run, Merchant Center UCP integration hub validation. Before launch: set the item-id format (and item_group_id) to match the store's Merchant Center feed plugin, tick the Overview checklist, and confirm the open questions in section 6.
 
 ## 10. Change log
+
+### 2026-12-18: conformance round 7, after the review fixes (branch `feat/google-mvp`)
+
+- Scratch site only (DB `ucp_conformance`): "Platform version check" set to Off, because the suite's platform profile is on `http://localhost`, which review finding 11 refuses. The WooCommerce Stripe Gateway was activated there in test mode with no keys, because review finding 8 allows simulated payments only with Stripe in test mode.
+- Result: 131 tests, 12 failures, 0 errors, 59 passed (round 6: 11 failures). The one new failure is `test_version_negotiation`. It expects an unsupported version to be rejected, which cannot happen with the check off. The other 11 are unchanged: 9 order-webhook tests that need staging and Google's sandbox, and 2 raw card / mock handler tests refused by design. No PHP warnings or errors.
 
 ### 2026-12-18: follow-up to review finding 1: "not paid" is confirmed with the List API (branch `feat/google-mvp`)
 
