@@ -73,7 +73,8 @@ class Test_Stuck_Sweep extends Cucp_Test_Case {
 
 	public function test_the_sweep_completes_a_session_paid_in_stripe_without_a_platform_call(): void {
 		$session = $this->timed_out();
-		WC_Stripe_API::$found = $this->stripe_intent( $session, 'pi_first' );
+		// The confirm did charge; only its answer was lost.
+		WC_Stripe_API::charge_intent( 'pi_stub_1' );
 		$this->age( $session['id'], SessionManager::lock_timeout() + 5 );
 
 		$counts = Plugin::instance()->session_manager->sweep();
@@ -82,7 +83,7 @@ class Test_Stuck_Sweep extends Cucp_Test_Case {
 		$data = $this->get( $session['id'] );
 		$this->assertSame( 'completed', $data['status'], 'GET shows the outcome; no /complete needed.' );
 		$this->assertTrue( wc_get_order( (int) $data['order']['id'] )->is_paid() );
-		$this->assertCount( 1, WC_Stripe_API::$calls, 'No second charge.' );
+		$this->assertCount( 1, WC_Stripe_API::confirms(), 'No second charge.' );
 	}
 
 	public function test_the_sweep_releases_a_confirmed_unpaid_session_and_keeps_unknown_ones(): void {
@@ -95,8 +96,8 @@ class Test_Stuck_Sweep extends Cucp_Test_Case {
 		// The unpaid session's lookup finds nothing; then Stripe becomes unreachable.
 		$manager = Plugin::instance()->session_manager;
 		$this->assertSame( 'released', $manager->recover_stuck_session( $unpaid['id'] ) );
-		WC_Stripe_API::$search_fail = true;
-		$counts                     = $manager->sweep();
+		WC_Stripe_API::$by_id['pi_stub_2'] = new WP_Error( 'stripe_outage', 'Retrieve unavailable' );
+		$counts                            = $manager->sweep();
 
 		$this->assertSame( [ 'unknown' => 1 ], $counts, 'The fresh lock is skipped; the unknown one is kept.' );
 		$this->assertSame( 'ready_for_complete', $this->get( $unpaid['id'] )['status'] );

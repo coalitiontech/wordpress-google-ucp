@@ -124,8 +124,8 @@ class Test_Order_Totals extends Cucp_Test_Case {
 	 * @return int
 	 */
 	private function charged(): int {
-		$this->assertCount( 1, WC_Stripe_API::$calls );
-		return (int) WC_Stripe_API::$calls[0][1]['amount'];
+		$this->assertCount( 1, WC_Stripe_API::confirms() );
+		return (int) WC_Stripe_API::creates()[0][1]['amount'];
 	}
 
 	public function test_fees_are_on_the_order_and_charged(): void {

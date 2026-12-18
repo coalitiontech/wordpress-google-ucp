@@ -89,15 +89,23 @@ class Test_Stripe_Payments extends Cucp_Test_Case {
 		$this->assertSame( 'ch_stub_1', $order->get_transaction_id() );
 		$this->assertSame( 'pi_stub_1', $order->get_meta( '_stripe_intent_id' ) );
 
-		$this->assertCount( 1, WC_Stripe_API::$calls );
+		// Created unconfirmed (no payment method, no charge), its id saved, then confirmed.
+		$this->assertCount( 2, WC_Stripe_API::$calls );
 		[ $api, $request, $key ] = WC_Stripe_API::$calls[0];
 		$this->assertSame( 'payment_intents', $api );
 		$this->assertSame( 2500, $request['amount'] );
 		$this->assertSame( 'usd', strtolower( (string) $request['currency'] ) );
-		$this->assertSame( 'tok_ok', $request['payment_method_data']['card']['token'] );
+		$this->assertArrayNotHasKey( 'confirm', $request );
+		$this->assertArrayNotHasKey( 'payment_method_data', $request, 'The create carries no card.' );
 		$this->assertSame( $session['id'], $request['metadata']['cucp_session_id'] );
 		$this->assertArrayNotHasKey( 'receipt_email', $request );
 		$this->assertStringStartsWith( 'cucp-' . $session['id'] . '-a1-', $key );
+		[ $api, $request, $confirm_key ] = WC_Stripe_API::$calls[1];
+		$this->assertSame( 'payment_intents/pi_stub_1/confirm', $api );
+		$this->assertSame( 'tok_ok', $request['payment_method_data']['card']['token'] );
+		$this->assertSame( 'true', $request['error_on_requires_action'] );
+		$this->assertStringStartsWith( $key . '-c', $confirm_key );
+		$this->assertSame( 'pi_stub_1', $order->get_meta( '_cucp_stripe_intent' ) );
 	}
 
 	public function test_card_decline_is_recoverable_deletes_the_unpaid_order_and_logs_it(): void {
@@ -135,12 +143,14 @@ class Test_Stripe_Payments extends Cucp_Test_Case {
 		WC_Stripe_API::$next = null;
 		$this->assertSame( 'completed', $this->complete( $session['id'], $this->gpay_token( 'tok_fourth' ) )['status'] );
 
-		$keys = array_column( WC_Stripe_API::$calls, 2 );
+		$keys = array_column( WC_Stripe_API::creates(), 2 );
 		$this->assertCount( 4, $keys );
 		$this->assertSame( $keys[0], $keys[1], 'A new token does not change the key within an attempt.' );
 		$this->assertSame( $keys[0], $keys[2] );
 		$this->assertStringContainsString( '-a1-', $keys[0] );
 		$this->assertStringContainsString( '-a2-', $keys[3], 'The attempt advances only after the decline.' );
+		$this->assertCount( 4, WC_Stripe_API::confirms() );
+		$this->assertCount( 2, WC_Stripe_API::$intents, 'One PaymentIntent per attempt: a new token reuses it.' );
 	}
 
 	public function test_technical_failures_are_payment_failed(): void {
@@ -215,7 +225,9 @@ class Test_Stripe_Payments extends Cucp_Test_Case {
 		$this->assertCount( 0, WC_Stripe_API::$calls, 'No charge when a double charge cannot be ruled out.' );
 
 		$first_try = $this->create_ready_session();
+		$searches  = WC_Stripe_API::$searches;
 		$this->assertSame( 'completed', $this->complete( $first_try['id'], $this->gpay_token( 'tok_y' ) )['status'], 'First attempt: nothing to double-charge, so it charges.' );
-		$this->assertCount( 1, WC_Stripe_API::$calls );
+		$this->assertCount( 1, WC_Stripe_API::confirms() );
+		$this->assertSame( $searches, WC_Stripe_API::$searches, 'A first attempt makes no lookups.' );
 	}
 }

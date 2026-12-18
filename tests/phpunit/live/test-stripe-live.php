@@ -10,6 +10,7 @@
  * @group stripe-live
  */
 
+use Coalition\GoogleUCP\PaymentHandler;
 use Coalition\GoogleUCP\Plugin;
 use Coalition\GoogleUCP\SessionManager;
 use Coalition\GoogleUCP\StripePaymentAdapter;
@@ -170,12 +171,12 @@ class Test_Stripe_Live extends Cucp_Test_Case {
 		Plugin::instance()->session_manager->claim_for_completion( $session['id'], SessionManager::STATUS_READY_FOR_COMPLETE );
 		$wpdb->update( $wpdb->prefix . 'cucp_sessions', [ 'updated_at' => gmdate( 'Y-m-d H:i:s', time() - 300 ) ], [ 'session_id' => $session['id'] ] );
 
-		// No wait for Stripe Search indexing: the plugin finds the earlier PaymentIntent with the
-		// List API when Search has not indexed it yet.
+		// The PaymentIntent id was saved on the order before the confirm.
+		$this->assertStringStartsWith( 'pi_', (string) wc_get_order( $pending->get_id() )->get_meta( StripePaymentAdapter::INTENT_META ) );
 		$this->assertCount( 1, $this->intents_for( $session['id'] ), 'The List API sees the earlier PaymentIntent.' );
 
-		// Reconciliation finds the succeeded PaymentIntent and completes the session on the kept
-		// order (review finding 1): no new order, no second charge.
+		// Reconciliation fetches that PaymentIntent by id and completes the session on the kept
+		// order: no new order, no second charge.
 		$before = $this->count_orders();
 		$data   = $this->complete( $session['id'], $this->gpay( 'tok_amex' ) );
 		$order  = wc_get_order( (int) $data['order']['id'] );
@@ -185,5 +186,54 @@ class Test_Stripe_Live extends Cucp_Test_Case {
 		$this->assertSame( $first['transaction_id'], $order->get_transaction_id() );
 		$this->assertSame( $before, $this->count_orders() );
 		$this->assertCount( 1, $this->intents_for( $session['id'] ), 'No second PaymentIntent.' );
+	}
+
+	public function test_a_lost_confirm_response_is_reconciled_by_id_without_a_second_charge(): void {
+		$session = $this->create_ready_session();
+		// Stripe charges, but the answer to the confirm never arrives (timeout after the charge).
+		$lose = static function ( $response, $args, $url ) {
+			return str_ends_with( (string) wp_parse_url( (string) $url, PHP_URL_PATH ), '/confirm' ) ? new WP_Error( 'http_request_failed', 'Simulated timeout after Stripe charged.' ) : $response;
+		};
+		add_filter( 'http_response', $lose, 10, 3 );
+		$first = $this->complete( $session['id'], $this->gpay( 'tok_visa' ) );
+		remove_filter( 'http_response', $lose, 10 );
+
+		$this->assertSame( SessionManager::STATUS_COMPLETE_IN_PROGRESS, $first['status'], 'Outcome unknown: the claim is kept.' );
+		$orders = PaymentHandler::unpaid_orders( $session['id'] );
+		$this->assertCount( 1, $orders );
+		$intent_id = (string) $orders[0]->get_meta( StripePaymentAdapter::INTENT_META );
+		$this->assertStringStartsWith( 'pi_', $intent_id, 'The id was saved before the confirm.' );
+		$this->assertSame( 'succeeded', (string) WC_Stripe_API::retrieve( 'payment_intents/' . $intent_id )->status, 'Stripe did charge.' );
+
+		global $wpdb;
+		$wpdb->update( $wpdb->prefix . 'cucp_sessions', [ 'updated_at' => gmdate( 'Y-m-d H:i:s', time() - SessionManager::lock_timeout() - 5 ) ], [ 'session_id' => $session['id'] ] );
+		$data = $this->complete( $session['id'], $this->gpay( 'tok_mastercard' ) );
+
+		$this->assertSame( 'completed', $data['status'] );
+		$this->assertSame( $orders[0]->get_id(), (int) $data['order']['id'], 'The kept order is marked paid.' );
+		$this->assertSame( $intent_id, (string) wc_get_order( $orders[0]->get_id() )->get_meta( '_stripe_intent_id' ) );
+		$this->assertCount( 1, $this->intents_for( $session['id'] ), 'No second PaymentIntent.' );
+	}
+
+	public function test_a_payment_intent_left_unconfirmed_is_cancelled_before_a_new_attempt(): void {
+		$session = $this->create_ready_session();
+		// The confirm never reaches Stripe (network error before sending).
+		$block = static function ( $pre, $args, $url ) {
+			return str_ends_with( (string) wp_parse_url( (string) $url, PHP_URL_PATH ), '/confirm' ) ? new WP_Error( 'http_request_failed', 'Simulated network error.' ) : $pre;
+		};
+		add_filter( 'pre_http_request', $block, 5, 3 );
+		$first = $this->complete( $session['id'], $this->gpay( 'tok_visa' ) );
+		remove_filter( 'pre_http_request', $block, 5 );
+		$this->assertSame( SessionManager::STATUS_COMPLETE_IN_PROGRESS, $first['status'] );
+		$intent_id = (string) PaymentHandler::unpaid_orders( $session['id'] )[0]->get_meta( StripePaymentAdapter::INTENT_META );
+
+		global $wpdb;
+		$wpdb->update( $wpdb->prefix . 'cucp_sessions', [ 'updated_at' => gmdate( 'Y-m-d H:i:s', time() - SessionManager::lock_timeout() - 5 ) ], [ 'session_id' => $session['id'] ] );
+		$data = $this->complete( $session['id'], $this->gpay( 'tok_visa' ) );
+
+		$this->assertSame( 'completed', $data['status'] );
+		$this->assertSame( 'canceled', (string) WC_Stripe_API::retrieve( 'payment_intents/' . $intent_id )->status, 'The first PaymentIntent can no longer charge.' );
+		$succeeded = array_filter( $this->intents_for( $session['id'] ), static fn( $i ) => 'succeeded' === $i->status );
+		$this->assertCount( 1, $succeeded, 'One charge for the checkout.' );
 	}
 }

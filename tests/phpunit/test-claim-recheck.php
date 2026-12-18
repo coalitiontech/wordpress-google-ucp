@@ -153,11 +153,12 @@ class Test_Claim_Recheck extends Cucp_Test_Case {
 		$this->assertSame( 'ch_real_1', $order->get_meta( '_cucp_charged_after_release' ) );
 		$this->assertSame( SessionManager::STATUS_READY_FOR_COMPLETE, $this->row( $id )['status'] );
 
-		// The next attempt checks Stripe for that charge (List API from the cancelled order on).
+		// The next attempt checks Stripe for that charge (the cancelled order is passed on).
 		$this->adapter->during_charge = null;
 		$this->complete( $id );
 		$this->assertTrue( $this->adapter->params[1]['prior_attempt'] );
-		$this->assertGreaterThan( 0, $this->adapter->params[1]['lookup_since'] );
+		$this->assertSame( [ $order->get_id() ], array_map( static fn( $o ) => $o->get_id(), $this->adapter->params[1]['prior_orders'] ) );
+		$this->assertIsCallable( $this->adapter->params[1]['can_charge'] );
 	}
 
 	public function test_a_claim_lost_during_the_charge_leaves_the_order_unpaid(): void {
