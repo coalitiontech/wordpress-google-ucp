@@ -256,9 +256,10 @@ class RestApi {
 			return $session;
 		}
 
-		// A claim older than the lock timeout is stuck (crash or timeout mid-/complete): recover it.
+		// A claim older than the lock timeout is stuck (crash, timeout or unknown payment outcome):
+		// reconcile it with the payment gateway before anything else.
 		if ( SessionManager::STATUS_COMPLETE_IN_PROGRESS === $session['status']
-			&& 'too_recent' !== $this->session_manager->recover_stuck_session( $session_id ) ) {
+			&& ! in_array( $this->session_manager->recover_stuck_session( $session_id ), [ 'too_recent', 'unknown' ], true ) ) {
 			$session = $this->session_manager->get_session( $session_id );
 			if ( is_wp_error( $session ) ) {
 				return $session;
@@ -309,8 +310,19 @@ class RestApi {
 			return $completion_result;
 		}
 
+		// Unknown outcome (gateway timeout or outage): keep the claim; the session is reconciled with
+		// the gateway after the lock timeout (cron sweep or next /complete). The platform sees
+		// complete_in_progress and can follow it with GET.
+		if ( ! empty( $completion_result['is_payment_unknown'] ) ) {
+			$pending = $this->session_manager->get_session( $session_id );
+			return is_wp_error( $pending ) ? $pending : new \WP_REST_Response( Checkout::to_response( $pending ), 200 );
+		}
+
 		// Payment declined or failed: Google requires HTTP 200 + messages[] for payment errors.
 		if ( ! empty( $completion_result['is_payment_error'] ) ) {
+			if ( ! empty( $completion_result['advance_attempt'] ) ) {
+				$this->session_manager->advance_payment_attempt( $session_id );
+			}
 			$this->session_manager->release_completion_claim( $session_id, $previous_status );
 			return new \WP_REST_Response( $completion_result['payload'], 200 );
 		}

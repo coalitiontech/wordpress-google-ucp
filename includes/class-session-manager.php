@@ -31,9 +31,18 @@ class SessionManager {
 	public const SESSION_TTL_HOURS = 6;
 
 	/**
-	 * Default time (seconds) after which a /complete claim counts as stuck and may be recovered.
+	 * Default and minimum time (seconds) after which a /complete claim counts as stuck and may be
+	 * reconciled. Must exceed the Stripe request timeout (70 s, WooCommerce Stripe Gateway) plus
+	 * the Stripe Search indexing lag (about a minute), so an attempt that is still running or not
+	 * yet searchable is never taken for "not paid".
 	 */
-	public const DEFAULT_LOCK_TIMEOUT = 120;
+	public const DEFAULT_LOCK_TIMEOUT = 180;
+	public const MIN_LOCK_TIMEOUT     = 180;
+
+	/**
+	 * Statuses in which the platform may still change or cancel a session.
+	 */
+	public const OPEN_STATUSES = [ self::STATUS_INCOMPLETE, self::STATUS_REQUIRES_ESCALATION, self::STATUS_READY_FOR_COMPLETE ];
 
 	/**
 	 * Fixed ids for the single shipping method / group this store offers.
@@ -55,12 +64,91 @@ class SessionManager {
 	private Logger $logger;
 
 	/**
+	 * Settles an unknown payment outcome: callable( array $session ): array{outcome, order_id?}
+	 * (PaymentHandler::reconcile_session). Without one, only a paid order counts as paid.
+	 *
+	 * @var callable|null
+	 */
+	private $reconciler = null;
+
+	/**
 	 * Constructor.
 	 *
 	 * @param Logger $logger Logger.
 	 */
 	public function __construct( Logger $logger ) {
 		$this->logger = $logger;
+	}
+
+	/**
+	 * Set the payment reconciler used by recover_stuck_session().
+	 *
+	 * @param callable $reconciler callable( array $session ): array{outcome: string, order_id?: int}.
+	 */
+	public function set_reconciler( callable $reconciler ): void {
+		$this->reconciler = $reconciler;
+	}
+
+	/**
+	 * Encode a session payload for storage.
+	 *
+	 * @param array $session Internal session.
+	 * @return string
+	 */
+	public static function encode_payload( array $session ): string {
+		return (string) wp_json_encode( $session );
+	}
+
+	/**
+	 * Decode a stored session payload.
+	 *
+	 * @param string $stored Stored payload.
+	 * @return array|null
+	 */
+	public static function decode_payload( string $stored ): ?array {
+		$payload = json_decode( $stored, true );
+		return is_array( $payload ) ? $payload : null;
+	}
+
+	/**
+	 * Current stored status of a session ('' if not found).
+	 *
+	 * @param string $session_id Session UUID.
+	 * @return string
+	 */
+	private static function stored_status( string $session_id ): string {
+		global $wpdb;
+		$table = $wpdb->prefix . 'cucp_sessions';
+		return (string) $wpdb->get_var( $wpdb->prepare( "SELECT status FROM {$table} WHERE session_id = %s", $session_id ) ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+	}
+
+	/**
+	 * Write status and payload only if the stored status is still one of $expected, so a
+	 * concurrent /complete claim is never overwritten (check-then-write race).
+	 *
+	 * @param string   $session_id Session UUID.
+	 * @param string   $status     New status.
+	 * @param array    $session    Payload.
+	 * @param string[] $expected   Allowed current statuses.
+	 * @param int|null $order_id   WooCommerce order id to record.
+	 * @return bool True if the row now holds the write (also when nothing changed).
+	 */
+	private function guarded_write( string $session_id, string $status, array $session, array $expected, ?int $order_id = null ): bool {
+		global $wpdb;
+		$table  = $wpdb->prefix . 'cucp_sessions';
+		$set    = 'status = %s, payload = %s, updated_at = %s' . ( null !== $order_id ? ', wc_order_id = %d' : '' );
+		$values = [ $status, self::encode_payload( $session ), current_time( 'mysql', true ) ];
+		if ( null !== $order_id ) {
+			$values[] = $order_id;
+		}
+		$values[] = $session_id;
+		$in       = implode( ', ', array_fill( 0, count( $expected ), '%s' ) );
+		$updated  = $wpdb->query( $wpdb->prepare( "UPDATE {$table} SET {$set} WHERE session_id = %s AND status IN ({$in})", array_merge( $values, $expected ) ) ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare
+		if ( 1 === $updated ) {
+			return true;
+		}
+		// 0 rows: either nothing changed (same values) or the status moved on meanwhile.
+		return 0 === $updated && self::stored_status( $session_id ) === $status && in_array( $status, $expected, true );
 	}
 
 	/**
@@ -119,7 +207,7 @@ class SessionManager {
 			[
 				'session_id' => $session['id'],
 				'status'     => $session['status'],
-				'payload'    => wp_json_encode( $session ),
+				'payload'    => self::encode_payload( $session ),
 				'created_at' => $now_gmt,
 				'updated_at' => $now_gmt,
 				'expires_at' => gmdate( 'Y-m-d H:i:s', $expires_ts ),
@@ -158,7 +246,7 @@ class SessionManager {
 			return new \WP_Error( 'cucp_session_not_found', __( 'Checkout session not found.', 'coalition-google-ucp' ), [ 'status' => 404 ] );
 		}
 
-		$payload = json_decode( $row['payload'], true );
+		$payload = self::decode_payload( (string) $row['payload'] );
 		if ( ! is_array( $payload ) ) {
 			return new \WP_Error( 'cucp_corrupt_session', __( 'Corrupted session payload.', 'coalition-google-ucp' ), [ 'status' => 500 ] );
 		}
@@ -226,17 +314,12 @@ class SessionManager {
 			return $error;
 		}
 
-		$wpdb->update(
-			$wpdb->prefix . 'cucp_sessions',
-			[
-				'status'     => $session['status'],
-				'payload'    => wp_json_encode( $session ),
-				'updated_at' => current_time( 'mysql', true ),
-			],
-			[ 'session_id' => $session_id ],
-			[ '%s', '%s', '%s' ],
-			[ '%s' ]
-		);
+		$session['payment_attempt'] = $current['payment_attempt'] ?? 1;
+
+		// Only while the session is still open: a /complete that claimed it meanwhile wins.
+		if ( ! $this->guarded_write( $session_id, $session['status'], $session, self::OPEN_STATUSES ) ) {
+			return new \WP_Error( 'cucp_session_closed', __( 'Session is being completed or is closed and cannot be modified.', 'coalition-google-ucp' ), [ 'status' => 409 ] );
+		}
 
 		$this->logger->info( 'Checkout session updated', [ 'session_id' => $session_id, 'status' => $session['status'] ] );
 		return $session;
@@ -387,14 +470,35 @@ class SessionManager {
 
 	/**
 	 * Seconds after which a complete_in_progress claim is treated as stuck (setting
-	 * complete_lock_timeout, default 120, limited to 30..3600).
+	 * complete_lock_timeout, default 180, limited to 180..3600).
 	 *
 	 * @return int
 	 */
 	public static function lock_timeout(): int {
 		$settings = Options::all();
 		$seconds  = (int) ( $settings['complete_lock_timeout'] ?? self::DEFAULT_LOCK_TIMEOUT );
-		return max( 30, min( 3600, $seconds ) );
+		return max( self::MIN_LOCK_TIMEOUT, min( 3600, $seconds ) );
+	}
+
+	/**
+	 * Advance the payment attempt number of a claimed session, after the gateway confirmed that
+	 * the current attempt charged nothing (the next charge may then use a new gateway idempotency
+	 * key). Only while the session is still claimed.
+	 *
+	 * @param string $session_id Session UUID.
+	 * @return int The new attempt number (0 if the session is not claimed).
+	 */
+	public function advance_payment_attempt( string $session_id ): int {
+		global $wpdb;
+		$table = $wpdb->prefix . 'cucp_sessions';
+		$row   = $wpdb->get_row( $wpdb->prepare( "SELECT payload FROM {$table} WHERE session_id = %s AND status = %s", $session_id, self::STATUS_COMPLETE_IN_PROGRESS ), ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		$data  = is_array( $row ) ? self::decode_payload( (string) $row['payload'] ) : null;
+		if ( ! is_array( $data ) ) {
+			return 0;
+		}
+		$data['payment_attempt'] = max( 1, (int) ( $data['payment_attempt'] ?? 1 ) ) + 1;
+		$wpdb->query( $wpdb->prepare( "UPDATE {$table} SET payload = %s WHERE session_id = %s AND status = %s", self::encode_payload( $data ), $session_id, self::STATUS_COMPLETE_IN_PROGRESS ) ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		return (int) $data['payment_attempt'];
 	}
 
 	/**
@@ -417,15 +521,20 @@ class SessionManager {
 	}
 
 	/**
-	 * Recover a session left in complete_in_progress (e.g. after a PHP fatal error or timeout).
+	 * Recover a session left in complete_in_progress (crash, timeout, or an unknown payment
+	 * outcome). The payment is reconciled before anything is released:
+	 * - paid (a paid order, or a succeeded PaymentIntent in Stripe): the session is completed;
+	 * - not paid (confirmed): the attempt number advances and the session goes back to
+	 *   ready_for_complete, so the buyer can retry;
+	 * - unknown (Stripe cannot be checked, or a payment is still processing): it stays locked
+	 *   and is tried again later (cron sweep, next /complete, admin).
 	 *
-	 * If a paid order exists for the session, the session is marked completed (the payment went
-	 * through). Otherwise the claim is released to ready_for_complete so the buyer can retry; the
-	 * Stripe idempotency key (session + token) stops a retry with the same token from charging twice.
+	 * The caller first re-claims the stuck row atomically (fresh updated_at), so only one process
+	 * reconciles a session at a time.
 	 *
 	 * @param string $session_id Session UUID.
 	 * @param bool   $force      Ignore the lock timeout (admin action).
-	 * @return string 'completed', 'released', 'too_recent' or 'not_stuck'.
+	 * @return string 'completed', 'released', 'unknown', 'too_recent' or 'not_stuck'.
 	 */
 	public function recover_stuck_session( string $session_id, bool $force = false ): string {
 		global $wpdb;
@@ -441,14 +550,43 @@ class SessionManager {
 			return 'too_recent';
 		}
 
-		$paid = self::find_paid_order( $session_id );
-		if ( $paid ) {
-			$this->mark_completed( $session_id, $paid->get_id() );
-			$this->logger->warning( 'Stuck /complete recovered: paid order found, session completed', [ 'session_id' => $session_id ] );
-			return 'completed';
+		// Re-claim: only the caller that still sees the same stuck row reconciles it.
+		$now     = current_time( 'mysql', true );
+		$now     = $now === (string) $row['updated_at'] ? gmdate( 'Y-m-d H:i:s', time() + 1 ) : $now;
+		$claimed = $wpdb->query(
+			$wpdb->prepare(
+				"UPDATE {$table_name} SET updated_at = %s WHERE session_id = %s AND status = %s AND updated_at = %s", // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+				$now,
+				$session_id,
+				self::STATUS_COMPLETE_IN_PROGRESS,
+				(string) $row['updated_at']
+			)
+		);
+		if ( 1 !== $claimed ) {
+			return 'not_stuck';
 		}
 
-		// Conditional: only the caller that still sees the same stuck row releases it.
+		$session = $this->get_session( $session_id );
+		if ( is_wp_error( $session ) ) {
+			return 'not_stuck';
+		}
+		if ( $this->reconciler ) {
+			$result = (array) call_user_func( $this->reconciler, $session );
+		} else {
+			$paid   = self::find_paid_order( $session_id );
+			$result = $paid ? [ 'outcome' => 'paid', 'order_id' => $paid->get_id() ] : [ 'outcome' => 'not_paid' ];
+		}
+
+		if ( 'paid' === ( $result['outcome'] ?? '' ) && ! empty( $result['order_id'] ) ) {
+			$this->mark_completed( $session_id, (int) $result['order_id'] );
+			$this->logger->warning( 'Stuck /complete recovered: payment confirmed, session completed', [ 'session_id' => $session_id ] );
+			return 'completed';
+		}
+		if ( 'not_paid' !== ( $result['outcome'] ?? '' ) ) {
+			return 'unknown';
+		}
+
+		$this->advance_payment_attempt( $session_id );
 		$updated = $wpdb->query(
 			$wpdb->prepare(
 				"UPDATE {$table_name} SET status = %s, updated_at = %s WHERE session_id = %s AND status = %s AND updated_at = %s", // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
@@ -456,13 +594,13 @@ class SessionManager {
 				current_time( 'mysql', true ),
 				$session_id,
 				self::STATUS_COMPLETE_IN_PROGRESS,
-				(string) $row['updated_at']
+				$now
 			)
 		);
 		if ( 1 !== $updated ) {
 			return 'not_stuck';
 		}
-		$this->logger->warning( 'Stuck /complete released; no paid order found', [ 'session_id' => $session_id, 'forced' => $force ] );
+		$this->logger->warning( 'Stuck /complete released; no payment taken (confirmed)', [ 'session_id' => $session_id, 'forced' => $force ] );
 		return 'released';
 	}
 
@@ -499,20 +637,12 @@ class SessionManager {
 		$session['status']   = self::STATUS_COMPLETED;
 		$session['order_id'] = $order_id;
 
-		$updated = $wpdb->update(
-			$wpdb->prefix . 'cucp_sessions',
-			[
-				'status'      => self::STATUS_COMPLETED,
-				'wc_order_id' => $order_id,
-				'payload'     => wp_json_encode( $session ),
-				'updated_at'  => current_time( 'mysql', true ),
-			],
-			[ 'session_id' => $session_id ],
-			[ '%s', '%d', '%s', '%s' ],
-			[ '%s' ]
-		);
-
-		return false !== $updated;
+		// Only the claim holder completes: a session that is not complete_in_progress is left as is.
+		$done = $this->guarded_write( $session_id, self::STATUS_COMPLETED, $session, [ self::STATUS_COMPLETE_IN_PROGRESS ], $order_id );
+		if ( ! $done ) {
+			$this->logger->error( 'Session not marked completed: it is no longer complete_in_progress', [ 'session_id' => $session_id, 'order_id' => $order_id ] );
+		}
+		return $done;
 	}
 
 	/**
@@ -535,18 +665,12 @@ class SessionManager {
 
 		do_action( 'cucp_session_cancelled', $session_id, $session );
 
+		// Only from an open (or already canceled) status: a /complete that claimed the session
+		// meanwhile wins, so a paid session is never labelled canceled.
 		$session['status'] = self::STATUS_CANCELED;
-		$wpdb->update(
-			$wpdb->prefix . 'cucp_sessions',
-			[
-				'status'     => self::STATUS_CANCELED,
-				'payload'    => wp_json_encode( $session ),
-				'updated_at' => current_time( 'mysql', true ),
-			],
-			[ 'session_id' => $session_id ],
-			[ '%s', '%s', '%s' ],
-			[ '%s' ]
-		);
+		if ( ! $this->guarded_write( $session_id, self::STATUS_CANCELED, $session, array_merge( self::OPEN_STATUSES, [ self::STATUS_CANCELED ] ) ) ) {
+			return new \WP_Error( 'cucp_cannot_cancel', __( 'Completed sessions cannot be canceled.', 'coalition-google-ucp' ), [ 'status' => 409 ] );
+		}
 
 		$this->logger->info( 'Checkout session canceled', [ 'session_id' => $session_id ] );
 		return $session;
@@ -803,17 +927,7 @@ class SessionManager {
 			'path'    => '$.totals',
 			'content' => __( 'Prices or availability changed. Review the updated total before completing.', 'coalition-google-ucp' ),
 		];
-		$wpdb->update(
-			$wpdb->prefix . 'cucp_sessions',
-			[
-				'status'     => $fresh['status'],
-				'payload'    => wp_json_encode( $fresh ),
-				'updated_at' => current_time( 'mysql', true ),
-			],
-			[ 'session_id' => $session['id'] ],
-			[ '%s', '%s', '%s' ],
-			[ '%s' ]
-		);
+		$this->guarded_write( (string) $session['id'], (string) $fresh['status'], $fresh, [ self::STATUS_READY_FOR_COMPLETE ] );
 		$this->logger->info( 'Checkout changed at /complete; not charged', [ 'session_id' => $session['id'] ] );
 
 		$fresh['changed'] = true;

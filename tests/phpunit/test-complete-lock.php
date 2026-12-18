@@ -83,8 +83,10 @@ class Test_Complete_Lock extends Cucp_Test_Case {
 
 	public function test_lock_timeout_setting_is_clamped(): void {
 		$this->assertSame( SessionManager::DEFAULT_LOCK_TIMEOUT, SessionManager::lock_timeout() );
+		$this->assertSame( 180, SessionManager::DEFAULT_LOCK_TIMEOUT );
 		$this->set_settings( [ 'complete_lock_timeout' => 5 ] );
-		$this->assertSame( 30, SessionManager::lock_timeout() );
+		$this->assertSame( SessionManager::MIN_LOCK_TIMEOUT, SessionManager::lock_timeout(), 'Never below the Stripe timeout (70 s) plus search lag.' );
+		$this->assertGreaterThanOrEqual( 180, SessionManager::MIN_LOCK_TIMEOUT );
 		$this->set_settings( [ 'complete_lock_timeout' => 99999 ] );
 		$this->assertSame( 3600, SessionManager::lock_timeout() );
 	}

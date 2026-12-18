@@ -96,7 +96,7 @@ final class Idempotency {
 		}
 
 		$response = is_wp_error( $result ) ? rest_convert_error_to_response( $result ) : rest_ensure_response( $result );
-		if ( $response->get_status() >= 500 ) {
+		if ( ! self::should_store( $response ) ) {
 			$wpdb->delete( $table, [ 'lookup' => $lookup ] ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery
 			return $result;
 		}
@@ -109,6 +109,22 @@ final class Idempotency {
 			[ 'lookup' => $lookup ]
 		);
 		return $result;
+	}
+
+	/**
+	 * Whether a result is final and may be replayed. Not stored (a retry runs again): server
+	 * errors, and a checkout still complete_in_progress (its payment outcome is being reconciled;
+	 * a retry must see the final state).
+	 *
+	 * @param \WP_REST_Response $response Response.
+	 * @return bool
+	 */
+	private static function should_store( \WP_REST_Response $response ): bool {
+		$data = $response->get_data();
+		if ( is_array( $data ) && SessionManager::STATUS_COMPLETE_IN_PROGRESS === ( $data['status'] ?? '' ) ) {
+			return false;
+		}
+		return $response->get_status() < 500;
 	}
 
 	/**

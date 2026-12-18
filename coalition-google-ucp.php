@@ -154,6 +154,7 @@ final class Plugin {
 		$this->discovery       = new Discovery( $this->auth );
 		$this->session_manager = new SessionManager( $this->logger );
 		$this->payment_handler = new PaymentHandler( $this->logger );
+		$this->session_manager->set_reconciler( [ $this->payment_handler, 'reconcile_session' ] );
 		$this->rest_api        = new RestApi( $this->session_manager, $this->payment_handler, $this->auth, $this->logger );
 		$this->order_webhooks  = new OrderWebhooks( $this->logger, $this->auth );
 		$this->feed            = new SupplementaryFeed( $this->logger );

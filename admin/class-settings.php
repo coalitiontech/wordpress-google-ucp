@@ -26,6 +26,7 @@ use Coalition\GoogleUCP\Plugin;
 use Coalition\GoogleUCP\ProductIds;
 use Coalition\GoogleUCP\Retention;
 use Coalition\GoogleUCP\Secrets;
+use Coalition\GoogleUCP\SessionManager;
 use Coalition\GoogleUCP\StripePaymentAdapter;
 use Coalition\GoogleUCP\SupplementaryFeed;
 
@@ -239,9 +240,9 @@ class Settings {
 				'complete_lock_timeout' => [
 					'label' => __( 'Complete lock timeout (seconds)', 'coalition-google-ucp' ),
 					'type'  => 'number',
-					'min'   => 30,
+					'min'   => SessionManager::MIN_LOCK_TIMEOUT,
 					'max'   => 3600,
-					'help'  => __( 'While a payment runs, the session is locked so it cannot be charged twice. If the request crashes, the lock is recovered after this time (default 120). Stuck sessions can also be released on the Tools tab.', 'coalition-google-ucp' ),
+					'help'  => __( 'While a payment runs, the session is locked so it cannot be charged twice. If the request crashes or the payment outcome is unknown (gateway timeout), the payment is checked with Stripe after this time: paid sessions are completed, unpaid ones released for a retry. Minimum and default 180 s (longer than Stripe\'s 70 s request timeout plus its search delay).', 'coalition-google-ucp' ),
 				],
 				'privacy_policy_url'    => [
 					'label' => __( 'Privacy policy URL', 'coalition-google-ucp' ),

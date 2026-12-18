@@ -249,6 +249,19 @@ Google MVP steps 1–12 and the local part of step 13 are done on `feat/google-m
 
 ## 10. Change log
 
+### 2026-12-18: review findings 1, 2, 4: unknown payment outcomes, lock floor, status guards (branch `feat/google-mvp`)
+
+- Unknown outcome: a Stripe exception or timeout (the WooCommerce Stripe Gateway uses a 70 s timeout), an `api_error`, `idempotency_key_in_use`, or a `processing` / `requires_capture` PaymentIntent no longer counts as failed. The order stays pending (`_cucp_payment_unknown`, order note), the session stays `complete_in_progress`, and the response is the checkout in `complete_in_progress`, which is not stored under an Idempotency-Key.
+- Reconciliation (`PaymentHandler::reconcile_session`, called by `SessionManager::recover_stuck_session` after the lock timeout):
+  - The stuck row is re-claimed atomically first, so only one process reconciles it.
+  - Then: a paid order, or a succeeded PaymentIntent with metadata `cucp_session_id` (Stripe Search), completes the session on the kept order with no new charge.
+  - Confirmed none: the unpaid orders are cancelled, the attempt advances, and the session goes back to `ready_for_complete`.
+  - Lookup failed or still processing: the session stays locked (outcome `unknown`).
+- Stripe idempotency key: `cucp-<session>-a<attempt>-<hash of amount and currency>`, so it no longer depends on the token. The attempt advances only after Stripe confirmed nothing was charged: a `card_error` decline, `requires_action`, `invalid_request_error` / `idempotency_error`, or reconciliation finding no payment.
+- Lock timeout: minimum and default 180 s (was 30 s and 120 s), above Stripe's 70 s request timeout plus the Search lag.
+- Status guards: update, cancel, `mark_completed` and the `/complete` revalidation write with `WHERE status IN (...)`. A PUT or cancel that loses the race to a `/complete` claim gets 409 and changes nothing.
+- Tests: tests/phpunit/test-payment-outcomes.php (11: simulated Stripe timeout, api_error/processing, reconciliation paid / not paid / unknown, double recovery, PUT and cancel races, mark_completed guard, idempotent replay). Updated: test-stripe-payments (key per attempt), test-complete-lock and test-settings (180 s floor). A mutation check (guards removed) makes both race tests fail.
+
 ### 2026-12-18: Merchant Center checklist on the Overview tab (branch `feat/google-mvp`)
 
 - Per https://developers.google.com/merchant/ucp/guides/overview/merchant-center ("Merchant Center settings": "You must define your return policies in Merchant Center"; "You must set your customer support information in Merchant Center") and the integration guide: manual checklist with return policy (https://support.google.com/merchants/answer/14011730), customer support (https://support.google.com/merchants/answer/13661344), account in good standing with free-listing approvals, Standard + Performance and insights roles, supplementary feed added, UCP Program Addendum agreed.

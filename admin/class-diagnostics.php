@@ -65,11 +65,12 @@ class Diagnostics {
 			$manager    = Plugin::instance()->session_manager;
 			$outcome    = $manager ? $manager->recover_stuck_session( $session_id, true ) : 'not_stuck';
 			$messages   = [
-				'completed' => __( 'A paid order exists for this session, so it was marked completed.', 'coalition-google-ucp' ),
-				'released'  => __( 'Session released. No paid order was found; the buyer can complete it again. Check Stripe for a payment with metadata cucp_session_id before refunding anything.', 'coalition-google-ucp' ),
+				'completed' => __( 'The payment was confirmed (paid order, or a succeeded payment in Stripe), so the session was marked completed.', 'coalition-google-ucp' ),
+				'released'  => __( 'Session released: Stripe confirmed that no payment was taken. The buyer can complete it again.', 'coalition-google-ucp' ),
+				'unknown'   => __( 'Not released: the payment could not be confirmed with Stripe (unreachable, or a payment is still processing). Try again later; nothing was changed.', 'coalition-google-ucp' ),
 				'not_stuck' => __( 'This session is no longer in progress.', 'coalition-google-ucp' ),
 			];
-			add_settings_error( 'cucp_messages', 'cucp_release_session', $messages[ $outcome ] ?? $messages['not_stuck'], 'not_stuck' === $outcome ? 'warning' : 'updated' );
+			add_settings_error( 'cucp_messages', 'cucp_release_session', $messages[ $outcome ] ?? $messages['not_stuck'], in_array( $outcome, [ 'not_stuck', 'unknown' ], true ) ? 'warning' : 'updated' );
 		}
 
 		// Flush Rewrite Rules Action.
@@ -310,7 +311,7 @@ class Diagnostics {
 			return;
 		}
 		/* translators: %d: lock timeout in seconds. */
-		echo '<p class="description">' . esc_html( sprintf( __( 'A /complete request locks its session while the payment runs. Locks older than %d seconds are recovered automatically on the next /complete. Release checks for a paid order first: if one exists the session is marked completed, otherwise it goes back to ready_for_complete.', 'coalition-google-ucp' ), SessionManager::lock_timeout() ) ) . '</p>';
+		echo '<p class="description">' . esc_html( sprintf( __( 'A /complete request locks its session while the payment runs. Locks older than %d seconds are checked with Stripe automatically. Release does the same check now: a confirmed payment completes the session, a confirmed non-payment returns it to ready_for_complete, and an unconfirmed outcome leaves it locked.', 'coalition-google-ucp' ), SessionManager::lock_timeout() ) ) . '</p>';
 		?>
 		<table class="widefat striped" style="max-width: 900px;">
 			<thead>

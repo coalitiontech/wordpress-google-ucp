@@ -54,7 +54,7 @@ final class Options {
 		],
 		'cucp_checkout' => [
 			'session_ttl_hours'     => 24,
-			'complete_lock_timeout' => 120,
+			'complete_lock_timeout' => 180,
 			'privacy_policy_url'    => '',
 			'terms_of_service_url'  => '',
 			'allowed_countries'     => [],

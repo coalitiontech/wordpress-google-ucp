@@ -97,7 +97,7 @@ class Test_Stripe_Payments extends Cucp_Test_Case {
 		$this->assertSame( 'tok_ok', $request['payment_method_data']['card']['token'] );
 		$this->assertSame( $session['id'], $request['metadata']['cucp_session_id'] );
 		$this->assertArrayNotHasKey( 'receipt_email', $request );
-		$this->assertStringStartsWith( 'cucp-' . $session['id'] . '-', $key );
+		$this->assertStringStartsWith( 'cucp-' . $session['id'] . '-a1-', $key );
 	}
 
 	public function test_card_decline_is_recoverable_deletes_the_unpaid_order_and_logs_it(): void {
@@ -123,16 +123,24 @@ class Test_Stripe_Payments extends Cucp_Test_Case {
 		$this->assertSame( 2500, $logged[0][2]['amount_minor'] );
 	}
 
-	public function test_retry_with_the_same_token_reuses_the_idempotency_key(): void {
+	public function test_idempotency_key_follows_session_and_attempt_not_the_token(): void {
 		$session = $this->create_ready_session();
-		WC_Stripe_API::$next = (object) [ 'error' => (object) [ 'type' => 'api_error', 'code' => 'rate_limit', 'message' => 'x' ] ];
-		$this->complete( $session['id'], $this->gpay_token( 'tok_same' ) );
+		// Rate limit: Stripe did not run the request, so the attempt (and the key) stays.
+		WC_Stripe_API::$next = (object) [ 'error' => (object) [ 'type' => 'rate_limit_error', 'code' => 'rate_limit', 'message' => 'x' ] ];
 		$this->complete( $session['id'], $this->gpay_token( 'tok_same' ) );
 		$this->complete( $session['id'], $this->gpay_token( 'tok_other' ) );
+		// Decline: confirmed no charge, so the next attempt gets a new key.
+		WC_Stripe_API::$next = (object) [ 'error' => (object) [ 'type' => 'card_error', 'code' => 'card_declined', 'decline_code' => 'generic_decline', 'message' => 'x' ] ];
+		$this->complete( $session['id'], $this->gpay_token( 'tok_third' ) );
+		WC_Stripe_API::$next = null;
+		$this->assertSame( 'completed', $this->complete( $session['id'], $this->gpay_token( 'tok_fourth' ) )['status'] );
 
-		$this->assertCount( 3, WC_Stripe_API::$calls );
-		$this->assertSame( WC_Stripe_API::$calls[0][2], WC_Stripe_API::$calls[1][2] );
-		$this->assertNotSame( WC_Stripe_API::$calls[0][2], WC_Stripe_API::$calls[2][2] );
+		$keys = array_column( WC_Stripe_API::$calls, 2 );
+		$this->assertCount( 4, $keys );
+		$this->assertSame( $keys[0], $keys[1], 'A new token does not change the key within an attempt.' );
+		$this->assertSame( $keys[0], $keys[2] );
+		$this->assertStringContainsString( '-a1-', $keys[0] );
+		$this->assertStringContainsString( '-a2-', $keys[3], 'The attempt advances only after the decline.' );
 	}
 
 	public function test_technical_failures_are_payment_failed(): void {
@@ -142,10 +150,9 @@ class Test_Stripe_Payments extends Cucp_Test_Case {
 		WC_Stripe_API::$next = (object) [ 'error' => (object) [ 'type' => 'invalid_request_error', 'code' => 'api_key_expired', 'message' => 'Expired API key' ] ];
 		$this->assertSame( 'payment_failed', $this->complete( $session['id'], $this->gpay_token( 'tok_a' ) )['messages'][0]['code'], 'Invalid key is not a decline.' );
 
-		WC_Stripe_API::$next  = null;
-		WC_Stripe_API::$throw = true;
-		$this->assertSame( 'payment_failed', $this->complete( $session['id'], $this->gpay_token( 'tok_b' ) )['messages'][0]['code'], 'Network exception.' );
-		WC_Stripe_API::$throw = false;
+		WC_Stripe_API::$next = (object) [ 'error' => (object) [ 'type' => 'authentication_error', 'code' => 'invalid_api_key', 'message' => 'x' ] ];
+		$this->assertSame( 'payment_failed', $this->complete( $session['id'], $this->gpay_token( 'tok_b' ) )['messages'][0]['code'], 'Bad keys are not a decline.' );
+		WC_Stripe_API::$next = null;
 
 		$calls = count( WC_Stripe_API::$calls );
 		$this->assertSame( 'payment_failed', $this->complete( $session['id'], 'garbage' )['messages'][0]['code'], 'Unreadable credential.' );

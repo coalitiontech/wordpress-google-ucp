@@ -170,7 +170,7 @@ class Test_Settings extends Cucp_Test_Case {
 		);
 		$checkout = get_option( 'cucp_checkout' );
 		$this->assertSame( 72, $checkout['session_ttl_hours'] );
-		$this->assertSame( 30, $checkout['complete_lock_timeout'] );
+		$this->assertSame( 180, $checkout['complete_lock_timeout'] );
 		$this->assertSame( '', $checkout['privacy_policy_url'] );
 		$this->assertSame( 'https://example.org/terms', $checkout['terms_of_service_url'] );
 		$this->assertArrayNotHasKey( 'injected', $checkout );

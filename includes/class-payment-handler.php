@@ -35,8 +35,13 @@ interface PaymentAdapterInterface {
 	 * @param float     $amount      Total amount to charge.
 	 * @param string    $currency    ISO 4217 currency code.
 	 * @param \WC_Order $order       WooCommerce order object.
-	 * @param array     $extra_params Extra session parameters (billing address, email, etc.).
-	 * @return array Result array with [ 'success' => bool, 'transaction_id' => string, 'error_code' => string, 'error_message' => string, 'is_decline' => bool ].
+	 * @param array     $extra_params Extra session parameters (billing address, email, session_id,
+	 *                                attempt, prior_attempt).
+	 * @return array Result array with [ 'success' => bool, 'transaction_id' => string, 'error_code' => string,
+	 *               'error_message' => string, 'is_decline' => bool ]. Optional: 'unknown' => true when
+	 *               the gateway may or may not have charged (timeout, outage): the order is kept and the
+	 *               outcome is reconciled later; 'advance_attempt' => true when the gateway confirmed
+	 *               that nothing was charged (the next attempt may use a new gateway idempotency key).
 	 */
 	public function charge( string $token, float $amount, string $currency, \WC_Order $order, array $extra_params = [] ): array;
 }
@@ -118,30 +123,55 @@ class StripePaymentAdapter implements PaymentAdapterInterface {
 	}
 
 	/**
-	 * Find a PaymentIntent that already succeeded for this session (metadata cucp_session_id).
+	 * What Stripe knows about payments for a session (PaymentIntents with metadata
+	 * cucp_session_id), used before every charge and to reconcile an unknown outcome.
 	 *
 	 * Uses the Stripe Search API. Search results can lag up to about a minute behind; the
-	 * /complete lock timeout (120 s default) is longer, so an interrupted attempt is visible
-	 * by the time its session can be retried.
+	 * /complete lock timeout (at least 180 s) is longer than the Stripe request timeout (70 s)
+	 * plus that lag, so an interrupted attempt is visible by the time it is reconciled.
 	 * https://docs.stripe.com/search#data-freshness
 	 *
 	 * @param string $session_id Session UUID.
-	 * @return object|null|false The PaymentIntent, null if none, false if the lookup failed.
+	 * @return array{state: string, intent?: object} state: succeeded (intent set), processing,
+	 *               none, or lookup_failed.
 	 */
-	private static function find_succeeded_intent( string $session_id ) {
+	public static function lookup_session_payment( string $session_id ): array {
 		if ( ! class_exists( '\WC_Stripe_API' ) || ! preg_match( '/^[A-Za-z0-9-]+$/', $session_id ) ) {
-			return false;
+			return [ 'state' => 'lookup_failed' ];
 		}
-		$query = "metadata['cucp_session_id']:'" . $session_id . "' AND status:'succeeded'";
+		$query = "metadata['cucp_session_id']:'" . $session_id . "'";
 		try {
-			$result = \WC_Stripe_API::retrieve( 'payment_intents/search?limit=1&query=' . rawurlencode( $query ) );
+			$result = \WC_Stripe_API::retrieve( 'payment_intents/search?limit=20&query=' . rawurlencode( $query ) );
 		} catch ( \Exception $e ) {
-			return false;
+			return [ 'state' => 'lookup_failed' ];
 		}
 		if ( ! is_object( $result ) || ! empty( $result->error ) || ! isset( $result->data ) || ! is_array( $result->data ) ) {
-			return false;
+			return [ 'state' => 'lookup_failed' ];
 		}
-		return $result->data[0] ?? null;
+		$processing = false;
+		foreach ( $result->data as $intent ) {
+			$status = is_object( $intent ) ? (string) ( $intent->status ?? '' ) : '';
+			if ( 'succeeded' === $status ) {
+				return [
+					'state'  => 'succeeded',
+					'intent' => $intent,
+				];
+			}
+			// Still being processed (or authorized, not captured): the money may yet move.
+			$processing = $processing || in_array( $status, [ 'processing', 'requires_capture' ], true );
+		}
+		return [ 'state' => $processing ? 'processing' : 'none' ];
+	}
+
+	/**
+	 * Success result for a PaymentIntent found by reconciliation (no new charge).
+	 *
+	 * @param object $intent   Stripe PaymentIntent that succeeded.
+	 * @param string $currency ISO currency.
+	 * @return array
+	 */
+	public static function linked_result( object $intent, string $currency ): array {
+		return self::success( $intent, $currency, true );
 	}
 
 	/**
@@ -187,14 +217,19 @@ class StripePaymentAdapter implements PaymentAdapterInterface {
 		}
 
 		$session_id = (string) ( $extra_params['session_id'] ?? '' );
+		$attempt    = max( 1, (int) ( $extra_params['attempt'] ?? 1 ) );
 
 		// Never charge a session twice: if an earlier attempt already took the money (e.g. it
 		// crashed before the order was marked paid), link that PaymentIntent instead.
-		$existing = self::find_succeeded_intent( $session_id );
-		if ( is_object( $existing ) ) {
-			return self::success( $existing, $currency, true );
+		$existing = self::lookup_session_payment( $session_id );
+		if ( 'succeeded' === $existing['state'] && isset( $existing['intent'] ) ) {
+			return self::success( $existing['intent'], $currency, true );
 		}
-		if ( false === $existing && ! empty( $extra_params['prior_attempt'] ) ) {
+		if ( 'processing' === $existing['state'] ) {
+			// An earlier payment is still being processed: its outcome decides, not a new charge.
+			return self::failure( 'intent_processing', __( 'An earlier payment is still being processed.', 'coalition-google-ucp' ), false, true );
+		}
+		if ( 'lookup_failed' === $existing['state'] && ! empty( $extra_params['prior_attempt'] ) ) {
 			// An earlier attempt is unresolved and Stripe cannot be checked: do not risk a second charge.
 			return self::failure( 'intent_lookup_failed', __( 'Could not check for an earlier payment.', 'coalition-google-ucp' ), false );
 		}
@@ -222,31 +257,51 @@ class StripePaymentAdapter implements PaymentAdapterInterface {
 		}
 		// No receipt_email: Stripe would send its own receipt on top of the WooCommerce emails.
 
-		// Same session + token + amount = same Stripe request: a retry after a crash cannot charge
-		// twice. A changed amount gets a new key (Stripe rejects a reused key with other parameters).
-		$idempotency_key = 'cucp-' . $session_id . '-' . substr( hash( 'sha256', $card_token . '|' . $request['amount'] . '|' . $request['currency'] ), 0, 24 );
+		// Same session + attempt + amount = same Stripe request, whatever the token: a retry with a
+		// new Google Pay token cannot create a second PaymentIntent while the attempt's outcome is
+		// open. The attempt only advances after Stripe confirmed that nothing was charged (decline,
+		// invalid request, or reconciliation finding no payment). A changed amount gets a new key
+		// (Stripe rejects a reused key with other parameters).
+		// https://docs.stripe.com/api/idempotent_requests
+		$idempotency_key = 'cucp-' . $session_id . '-a' . $attempt . '-' . substr( hash( 'sha256', $request['amount'] . '|' . $request['currency'] ), 0, 16 );
 		$set_key         = static fn() => $idempotency_key;
 		add_filter( 'wc_stripe_idempotency_key', $set_key, 99 );
 
 		try {
 			$response = \WC_Stripe_API::request( $request, 'payment_intents' );
 		} catch ( \Exception $e ) {
-			return self::failure( 'gateway_exception', __( 'Payment could not be completed.', 'coalition-google-ucp' ), false );
+			// Timeout or network error: the request may have reached Stripe and charged. Unknown.
+			return self::failure( 'gateway_exception', __( 'Payment outcome unknown.', 'coalition-google-ucp' ), false, true );
 		} finally {
 			remove_filter( 'wc_stripe_idempotency_key', $set_key, 99 );
+		}
+
+		if ( ! is_object( $response ) ) {
+			return self::failure( 'gateway_bad_response', __( 'Payment outcome unknown.', 'coalition-google-ucp' ), false, true );
 		}
 
 		if ( ! empty( $response->error ) ) {
 			$type = (string) ( $response->error->type ?? '' );
 			$code = (string) ( $response->error->decline_code ?? $response->error->code ?? ( '' !== $type ? $type : 'stripe_error' ) );
-			// Only card_error is a decision about the card (decline, 3DS required, fraud). Invalid keys,
-			// bad requests, rate limits and Stripe outages are technical failures.
-			return self::failure( $code, (string) ( $response->error->message ?? '' ), 'card_error' === $type );
+			// api_error (Stripe-side failure) and a key still in use by another request: Stripe may
+			// have charged or may still charge. Unknown.
+			if ( 'api_error' === $type || 'idempotency_key_in_use' === (string) ( $response->error->code ?? '' ) ) {
+				return self::failure( $code, (string) ( $response->error->message ?? '' ), false, true );
+			}
+			// card_error is a decision about the card (decline, 3DS required, fraud). An invalid
+			// request (including idempotency_error) was refused by Stripe without charging. Invalid
+			// keys and rate limits are technical failures that Stripe never executed.
+			$no_charge = in_array( $type, [ 'invalid_request_error', 'idempotency_error' ], true );
+			return self::failure( $code, (string) ( $response->error->message ?? '' ), 'card_error' === $type, false, $no_charge );
 		}
 
-		if ( empty( $response->id ) || 'succeeded' !== ( $response->status ?? '' ) ) {
-			// requires_action etc.: not completable server-to-server.
-			return self::failure( 'payment_intent_' . ( $response->status ?? 'unknown' ), '', true );
+		$status = (string) ( $response->status ?? '' );
+		if ( in_array( $status, [ 'processing', 'requires_capture' ], true ) || ( empty( $response->id ) && '' === $status ) ) {
+			return self::failure( 'payment_intent_' . ( '' !== $status ? $status : 'unknown' ), '', false, true );
+		}
+		if ( empty( $response->id ) || 'succeeded' !== $status ) {
+			// requires_action, requires_payment_method, canceled: not completable server-to-server.
+			return self::failure( 'payment_intent_' . $status, '', true );
 		}
 
 		return self::success( $response, $currency, false );
@@ -258,15 +313,19 @@ class StripePaymentAdapter implements PaymentAdapterInterface {
 	 * @param string $code       Error code (logged; never sent to the agent).
 	 * @param string $message    Gateway message (logged only).
 	 * @param bool   $is_decline Recoverable decline (true) or technical failure (false).
+	 * @param bool   $unknown    Stripe may have charged (timeout, outage): reconcile, do not retry.
+	 * @param bool   $no_charge  Stripe confirmed it charged nothing (besides declines).
 	 * @return array
 	 */
-	private static function failure( string $code, string $message, bool $is_decline ): array {
+	private static function failure( string $code, string $message, bool $is_decline, bool $unknown = false, bool $no_charge = false ): array {
 		return [
-			'success'        => false,
-			'transaction_id' => '',
-			'error_code'     => $code,
-			'error_message'  => $message,
-			'is_decline'     => $is_decline,
+			'success'         => false,
+			'transaction_id'  => '',
+			'error_code'      => $code,
+			'error_message'   => $message,
+			'is_decline'      => $is_decline,
+			'unknown'         => $unknown,
+			'advance_attempt' => ! $unknown && ( $is_decline || $no_charge ),
 		];
 	}
 }
@@ -496,21 +555,18 @@ class PaymentHandler {
 
 		// Unpaid orders left by an earlier, interrupted attempt for this session (declined attempts
 		// delete theirs, so any found here mean the earlier outcome is unknown).
-		$prior_orders = wc_get_orders(
-			[
-				'limit'      => 10,
-				'status'     => [ 'pending', 'failed', 'on-hold' ],
-				'meta_key'   => '_cucp_session_id', // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_key
-				'meta_value' => (string) ( $session['id'] ?? '' ), // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_value
-			]
-		);
-		$prior_orders = is_array( $prior_orders ) ? $prior_orders : [];
+		$prior_orders = self::unpaid_orders( (string) ( $session['id'] ?? '' ) );
+		$attempt      = max( 1, (int) ( $session['payment_attempt'] ?? 1 ) );
 
 		// 1. Create WooCommerce Order in 'pending' state.
 		$order = $this->create_wc_order_from_session( $session, $billing_address );
 		if ( is_wp_error( $order ) ) {
 			return $order;
 		}
+		// Which adapter and attempt this order belongs to (used to reconcile an unknown outcome).
+		$order->update_meta_data( '_cucp_payment_adapter', $adapter->get_id() );
+		$order->update_meta_data( '_cucp_payment_attempt', (string) $attempt );
+		$order->save();
 
 		// 2. Execute Payment Charge.
 		$currency = (string) $session['currency'];
@@ -520,8 +576,27 @@ class PaymentHandler {
 			'billing_address' => $billing_address,
 			'buyer_email'     => $order->get_billing_email(),
 			'session_id'      => (string) ( $session['id'] ?? '' ),
+			'attempt'         => $attempt,
 			'prior_attempt'   => ! empty( $prior_orders ),
 		] );
+
+		// Unknown outcome (timeout, Stripe outage): the money may have moved. Keep the order and the
+		// session claim; the outcome is reconciled with Stripe before anything else happens.
+		if ( ! $charge_result['success'] && ! empty( $charge_result['unknown'] ) ) {
+			$order->update_meta_data( '_cucp_payment_unknown', 'yes' );
+			$order->add_order_note( __( 'Google UCP: payment outcome unknown (gateway timeout or error). The checkout stays locked and is checked with Stripe before any retry; do not charge or cancel by hand.', 'coalition-google-ucp' ) );
+			$order->save();
+			$this->logger->warning( 'Payment outcome unknown; order kept, session stays locked for reconciliation', [
+				'session_id' => $session['id'] ?? '',
+				'order_id'   => $order->get_id(),
+				'error_code' => $charge_result['error_code'],
+				'attempt'    => $attempt,
+			] );
+			return [
+				'is_payment_unknown' => true,
+				'order_id'           => $order->get_id(),
+			];
+		}
 
 		// 3. Handle Payment Declines (Soft Decline per Section 4).
 		if ( ! $charge_result['success'] ) {
@@ -564,10 +639,129 @@ class PaymentHandler {
 			return [
 				'is_payment_error' => true,
 				'payload'          => $payload,
+				'advance_attempt'  => ! empty( $charge_result['advance_attempt'] ),
 			];
 		}
 
 		// 4. Payment Succeeded: finalize Order.
+		$this->finalize_paid_order( $order, $charge_result, $adapter->get_id(), $session, $prior_orders );
+
+		return [
+			'is_payment_error' => false,
+			'order_id'     => $order->get_id(),
+			'order_number' => $order->get_order_number(),
+			'order_url'    => $order->get_checkout_order_received_url(),
+		];
+	}
+
+	/**
+	 * Unpaid orders created for a session (pending, failed or on hold), newest first.
+	 *
+	 * @param string $session_id Session UUID.
+	 * @return \WC_Order[]
+	 */
+	public static function unpaid_orders( string $session_id ): array {
+		if ( '' === $session_id ) {
+			return [];
+		}
+		$orders = wc_get_orders(
+			[
+				'limit'      => 10,
+				'status'     => [ 'pending', 'failed', 'on-hold' ],
+				'orderby'    => 'ID',
+				'order'      => 'DESC',
+				'meta_key'   => '_cucp_session_id', // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_key
+				'meta_value' => $session_id, // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_value
+			]
+		);
+		return is_array( $orders ) ? array_values( $orders ) : [];
+	}
+
+	/**
+	 * Settle a session whose payment outcome is unknown (left in complete_in_progress).
+	 *
+	 * - A paid order exists: paid.
+	 * - No unpaid order: the charge never started (the order is created before charging): not paid.
+	 * - Stripe: PaymentIntents with metadata cucp_session_id. Succeeded: the newest unpaid order is
+	 *   marked paid with that PaymentIntent (no new charge). Processing or lookup failed: unknown.
+	 *   None: not paid; the unpaid orders are cancelled.
+	 * - Simulated payments: not paid. Other adapters: filter cucp_reconcile_payment (default unknown).
+	 *
+	 * @param array $session Internal session.
+	 * @return array{outcome: string, order_id?: int} outcome: paid, not_paid or unknown.
+	 */
+	public function reconcile_session( array $session ): array {
+		$session_id = (string) ( $session['id'] ?? '' );
+		$paid       = SessionManager::find_paid_order( $session_id );
+		if ( $paid ) {
+			return [
+				'outcome'  => 'paid',
+				'order_id' => $paid->get_id(),
+			];
+		}
+		$unpaid = self::unpaid_orders( $session_id );
+		if ( [] === $unpaid ) {
+			return [ 'outcome' => 'not_paid' ];
+		}
+
+		$order      = $unpaid[0];
+		$adapter_id = (string) $order->get_meta( '_cucp_payment_adapter' );
+		$adapter_id = '' === $adapter_id ? 'stripe' : $adapter_id; // Orders from before this meta existed.
+		$intent     = null;
+		if ( 'stripe' === $adapter_id ) {
+			$lookup  = StripePaymentAdapter::lookup_session_payment( $session_id );
+			$outcome = [
+				'succeeded'     => 'paid',
+				'none'          => 'not_paid',
+				'processing'    => 'unknown',
+				'lookup_failed' => 'unknown',
+			][ $lookup['state'] ] ?? 'unknown';
+			$intent  = $lookup['intent'] ?? null;
+		} elseif ( 'simulated' === $adapter_id ) {
+			$outcome = 'not_paid';
+		} else {
+			/**
+			 * Reconcile an unknown payment outcome for a custom adapter.
+			 *
+			 * @param string    $outcome paid (charge result in the cucp_reconcile_charge_result filter),
+			 *                           not_paid or unknown.
+			 * @param string    $adapter_id Adapter id.
+			 * @param \WC_Order $order   Newest unpaid order of the session.
+			 */
+			$outcome = (string) apply_filters( 'cucp_reconcile_payment', 'unknown', $adapter_id, $order );
+		}
+
+		if ( 'paid' === $outcome && is_object( $intent ) ) {
+			$result = StripePaymentAdapter::linked_result( $intent, (string) ( $session['currency'] ?? $order->get_currency() ) );
+			$this->finalize_paid_order( $order, $result, $adapter_id, $session, array_slice( $unpaid, 1 ) );
+			$this->logger->warning( 'Unknown payment outcome reconciled: paid in Stripe, order completed', [ 'session_id' => $session_id, 'order_id' => $order->get_id() ] );
+			return [
+				'outcome'  => 'paid',
+				'order_id' => $order->get_id(),
+			];
+		}
+		if ( 'not_paid' === $outcome ) {
+			foreach ( $unpaid as $stale ) {
+				$stale->update_status( 'cancelled', __( 'Google UCP: no payment was taken for this attempt (confirmed with the payment gateway).', 'coalition-google-ucp' ) );
+			}
+			$this->logger->info( 'Unknown payment outcome reconciled: not paid', [ 'session_id' => $session_id ] );
+			return [ 'outcome' => 'not_paid' ];
+		}
+		$this->logger->warning( 'Payment outcome still unknown; session stays locked', [ 'session_id' => $session_id, 'adapter' => $adapter_id ] );
+		return [ 'outcome' => 'unknown' ];
+	}
+
+	/**
+	 * Mark an order paid after a successful (or linked) charge. All meta is set before
+	 * payment_complete(): the order-created webhook fires inside it.
+	 *
+	 * @param \WC_Order   $order         Order.
+	 * @param array       $charge_result Adapter success result.
+	 * @param string      $adapter_id    Adapter id.
+	 * @param array       $session       Internal session.
+	 * @param \WC_Order[] $prior_orders  Earlier unpaid orders of the session (cancelled).
+	 */
+	private function finalize_paid_order( \WC_Order $order, array $charge_result, string $adapter_id, array $session, array $prior_orders ): void {
 		if ( ! empty( $charge_result['payment_method'] ) ) {
 			$order->set_payment_method( (string) $charge_result['payment_method'] );
 			$order->set_payment_method_title( __( 'Google Pay (Google UCP, via Stripe)', 'coalition-google-ucp' ) );
@@ -577,8 +771,9 @@ class PaymentHandler {
 		}
 		// All meta is set before payment_complete(): the order-created webhook fires inside it.
 		$order->update_meta_data( '_cucp_session_id', $session['id'] );
-		$order->update_meta_data( '_cucp_payment_handler', $adapter->get_id() );
-		if ( $adapter instanceof SimulatedPaymentAdapter ) {
+		$order->update_meta_data( '_cucp_payment_handler', $adapter_id );
+		$order->delete_meta_data( '_cucp_payment_unknown' );
+		if ( 'simulated' === $adapter_id ) {
 			// TEST ONLY: no real charge happened. Make that obvious on the order (never sent to Google).
 			$order->update_meta_data( '_cucp_simulated_payment', 'yes' );
 			$order->set_payment_method_title( 'Google Pay (UCP) - SIMULATED, NOT CHARGED' );
@@ -587,7 +782,8 @@ class PaymentHandler {
 		}
 		$order->save();
 		$order->payment_complete( $charge_result['transaction_id'] );
-		$order->add_order_note( sprintf( __( 'Google UCP payment authorized via %s. Transaction ID: %s', 'coalition-google-ucp' ), $adapter->get_id(), $charge_result['transaction_id'] ) );
+		/* translators: 1: adapter id, 2: transaction id. */
+		$order->add_order_note( sprintf( __( 'Google UCP payment authorized via %1$s. Transaction ID: %2$s', 'coalition-google-ucp' ), $adapter_id, $charge_result['transaction_id'] ) );
 		if ( ! empty( $charge_result['reused'] ) ) {
 			$order->add_order_note( __( 'No new charge: an earlier attempt for this checkout session had already been paid in Stripe, and that payment was linked to this order.', 'coalition-google-ucp' ) );
 			$this->logger->warning( 'Earlier succeeded PaymentIntent linked; no new charge', [ 'session_id' => $session['id'] ?? '', 'order_id' => $order->get_id() ] );
@@ -607,13 +803,6 @@ class PaymentHandler {
 			'order_id'   => $order->get_id(),
 			'tx_id'      => $charge_result['transaction_id'],
 		] );
-
-		return [
-			'is_payment_error' => false,
-			'order_id'     => $order->get_id(),
-			'order_number' => $order->get_order_number(),
-			'order_url'    => $order->get_checkout_order_received_url(),
-		];
 	}
 
 	/**
