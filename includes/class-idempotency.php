@@ -27,6 +27,13 @@ defined( 'ABSPATH' ) || exit;
  */
 final class Idempotency {
 
+	/**
+	 * Set by do_not_store() while a request is handled.
+	 *
+	 * @var bool
+	 */
+	private static bool $no_store = false;
+
 	public const TABLE           = 'cucp_idempotency';
 	public const RETENTION_HOURS = 48;
 	public const MAX_KEY_LENGTH  = 255;
@@ -107,6 +114,7 @@ final class Idempotency {
 			return self::replay( $lookup, $hash );
 		}
 
+		self::$no_store = false;
 		try {
 			$result = $handler( $request );
 		} catch ( \Throwable $e ) {
@@ -115,7 +123,8 @@ final class Idempotency {
 		}
 
 		$response = is_wp_error( $result ) ? rest_convert_error_to_response( $result ) : rest_ensure_response( $result );
-		if ( ! self::should_store( $response ) ) {
+		$skip = self::take_no_store();
+		if ( $skip || ! self::should_store( $response ) ) {
 			$wpdb->delete( $table, [ 'lookup' => $lookup ] ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery
 			return $result;
 		}
@@ -134,6 +143,25 @@ final class Idempotency {
 			self::log( 'error', 'Idempotency result could not be stored', [ 'route' => $request->get_route() ] );
 		}
 		return $result;
+	}
+
+	/**
+	 * Reads and clears the "do not store" flag set by the handler.
+	 *
+	 * @return bool
+	 */
+	private static function take_no_store(): bool {
+		$skip           = self::$no_store;
+		self::$no_store = false;
+		return $skip;
+	}
+
+	/**
+	 * The result of the request being handled is a transient "try again" (e.g. too little time
+	 * left on the checkout lock): not stored, so a retry with the same key runs again.
+	 */
+	public static function do_not_store(): void {
+		self::$no_store = true;
 	}
 
 	/**

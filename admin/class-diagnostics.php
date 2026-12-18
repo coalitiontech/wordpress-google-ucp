@@ -216,6 +216,15 @@ class Diagnostics {
 			'message' => \Coalition\GoogleUCP\Secrets::key_changed() ? __( 'The encryption key or WordPress salts changed: generate a new API key on the Security tab.', 'coalition-google-ucp' ) : __( 'Stored secrets can be read.', 'coalition-google-ucp' ),
 		];
 
+		if ( \Coalition\GoogleUCP\Secrets::api_key_constant_too_short() ) {
+			$checks[] = [
+				'label'   => __( 'API key (CUCP_API_KEY)', 'coalition-google-ucp' ),
+				'status'  => 'fail',
+				/* translators: %d: minimum length. */
+				'message' => sprintf( __( 'CUCP_API_KEY is shorter than %d characters and is refused. Set a longer key in wp-config.php.', 'coalition-google-ucp' ), \Coalition\GoogleUCP\Secrets::MIN_API_KEY_LENGTH ),
+			];
+		}
+
 		// 4. Action Scheduler.
 		$has_as = function_exists( 'as_schedule_single_action' );
 		$checks[] = [

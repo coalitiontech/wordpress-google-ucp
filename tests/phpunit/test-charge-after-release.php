@@ -89,6 +89,7 @@ class Test_Charge_After_Release extends Cucp_Test_Case {
 		$this->assertSame( [], $this->orders_with_stripe_intent( 'pi_stub_1' ) );
 		$this->assertSame( 'pi_stub_1', $order->get_meta( StripePaymentAdapter::INTENT_META ) );
 		$this->assertSame( 'ch_stub_1', $order->get_meta( PaymentHandler::CHARGED_AFTER_RELEASE_META ) );
+		$this->assertContains( $order_id, PaymentHandler::charged_after_release_orders(), 'Overview alert.' );
 
 		// The next attempt links that payment: one charge, one paid order, the Stripe key on it only.
 		$data = $this->complete( $session['id'], 'tok_mastercard' );
@@ -98,6 +99,8 @@ class Test_Charge_After_Release extends Cucp_Test_Case {
 		$this->assertCount( 1, $linked );
 		$this->assertSame( (int) $data['order']['id'], $linked[0]->get_id() );
 		$this->assertTrue( $linked[0]->is_paid() );
+		$this->assertSame( (string) $linked[0]->get_id(), wc_get_order( $order_id )->get_meta( PaymentHandler::CHARGE_LINKED_META ) );
+		$this->assertNotContains( $order_id, PaymentHandler::charged_after_release_orders(), 'Linked: the alert clears.' );
 	}
 
 	/**

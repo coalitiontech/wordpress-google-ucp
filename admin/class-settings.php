@@ -1003,6 +1003,18 @@ class Settings {
 			</div>
 		<?php endif; ?>
 		<?php
+		$charged = PaymentHandler::charged_after_release_orders();
+		if ( [] !== $charged ) :
+			?>
+			<div class="notice notice-error inline">
+				<p>
+					<strong><?php esc_html_e( 'A buyer may have been charged with no paid order.', 'coalition-google-ucp' ); ?></strong>
+					<?php esc_html_e( 'These orders have a Stripe payment that succeeded after their checkout was released, so they were not marked paid. A new attempt for the same checkout links the payment instead of charging again; if none comes, refund it in Stripe and use the order action "payment after release handled" to hide this alert:', 'coalition-google-ucp' ); ?>
+					<?php echo wp_kses_post( implode( ', ', array_map( [ self::class, 'order_link' ], $charged ) ) ); ?>
+				</p>
+			</div>
+			<?php
+		endif;
 		$untracked = OrderWebhooks::shipped_without_tracking();
 		if ( [] !== $untracked ) :
 			?>
@@ -1171,7 +1183,14 @@ class Settings {
 			<tr>
 				<th scope="row"><?php esc_html_e( 'Status', 'coalition-google-ucp' ); ?></th>
 				<td>
-					<?php if ( $from_constant ) : ?>
+					<?php if ( Secrets::api_key_constant_too_short() ) : ?>
+						<strong style="color: #b32d2e;">
+							<?php
+							/* translators: %d: minimum length. */
+							echo esc_html( sprintf( __( 'CUCP_API_KEY in wp-config.php is shorter than %d characters and is refused: requests with an API key are rejected until you set a longer one.', 'coalition-google-ucp' ), Secrets::MIN_API_KEY_LENGTH ) );
+							?>
+						</strong>
+					<?php elseif ( $from_constant ) : ?>
 						<?php esc_html_e( 'Defined in wp-config.php (CUCP_API_KEY).', 'coalition-google-ucp' ); ?>
 					<?php elseif ( $has_key ) : ?>
 						<?php

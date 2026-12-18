@@ -628,7 +628,7 @@ class StripePaymentAdapter implements PaymentAdapterInterface {
 		if ( [] !== $prior ) {
 			$existing = self::lookup_orders_payment( $session_id, $prior, $amount_minor, $currency );
 			if ( 'succeeded' === $existing['state'] && isset( $existing['intent'] ) ) {
-				return self::success( $existing['intent'], $currency, true );
+				return self::success( $existing['intent'], $currency, true ) + [ 'source_order_id' => (int) ( $existing['order_id'] ?? 0 ) ];
 			}
 			if ( 'unconfirmed' === $existing['state'] ) {
 				// A payment for this session exists but could not be confirmed for this order: neither
@@ -859,6 +859,11 @@ class PaymentHandler {
 	 */
 	public const CHARGED_AFTER_RELEASE_META = '_cucp_charged_after_release';
 
+	/**
+	 * Order meta: that payment was linked to this order id (or "dismissed" by the merchant).
+	 */
+	public const CHARGE_LINKED_META = '_cucp_charge_linked_to';
+
 	private Logger $logger;
 
 	/**
@@ -881,6 +886,35 @@ class PaymentHandler {
 
 		// Hook for external plugins to register custom payment adapters.
 		do_action( 'cucp_register_payment_adapters', $this );
+
+		// "Charged after release" alert: the merchant can dismiss it per order (e.g. after a refund).
+		add_filter( 'woocommerce_order_actions', [ $this, 'add_order_actions' ], 10, 2 );
+		add_action( 'woocommerce_order_action_cucp_dismiss_charge_alert', [ $this, 'dismiss_charge_alert' ] );
+	}
+
+	/**
+	 * Order action on orders with an unlinked payment kept after release.
+	 *
+	 * @param array          $actions Actions.
+	 * @param \WC_Order|null $order   Order.
+	 * @return array
+	 */
+	public function add_order_actions( $actions, $order = null ) {
+		if ( $order instanceof \WC_Order && '' !== (string) $order->get_meta( self::CHARGED_AFTER_RELEASE_META ) && '' === (string) $order->get_meta( self::CHARGE_LINKED_META ) ) {
+			$actions['cucp_dismiss_charge_alert'] = __( 'Google UCP: payment after release handled (refunded or resolved), hide the alert', 'coalition-google-ucp' );
+		}
+		return $actions;
+	}
+
+	/**
+	 * Order action handler: hide the Overview alert for this order.
+	 *
+	 * @param \WC_Order $order Order.
+	 */
+	public function dismiss_charge_alert( \WC_Order $order ): void {
+		$order->update_meta_data( self::CHARGE_LINKED_META, 'dismissed' );
+		$order->add_order_note( __( 'Google UCP: the payment made after this checkout was released was marked as handled.', 'coalition-google-ucp' ) );
+		$order->save();
 	}
 
 	/**
@@ -1198,6 +1232,8 @@ class PaymentHandler {
 			return [ 'claim_lost' => true ];
 		}
 		$this->logger->warning( 'Too little time left on the checkout lock to charge safely; nothing charged', [ 'session_id' => $session['id'] ?? '' ] );
+		// "Try again" must not be replayed for a retry with the same Idempotency-Key (review round 3).
+		Idempotency::do_not_store();
 		return [
 			'is_payment_error' => true,
 			'payload'          => $this->build_payment_error_payload(
@@ -1206,6 +1242,29 @@ class PaymentHandler {
 				'recoverable'
 			),
 		];
+	}
+
+	/**
+	 * Orders with a payment that succeeded after their checkout was released and that is not
+	 * linked to a paid order yet (Overview alert: the buyer may have been charged with no paid
+	 * order; link it with a new attempt for the same checkout, or refund it).
+	 *
+	 * @param int $limit Most orders returned.
+	 * @return int[] Order ids, newest first.
+	 */
+	public static function charged_after_release_orders( int $limit = 20 ): array {
+		$orders = wc_get_orders(
+			[
+				'limit'        => 200,
+				'status'       => 'any',
+				'orderby'      => 'date',
+				'order'        => 'DESC',
+				'meta_key'     => self::CHARGED_AFTER_RELEASE_META, // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_key
+				'meta_compare' => 'EXISTS',
+			]
+		);
+		$open = array_filter( is_array( $orders ) ? $orders : [], static fn( \WC_Order $order ): bool => '' === (string) $order->get_meta( self::CHARGE_LINKED_META ) );
+		return array_slice( array_values( array_map( static fn( \WC_Order $order ): int => $order->get_id(), $open ) ), 0, $limit );
 	}
 
 	/**
@@ -1268,7 +1327,8 @@ class PaymentHandler {
 		}
 		$orders = wc_get_orders(
 			[
-				'limit'      => 20,
+				// Every order of the session: the oldest attempt must be checked too (review round 3).
+				'limit'      => -1,
 				'status'     => [ 'pending', 'failed', 'on-hold', 'cancelled' ],
 				'orderby'    => 'ID',
 				'order'      => 'DESC',
@@ -1307,7 +1367,7 @@ class PaymentHandler {
 		}
 		$orders = wc_get_orders(
 			[
-				'limit'      => 10,
+				'limit'      => -1,
 				'status'     => [ 'pending', 'failed', 'on-hold' ],
 				'orderby'    => 'ID',
 				'order'      => 'DESC',
@@ -1350,6 +1410,7 @@ class PaymentHandler {
 		$adapter_id = (string) $order->get_meta( '_cucp_payment_adapter' );
 		$adapter_id = '' === $adapter_id ? 'stripe' : $adapter_id; // Orders from before this meta existed.
 		$intent     = null;
+		$lookup     = [];
 		if ( 'stripe' === $adapter_id ) {
 			$orders = self::session_orders( $session_id );
 			if ( self::has_undated_order( self::legacy_orders( $orders ) ) ) {
@@ -1386,20 +1447,39 @@ class PaymentHandler {
 			/**
 			 * Reconcile an unknown payment outcome for a custom adapter.
 			 *
-			 * @param string    $outcome paid (charge result in the cucp_reconcile_charge_result filter),
-			 *                           not_paid or unknown.
+			 * @param string    $outcome    paid (then return the charge result from the
+			 *                              cucp_reconcile_charge_result filter), not_paid or unknown.
 			 * @param string    $adapter_id Adapter id.
-			 * @param \WC_Order $order   Newest unpaid order of the session.
+			 * @param \WC_Order $order      Newest unpaid order of the session.
 			 */
 			$outcome = (string) apply_filters( 'cucp_reconcile_payment', 'unknown', $adapter_id, $order );
 		}
 
+		$result = null;
 		if ( 'paid' === $outcome && is_object( $intent ) ) {
-			$result = StripePaymentAdapter::linked_result( $intent, (string) ( $session['currency'] ?? $order->get_currency() ) );
+			$result = StripePaymentAdapter::linked_result( $intent, (string) ( $session['currency'] ?? $order->get_currency() ) ) + [ 'source_order_id' => (int) ( $lookup['order_id'] ?? 0 ) ];
+		} elseif ( 'paid' === $outcome ) {
+			/**
+			 * Charge result for a custom adapter that reconciled an unknown outcome as paid: the
+			 * same array its charge() returns on success (success, transaction_id, and optionally
+			 * payment_method and meta). Without one the outcome stays unknown.
+			 *
+			 * @param array|null $result     Charge result.
+			 * @param string     $adapter_id Adapter id.
+			 * @param \WC_Order  $order      Order to complete.
+			 */
+			$result = apply_filters( 'cucp_reconcile_charge_result', null, $adapter_id, $order );
+			if ( ! is_array( $result ) || empty( $result['success'] ) || '' === (string) ( $result['transaction_id'] ?? '' ) ) {
+				$this->logger->error( 'Payment adapter reported "paid" without a charge result (filter cucp_reconcile_charge_result); outcome stays unknown', [ 'session_id' => $session_id, 'adapter' => $adapter_id ] );
+				return [ 'outcome' => 'unknown' ];
+			}
+		}
+
+		if ( 'paid' === $outcome && is_array( $result ) ) {
 			if ( ! $this->finalize_paid_order( $order, $result, $adapter_id, $session, array_slice( $unpaid, 1 ) ) ) {
 				return [ 'outcome' => 'unknown' ];
 			}
-			$this->logger->warning( 'Unknown payment outcome reconciled: paid in Stripe, order completed', [ 'session_id' => $session_id, 'order_id' => $order->get_id() ] );
+			$this->logger->warning( 'Unknown payment outcome reconciled: paid, order completed', [ 'session_id' => $session_id, 'order_id' => $order->get_id(), 'adapter' => $adapter_id ] );
 			return [
 				'outcome'  => 'paid',
 				'order_id' => $order->get_id(),
@@ -1465,6 +1545,16 @@ class PaymentHandler {
 			$this->logger->warning( 'Earlier succeeded PaymentIntent linked; no new charge', [ 'session_id' => $session['id'] ?? '', 'order_id' => $order->get_id() ] );
 		}
 		$order->save();
+
+		// A payment kept after its checkout was released is now linked: clear the Overview alert.
+		$source = (int) ( $charge_result['source_order_id'] ?? 0 );
+		foreach ( array_unique( array_filter( [ $source, $order->get_id() ] ) ) as $charged_id ) {
+			$charged = $charged_id === $order->get_id() ? $order : wc_get_order( $charged_id );
+			if ( $charged instanceof \WC_Order && '' !== (string) $charged->get_meta( self::CHARGED_AFTER_RELEASE_META ) ) {
+				$charged->update_meta_data( self::CHARGE_LINKED_META, (string) $order->get_id() );
+				$charged->save();
+			}
+		}
 
 		// Earlier interrupted attempts are superseded by this paid order.
 		foreach ( $prior_orders as $prior ) {

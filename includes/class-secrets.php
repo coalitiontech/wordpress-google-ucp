@@ -23,6 +23,11 @@ final class Secrets {
 	 */
 	public const OPTION = 'cucp_security';
 
+	/**
+	 * Minimum length of an API key kept in CUCP_API_KEY (review round 3).
+	 */
+	public const MIN_API_KEY_LENGTH = 32;
+
 	private const CIPHER         = 'aes-256-gcm';
 	private const VERSION_PREFIX = 'v1:';
 
@@ -198,7 +203,30 @@ final class Secrets {
 	 * @return bool
 	 */
 	public static function has_api_key(): bool {
-		return self::api_key_from_constant() || '' !== (string) self::get( 'api_key_hash', '' );
+		if ( self::api_key_from_constant() ) {
+			return self::api_key_long_enough( (string) constant( 'CUCP_API_KEY' ) );
+		}
+		return '' !== (string) self::get( 'api_key_hash', '' );
+	}
+
+	/**
+	 * Whether an API key is long enough to be used (CUCP_API_KEY; generated keys have 43
+	 * characters). A shorter constant is refused: no key works until it is fixed (fail closed).
+	 *
+	 * @param string $key Key.
+	 * @return bool
+	 */
+	public static function api_key_long_enough( string $key ): bool {
+		return strlen( $key ) >= self::MIN_API_KEY_LENGTH;
+	}
+
+	/**
+	 * Whether CUCP_API_KEY is defined but too short (refused).
+	 *
+	 * @return bool
+	 */
+	public static function api_key_constant_too_short(): bool {
+		return self::api_key_from_constant() && ! self::api_key_long_enough( (string) constant( 'CUCP_API_KEY' ) );
 	}
 
 	/**
@@ -212,7 +240,8 @@ final class Secrets {
 			return false;
 		}
 		if ( self::api_key_from_constant() ) {
-			return hash_equals( (string) CUCP_API_KEY, $candidate );
+			// The constant governs; a too-short one matches nothing.
+			return self::api_key_long_enough( (string) CUCP_API_KEY ) && hash_equals( (string) CUCP_API_KEY, $candidate );
 		}
 		return self::verify( $candidate, (string) self::get( 'api_key_hash', '' ) );
 	}
