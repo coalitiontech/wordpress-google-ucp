@@ -193,19 +193,25 @@ final class Checkout {
 	}
 
 	/**
-	 * Checkout totals[]: exactly one subtotal and one total; discounts are negative.
+	 * Checkout totals[]: exactly one subtotal and one total; discounts are negative. In a
+	 * tax-inclusive store (amounts tax_inclusive) Google's rule applies: the subtotal includes tax
+	 * with a display_text saying so, the fulfillment line has a display_text, and there is no tax
+	 * line. https://developers.google.com/merchant/ucp/implementation/2026-04-08/native-checkout-api
 	 *
 	 * @param array $amounts        Internal amounts (minor units).
 	 * @param bool  $needs_shipping Whether a fulfillment line applies.
 	 * @return array
 	 */
 	private static function totals( array $amounts, bool $needs_shipping ): array {
-		$totals = [
-			[
-				'type'   => 'subtotal',
-				'amount' => (int) ( $amounts['subtotal'] ?? 0 ),
-			],
+		$inclusive = ! empty( $amounts['tax_inclusive'] );
+		$subtotal  = [
+			'type'   => 'subtotal',
+			'amount' => (int) ( $amounts['subtotal'] ?? 0 ),
 		];
+		if ( $inclusive ) {
+			$subtotal['display_text'] = __( 'Subtotal (including taxes)', 'coalition-google-ucp' );
+		}
+		$totals = [ $subtotal ];
 		if ( ! empty( $amounts['discount'] ) ) {
 			$totals[] = [
 				'type'   => 'discount',
@@ -213,10 +219,14 @@ final class Checkout {
 			];
 		}
 		if ( $needs_shipping ) {
-			$totals[] = [
+			$fulfillment = [
 				'type'   => 'fulfillment',
 				'amount' => (int) ( $amounts['fulfillment'] ?? 0 ),
 			];
+			if ( $inclusive ) {
+				$fulfillment['display_text'] = __( 'Shipping', 'coalition-google-ucp' );
+			}
+			$totals[] = $fulfillment;
 		}
 		if ( ! empty( $amounts['fee'] ) ) {
 			$totals[] = [
@@ -224,7 +234,7 @@ final class Checkout {
 				'amount' => (int) $amounts['fee'],
 			];
 		}
-		if ( wc_tax_enabled() ) {
+		if ( wc_tax_enabled() && ! $inclusive ) {
 			$totals[] = [
 				'type'   => 'tax',
 				'amount' => (int) ( $amounts['tax'] ?? 0 ),

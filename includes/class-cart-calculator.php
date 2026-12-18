@@ -173,6 +173,13 @@ final class CartCalculator {
 			wc_clear_notices();
 		}
 
+		// Google's tax-inclusive pricing for checkout sessions, when WooCommerce prices are entered
+		// with tax: the subtotal (and every other part) includes tax and there is no tax line.
+		// Line prices and shipping options include tax too, so the checkout adds up the way the
+		// buyer sees it and matches the order entity (OrderEntity::totals).
+		// https://developers.google.com/merchant/ucp/implementation/2026-04-08/native-checkout-api
+		$inclusive = wc_tax_enabled() && wc_prices_include_tax();
+
 		// Shipping: real rates for the destination; the chosen rate drives the totals.
 		$needs_shipping = $cart->needs_shipping();
 		$options        = [];
@@ -194,7 +201,7 @@ final class CartCalculator {
 						'id'          => (string) $rate->get_id(),
 						'title'       => wp_strip_all_tags( (string) $rate->get_label() ),
 						'description' => '',
-						'amount'      => Money::to_minor( (float) $rate->get_cost() ),
+						'amount'      => Money::to_minor( (float) $rate->get_cost() + ( $inclusive ? array_sum( array_map( 'floatval', (array) $rate->get_taxes() ) ) : 0.0 ) ),
 					];
 				}
 				break; // One package (no multi-group support).
@@ -225,7 +232,7 @@ final class CartCalculator {
 
 		$cart->calculate_totals();
 
-		// Line prices (tax-exclusive), from the cart.
+		// Line prices from the cart (with tax in a tax-inclusive store).
 		$lines    = [];
 		$contents = $cart->get_cart();
 		foreach ( $keys as $line_id => $key ) {
@@ -234,7 +241,7 @@ final class CartCalculator {
 				continue;
 			}
 			$qty               = max( 1, (int) $entry['quantity'] );
-			$line_subtotal     = Money::to_minor( (float) $entry['line_subtotal'] );
+			$line_subtotal     = Money::to_minor( (float) $entry['line_subtotal'] + ( $inclusive ? (float) $entry['line_subtotal_tax'] : 0.0 ) );
 			$lines[ $line_id ] = [
 				'unit_price' => (int) round( $line_subtotal / $qty ),
 				'subtotal'   => $line_subtotal,
@@ -252,17 +259,24 @@ final class CartCalculator {
 				'code'   => $sent[ (string) $code ] ?? (string) $code,
 				/* translators: %s: discount code. */
 				'title'  => sprintf( __( 'Discount (%s)', 'coalition-google-ucp' ), $sent[ (string) $code ] ?? (string) $code ),
-				'amount' => Money::to_minor( (float) $cart->get_coupon_discount_amount( $code, true ) ),
+				'amount' => Money::to_minor( (float) $cart->get_coupon_discount_amount( $code, ! $inclusive ) ),
 			];
 		}
 
-		$subtotal = Money::to_minor( (float) $cart->get_subtotal() );
-		$discount = Money::to_minor( (float) $cart->get_discount_total() );
-		$shipping = Money::to_minor( (float) $cart->get_shipping_total() );
-		$fee      = Money::to_minor( (float) $cart->get_fee_total() );
+		$with_tax = static fn( float $amount, float $tax ): int => Money::to_minor( $amount + ( $inclusive ? $tax : 0.0 ) );
+		$subtotal = $with_tax( (float) $cart->get_subtotal(), (float) $cart->get_subtotal_tax() );
+		$discount = $with_tax( (float) $cart->get_discount_total(), (float) $cart->get_discount_tax() );
+		$shipping = $with_tax( (float) $cart->get_shipping_total(), (float) $cart->get_shipping_tax() );
+		$fee      = $with_tax( (float) $cart->get_fee_total(), (float) $cart->get_fee_tax() );
 		$total    = Money::to_minor( (float) $cart->get_total( 'edit' ) );
-		// Tax line absorbs per-line rounding so the parts always add up to the charged total.
-		$tax = $total - ( $subtotal - $discount + $shipping + $fee );
+		if ( $inclusive ) {
+			// No tax line: per-part rounding goes to the subtotal so the parts add up to the total.
+			$subtotal = $total - ( $shipping + $fee - $discount );
+			$tax      = 0;
+		} else {
+			// Tax line absorbs per-line rounding so the parts always add up to the charged total.
+			$tax = $total - ( $subtotal - $discount + $shipping + $fee );
+		}
 
 		if ( null !== $on_cart ) {
 			// WooCommerce clears chosen_shipping_methods from the session after the totals are
@@ -285,6 +299,8 @@ final class CartCalculator {
 				'fee'         => $fee,
 				'tax'         => $tax,
 				'total'       => $total,
+				// Every part includes tax and there is no tax line (Checkout::totals).
+				'tax_inclusive' => $inclusive,
 			],
 		];
 	}

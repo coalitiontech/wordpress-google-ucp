@@ -346,4 +346,50 @@ class Test_Order_Totals extends Cucp_Test_Case {
 		$this->assertSame( 2997, $line['subtotal'], 'Line totals include tax too.' );
 		$this->assertSame( 999, $entity['line_items'][0]['item']['price'] );
 	}
+
+	public function test_checkout_totals_for_a_tax_inclusive_store_follow_google_and_match_the_order(): void {
+		update_option( 'woocommerce_prices_include_tax', 'yes' );
+		$this->ca_tax( '7.2500' );
+		$this->zone( [ 'flat_rate' => [ 'title' => 'Flat', 'cost' => '4.99', 'tax_status' => 'taxable' ] ] );
+		$fee = static function ( WC_Cart $cart ): void {
+			$cart->add_fee( 'Handling', 2, true );
+		};
+		add_action( 'woocommerce_cart_calculate_fees', $fee );
+		$data = $this->session( $this->product( '9.99' ), 3 );
+		$done = $this->complete( $data['id'] );
+		remove_action( 'woocommerce_cart_calculate_fees', $fee );
+
+		$totals = $data['totals'];
+		$this->assertSame( [ 'subtotal', 'fulfillment', 'fee', 'total' ], array_column( $totals, 'type' ), 'No tax line.' );
+		$this->assertSame( 'Subtotal (including taxes)', $totals[0]['display_text'] );
+		$this->assertSame( 'Shipping', $totals[1]['display_text'] );
+		$by_type = array_column( $totals, 'amount', 'type' );
+		$this->assertSame( 2997, $by_type['subtotal'], 'The subtotal includes tax.' );
+		$this->assertSame( 535, $by_type['fulfillment'], 'Shipping with its tax.' );
+		$this->assert_parts_add_up( $totals );
+
+		// Line prices and the shipping option include tax too.
+		$this->assertSame( 999, $data['line_items'][0]['item']['price'] );
+		$option = $data['fulfillment']['methods'][0]['groups'][0]['options'][0];
+		$this->assertSame( 535, $option['totals'][0]['amount'] );
+
+		// The same numbers on the order Google receives.
+		$this->assertSame( 'completed', $done['status'] );
+		$entity = OrderEntity::build( wc_get_order( (int) $done['order']['id'] ) );
+		$order  = array_column( $entity['totals'], 'amount', 'type' );
+		$this->assertSame( $by_type, $order, 'Checkout and order totals match.' );
+		$this->assertSame( $this->approved( $data ), $this->charged() );
+	}
+
+	public function test_checkout_totals_for_a_tax_exclusive_store_keep_the_tax_line(): void {
+		$this->ca_tax( '10.0000' );
+		$this->zone( [ 'flat_rate' => [ 'title' => 'Flat', 'cost' => '5', 'tax_status' => 'taxable' ] ] );
+		$data = $this->session( $this->product( '12.00' ), 1 );
+
+		$this->assertSame( [ 'subtotal', 'fulfillment', 'tax', 'total' ], array_column( $data['totals'], 'type' ) );
+		$this->assertArrayNotHasKey( 'display_text', $data['totals'][0] );
+		$this->assertSame( 1200, $data['totals'][0]['amount'] );
+		$this->assertSame( 170, array_column( $data['totals'], 'amount', 'type' )['tax'] );
+		$this->assert_parts_add_up( $data['totals'] );
+	}
 }
