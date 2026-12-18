@@ -8,6 +8,8 @@
 namespace Coalition\GoogleUCP\Admin;
 
 use Coalition\GoogleUCP\Auth;
+use Coalition\GoogleUCP\Eligibility;
+use Coalition\GoogleUCP\ProductIds;
 use Coalition\GoogleUCP\PaymentHandler;
 use Coalition\GoogleUCP\Secrets;
 
@@ -88,7 +90,12 @@ class Settings {
 		}
 
 		// Handle Settings Save.
-		if ( isset( $_POST['cucp_save_settings'] ) && check_admin_referer( 'cucp_settings_action', 'cucp_settings_nonce' ) ) {
+		if ( isset( $_POST['cucp_save_settings'] ) && 'products' === sanitize_key( wp_unslash( $_POST['cucp_tab'] ?? '' ) ) ) {
+			check_admin_referer( 'cucp_settings_action', 'cucp_settings_nonce' );
+			$current = get_option( self::OPTION_NAME, [] );
+			update_option( self::OPTION_NAME, array_merge( is_array( $current ) ? $current : [], $this->sanitize_products_tab( is_array( $current ) ? $current : [] ) ) );
+			add_settings_error( 'cucp_messages', 'cucp_saved', __( 'Google UCP settings updated successfully.', 'coalition-google-ucp' ), 'updated' );
+		} elseif ( isset( $_POST['cucp_save_settings'] ) && check_admin_referer( 'cucp_settings_action', 'cucp_settings_nonce' ) ) {
 			$current = get_option( self::OPTION_NAME, [] );
 
 			$environment = sanitize_text_field( wp_unslash( $_POST['environment'] ?? 'sandbox' ) );
@@ -102,8 +109,6 @@ class Settings {
 				'partner_id'          => $partner_id,
 				'gpay_merchant_id'    => sanitize_text_field( wp_unslash( $_POST['gpay_merchant_id'] ?? '' ) ),
 				'session_ttl_hours'   => max( 1, min( 72, absint( $_POST['session_ttl_hours'] ?? 24 ) ) ),
-				'product_id_mapping'  => sanitize_text_field( wp_unslash( $_POST['product_id_mapping'] ?? 'id' ) ),
-				'custom_meta_field'   => sanitize_key( wp_unslash( $_POST['custom_meta_field'] ?? '' ) ),
 				'privacy_policy_url'  => $privacy_url,
 				'terms_of_service_url'=> $terms_url,
 				'debug_logging'       => ! empty( $_POST['debug_logging'] ) ? 'yes' : 'no',
@@ -200,7 +205,7 @@ class Settings {
 					<?php esc_html_e( 'General Settings', 'coalition-google-ucp' ); ?>
 				</a>
 				<a href="<?php echo esc_url( admin_url( 'admin.php?page=' . self::MENU_SLUG . '&tab=feed' ) ); ?>" class="nav-tab <?php echo 'feed' === $active_tab ? 'nav-tab-active' : ''; ?>">
-					<?php esc_html_e( 'Feed & Product Mapping', 'coalition-google-ucp' ); ?>
+					<?php esc_html_e( 'Products & feed', 'coalition-google-ucp' ); ?>
 				</a>
 				<a href="<?php echo esc_url( admin_url( 'admin.php?page=' . self::MENU_SLUG . '&tab=security' ) ); ?>" class="nav-tab <?php echo 'security' === $active_tab ? 'nav-tab-active' : ''; ?>">
 					<?php esc_html_e( 'Security', 'coalition-google-ucp' ); ?>
@@ -213,7 +218,7 @@ class Settings {
 			<div class="tab-content" style="margin-top: 20px;">
 				<?php
 				if ( 'feed' === $active_tab ) {
-					$this->render_feed_tab( $settings );
+					$this->render_products_tab( $settings );
 				} elseif ( 'security' === $active_tab ) {
 					$this->render_security_tab();
 				} elseif ( 'diagnostics' === $active_tab ) {
@@ -243,6 +248,7 @@ class Settings {
 		?>
 		<form method="post" action="">
 			<?php wp_nonce_field( 'cucp_settings_action', 'cucp_settings_nonce' ); ?>
+			<input type="hidden" name="cucp_tab" value="general" />
 			<table class="form-table" role="presentation">
 				<tr>
 					<th scope="row"><label for="environment"><?php esc_html_e( 'Environment Mode', 'coalition-google-ucp' ); ?></label></th>
@@ -498,63 +504,178 @@ class Settings {
 	}
 
 	/**
-	 * Render Feed & Product Mapping tab.
+	 * Sanitize the Products & feed tab (only its own fields are changed).
+	 *
+	 * @param array $current Current settings.
+	 * @return array
 	 */
-	private function render_feed_tab( array $settings ): void {
-		$mapping_mode = $settings['product_id_mapping'] ?? 'id';
-		$custom_meta  = $settings['custom_meta_field'] ?? '';
+	private function sanitize_products_tab( array $current ): array {
+		// phpcs:disable WordPress.Security.NonceVerification.Missing -- verified by the caller.
+		$format = trim( sanitize_text_field( wp_unslash( $_POST['item_id_format'] ?? ProductIds::DEFAULT_FORMAT ) ) );
+		if ( ! ProductIds::is_valid_format( $format ) ) {
+			add_settings_error( 'cucp_messages', 'cucp_bad_format', __( 'The item ID format must contain {id} or {sku}. The previous format was kept.', 'coalition-google-ucp' ), 'error' );
+			$format = (string) ( $current['item_id_format'] ?? ProductIds::DEFAULT_FORMAT );
+		}
+		$known_types = array_keys( Eligibility::known_types() );
+		$types       = array_map( 'sanitize_key', (array) wp_unslash( $_POST['excluded_product_types'] ?? [] ) );
+		$categories  = array_map( 'absint', (array) wp_unslash( $_POST['excluded_categories'] ?? [] ) );
+		$values      = [
+			'product_id_mapping'     => 'custom_meta' === sanitize_key( wp_unslash( $_POST['product_id_mapping'] ?? '' ) ) ? 'custom_meta' : 'format',
+			'item_id_format'         => $format,
+			'custom_meta_field'      => sanitize_key( wp_unslash( $_POST['custom_meta_field'] ?? '' ) ),
+			'excluded_product_types' => array_values( array_intersect( $types, $known_types ) ),
+			'excluded_categories'    => array_values( array_filter( $categories ) ),
+		];
+		// phpcs:enable WordPress.Security.NonceVerification.Missing
+		if ( 'custom_meta' === $values['product_id_mapping'] && '' === $values['custom_meta_field'] ) {
+			add_settings_error( 'cucp_messages', 'cucp_no_meta', __( 'Custom meta mode needs a meta key; the ID format is used until one is set.', 'coalition-google-ucp' ), 'warning' );
+		}
+		/**
+		 * Filter the sanitized Products & feed tab values (the feed adds its settings here).
+		 *
+		 * @param array $values  Values.
+		 * @param array $current Current settings.
+		 */
+		return (array) apply_filters( 'cucp_sanitize_products_tab', $values, $current );
+	}
 
+	/**
+	 * Render the Products & feed tab: item IDs, eligibility, feed.
+	 *
+	 * @param array $settings Settings.
+	 */
+	private function render_products_tab( array $settings ): void {
+		$mapping_mode = 'custom_meta' === ( $settings['product_id_mapping'] ?? '' ) ? 'custom_meta' : 'format';
+		$custom_meta  = (string) ( $settings['custom_meta_field'] ?? '' );
+		$excluded     = Eligibility::excluded_types();
+		$excluded_cat = Eligibility::excluded_categories();
+		$categories   = get_terms(
+			[
+				'taxonomy'   => 'product_cat',
+				'hide_empty' => false,
+			]
+		);
 		?>
 		<form method="post" action="">
 			<?php wp_nonce_field( 'cucp_settings_action', 'cucp_settings_nonce' ); ?>
-			<input type="hidden" name="environment" value="<?php echo esc_attr( $settings['environment'] ?? 'sandbox' ); ?>" />
-			<input type="hidden" name="ucp_version" value="<?php echo esc_attr( $settings['ucp_version'] ?? '2026-04-08' ); ?>" />
-			<input type="hidden" name="partner_id" value="<?php echo esc_attr( $settings['partner_id'] ?? '' ); ?>" />
-			<input type="hidden" name="gpay_merchant_id" value="<?php echo esc_attr( $settings['gpay_merchant_id'] ?? '' ); ?>" />
-			<input type="hidden" name="privacy_policy_url" value="<?php echo esc_attr( $settings['privacy_policy_url'] ?? '' ); ?>" />
-			<input type="hidden" name="terms_of_service_url" value="<?php echo esc_attr( $settings['terms_of_service_url'] ?? '' ); ?>" />
-			<input type="hidden" name="session_ttl_hours" value="<?php echo esc_attr( (string) ( $settings['session_ttl_hours'] ?? 24 ) ); ?>" />
-			<input type="hidden" name="webhook_url" value="<?php echo esc_attr( (string) ( $settings['webhook_url'] ?? '' ) ); ?>" />
-			<input type="hidden" name="webhook_max_attempts" value="<?php echo esc_attr( (string) \Coalition\GoogleUCP\OrderWebhooks::max_attempts() ); ?>" />
-			<input type="hidden" name="complete_lock_timeout" value="<?php echo esc_attr( (string) \Coalition\GoogleUCP\SessionManager::lock_timeout() ); ?>" />
-			<?php if ( ! empty( $settings['debug_logging'] ) && 'yes' === $settings['debug_logging'] ) : ?>
-				<input type="hidden" name="debug_logging" value="1" />
-			<?php endif; ?>
-			<?php if ( ! empty( $settings['sandbox_mode'] ) && 'yes' === $settings['sandbox_mode'] ) : ?>
-				<input type="hidden" name="sandbox_mode" value="1" />
-			<?php endif; ?>
+			<input type="hidden" name="cucp_tab" value="products" />
 
+			<h2><?php esc_html_e( 'Item IDs', 'coalition-google-ucp' ); ?></h2>
+			<p class="description"><?php esc_html_e( 'Google sends the Merchant Center item id in checkout requests. It must be exactly the id your Merchant Center feed uses for the product (or variation). The supplementary feed uses the same ids.', 'coalition-google-ucp' ); ?></p>
 			<table class="form-table" role="presentation">
 				<tr>
-					<th scope="row"><label for="product_id_mapping"><?php esc_html_e( 'Item ID Identifier Field', 'coalition-google-ucp' ); ?></label></th>
+					<th scope="row"><label for="product_id_mapping"><?php esc_html_e( 'ID source', 'coalition-google-ucp' ); ?></label></th>
 					<td>
 						<select name="product_id_mapping" id="product_id_mapping">
-							<option value="id" <?php selected( $mapping_mode, 'id' ); ?>><?php esc_html_e( 'WooCommerce Product ID (Default)', 'coalition-google-ucp' ); ?></option>
-							<option value="sku" <?php selected( $mapping_mode, 'sku' ); ?>><?php esc_html_e( 'Product SKU', 'coalition-google-ucp' ); ?></option>
-							<option value="custom_meta" <?php selected( $mapping_mode, 'custom_meta' ); ?>><?php esc_html_e( 'Custom Product Meta Key', 'coalition-google-ucp' ); ?></option>
+							<option value="format" <?php selected( $mapping_mode, 'format' ); ?>><?php esc_html_e( 'ID format (template)', 'coalition-google-ucp' ); ?></option>
+							<option value="custom_meta" <?php selected( $mapping_mode, 'custom_meta' ); ?>><?php esc_html_e( 'Custom product meta key', 'coalition-google-ucp' ); ?></option>
 						</select>
-						<p class="description"><?php esc_html_e( 'Match the `id` field sent by Google Merchant Center feeds to your WooCommerce catalog.', 'coalition-google-ucp' ); ?></p>
 					</td>
 				</tr>
-
-				<tr id="cucp-custom-meta-row" style="<?php echo 'custom_meta' === $mapping_mode ? '' : 'display:none;'; ?>">
-					<th scope="row"><label for="custom_meta_field"><?php esc_html_e( 'Custom Meta Key', 'coalition-google-ucp' ); ?></label></th>
+				<tr>
+					<th scope="row"><label for="item_id_format"><?php esc_html_e( 'ID format', 'coalition-google-ucp' ); ?></label></th>
 					<td>
-						<input name="custom_meta_field" type="text" id="custom_meta_field" value="<?php echo esc_attr( $custom_meta ); ?>" class="regular-text" placeholder="e.g. _gmc_offer_id" />
-						<p class="description"><?php esc_html_e( 'The postmeta key on products that holds the unique Google Merchant Center ID.', 'coalition-google-ucp' ); ?></p>
+						<input name="item_id_format" type="text" id="item_id_format" value="<?php echo esc_attr( ProductIds::format() ); ?>" class="regular-text code" />
+						<p class="description"><?php esc_html_e( 'Placeholders: {id} (product or variation ID), {parent_id}, {sku}, {parent_sku}. Must contain {id} or {sku}. Examples: {id} · {sku} · woocommerce_gpf_{id} · gla_{id} · {parent_id}_{id}. Default {id}.', 'coalition-google-ucp' ); ?></p>
+					</td>
+				</tr>
+				<tr>
+					<th scope="row"><label for="custom_meta_field"><?php esc_html_e( 'Custom meta key', 'coalition-google-ucp' ); ?></label></th>
+					<td>
+						<input name="custom_meta_field" type="text" id="custom_meta_field" value="<?php echo esc_attr( $custom_meta ); ?>" class="regular-text code" placeholder="_gmc_offer_id" />
+						<p class="description"><?php esc_html_e( 'Only for "Custom product meta key": the meta key on products and variations that holds the Merchant Center id.', 'coalition-google-ucp' ); ?></p>
 					</td>
 				</tr>
 			</table>
 
-			<script>
-				document.getElementById('product_id_mapping').addEventListener('change', function() {
-					var row = document.getElementById('cucp-custom-meta-row');
-					row.style.display = (this.value === 'custom_meta') ? '' : 'none';
-				});
-			</script>
+			<h2><?php esc_html_e( 'Eligibility', 'coalition-google-ucp' ); ?></h2>
+			<p class="description"><?php esc_html_e( 'Products that cannot be bought through Google checkout get the item_ineligible error and are marked ineligible in the supplementary feed. Variable parents and "any attribute" variations are never eligible (Google sends a specific variation). A single product can be excluded on its edit screen.', 'coalition-google-ucp' ); ?></p>
+			<table class="form-table" role="presentation">
+				<tr>
+					<th scope="row"><?php esc_html_e( 'Excluded product types', 'coalition-google-ucp' ); ?></th>
+					<td>
+						<fieldset>
+							<?php foreach ( Eligibility::known_types() as $type => $label ) : ?>
+								<?php
+								if ( 'variable' === $type ) {
+									continue;
+								}
+								?>
+								<label style="display: inline-block; min-width: 220px;">
+									<input type="checkbox" name="excluded_product_types[]" value="<?php echo esc_attr( (string) $type ); ?>" <?php checked( in_array( (string) $type, $excluded, true ) ); ?> />
+									<?php echo esc_html( (string) $label ); ?> <code><?php echo esc_html( (string) $type ); ?></code>
+								</label>
+							<?php endforeach; ?>
+						</fieldset>
+					</td>
+				</tr>
+				<tr>
+					<th scope="row"><label for="excluded_categories"><?php esc_html_e( 'Excluded categories', 'coalition-google-ucp' ); ?></label></th>
+					<td>
+						<select name="excluded_categories[]" id="excluded_categories" multiple size="8" style="min-width: 320px;">
+							<?php if ( is_array( $categories ) ) : ?>
+								<?php foreach ( $categories as $term ) : ?>
+									<option value="<?php echo esc_attr( (string) $term->term_id ); ?>" <?php selected( in_array( (int) $term->term_id, $excluded_cat, true ) ); ?>><?php echo esc_html( $term->name ); ?></option>
+								<?php endforeach; ?>
+							<?php endif; ?>
+						</select>
+						<p class="description"><?php esc_html_e( 'Ctrl/Cmd-click to select several.', 'coalition-google-ucp' ); ?></p>
+					</td>
+				</tr>
+			</table>
 
-			<?php submit_button( __( 'Save Feed Mapping', 'coalition-google-ucp' ), 'primary', 'cucp_save_settings' ); ?>
+			<?php do_action( 'cucp_render_products_tab', $settings ); ?>
+
+			<?php submit_button( __( 'Save', 'coalition-google-ucp' ), 'primary', 'cucp_save_settings' ); ?>
 		</form>
+
+		<?php $this->render_id_preview(); ?>
+		<?php
+	}
+
+	/**
+	 * Preview: a few products with their Google item id and eligibility.
+	 */
+	private function render_id_preview(): void {
+		$products = wc_get_products(
+			[
+				'limit'   => 8,
+				'status'  => 'publish',
+				'type'    => array_merge( [ 'simple', 'variation' ], array_keys( Eligibility::known_types() ) ),
+				'orderby' => 'date',
+				'order'   => 'DESC',
+			]
+		);
+		if ( empty( $products ) || ! is_array( $products ) ) {
+			return;
+		}
+		?>
+		<h2><?php esc_html_e( 'Preview (latest products)', 'coalition-google-ucp' ); ?></h2>
+		<p class="description"><?php esc_html_e( 'Compare these ids with the ids in your Merchant Center feed.', 'coalition-google-ucp' ); ?></p>
+		<table class="widefat striped" style="max-width: 900px;">
+			<thead><tr>
+				<th><?php esc_html_e( 'Product', 'coalition-google-ucp' ); ?></th>
+				<th><?php esc_html_e( 'Type', 'coalition-google-ucp' ); ?></th>
+				<th><?php esc_html_e( 'Google item id', 'coalition-google-ucp' ); ?></th>
+				<th><?php esc_html_e( 'Eligible', 'coalition-google-ucp' ); ?></th>
+			</tr></thead>
+			<tbody>
+				<?php foreach ( $products as $product ) : ?>
+					<?php
+					if ( ! $product instanceof \WC_Product ) {
+						continue;
+					}
+					$reason = Eligibility::reason( $product );
+					?>
+					<tr>
+						<td><?php echo esc_html( $product->get_name() ); ?> (#<?php echo esc_html( (string) $product->get_id() ); ?>)</td>
+						<td><code><?php echo esc_html( $product->get_type() ); ?></code></td>
+						<td><code><?php echo esc_html( ProductIds::external_id( $product ) ); ?></code></td>
+						<td><?php echo '' === $reason ? esc_html__( 'Yes', 'coalition-google-ucp' ) : esc_html( __( 'No', 'coalition-google-ucp' ) . ' (' . $reason . ')' ); ?></td>
+					</tr>
+				<?php endforeach; ?>
+			</tbody>
+		</table>
 		<?php
 	}
 }

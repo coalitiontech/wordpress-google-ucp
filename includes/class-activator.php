@@ -102,7 +102,10 @@ class Activator {
 				'ucp_version'         => '2026-04-08',
 				'partner_id'          => '',
 				'gpay_merchant_id'    => '',
-				'product_id_mapping'  => 'id', // id | sku | custom_meta
+				'product_id_mapping'  => 'format', // format (item_id_format template) | custom_meta
+				'item_id_format'      => '{id}',
+				'excluded_product_types' => [ 'grouped', 'external', 'subscription', 'variable-subscription', 'booking', 'accommodation-booking' ],
+				'excluded_categories' => [],
 				'custom_meta_field'   => '',
 				'privacy_policy_url'  => get_privacy_policy_url(),
 				'terms_of_service_url'=> '',

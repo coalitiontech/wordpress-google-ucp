@@ -1,0 +1,124 @@
+<?php
+/**
+ * Which products may be bought through Google UCP checkout.
+ *
+ * Used by checkout (item_ineligible) and by the supplementary feed (native_commerce /
+ * checkout_eligibility), so both always agree.
+ * https://developers.google.com/merchant/ucp/guides/overview/error-codes (item_ineligible)
+ *
+ * @package Coalition\GoogleUCP
+ */
+
+declare( strict_types=1 );
+
+namespace Coalition\GoogleUCP;
+
+defined( 'ABSPATH' ) || exit;
+
+/**
+ * Product eligibility rules.
+ */
+final class Eligibility {
+
+	/**
+	 * Product meta: "yes" excludes the product (and its variations) from Google checkout.
+	 */
+	public const EXCLUDE_META = '_cucp_exclude';
+
+	/**
+	 * Product types excluded by default: they need steps a native checkout cannot do (choose
+	 * dates, recurring billing, external purchase, several products).
+	 */
+	public const DEFAULT_EXCLUDED_TYPES = [ 'grouped', 'external', 'subscription', 'variable-subscription', 'booking', 'accommodation-booking' ];
+
+	/**
+	 * Reason a product cannot be sold through Google, or '' if it can.
+	 *
+	 * Reasons: variable_parent, any_attribute, product_type, category, excluded, not_published,
+	 * not_purchasable.
+	 *
+	 * @param \WC_Product $product Product or variation.
+	 * @return string
+	 */
+	public static function reason( \WC_Product $product ): string {
+		$parent = $product->get_parent_id() ? wc_get_product( $product->get_parent_id() ) : $product;
+		$parent = $parent instanceof \WC_Product ? $parent : $product;
+		$reason = '';
+
+		if ( $product->is_type( 'variable' ) || $product->is_type( 'variable-subscription' ) ) {
+			$reason = 'variable_parent'; // The platform must send the variation id.
+		} elseif ( in_array( $parent->get_type(), self::excluded_types(), true ) || in_array( $product->get_type(), self::excluded_types(), true ) ) {
+			$reason = 'product_type';
+		} elseif ( 'publish' !== $parent->get_status() || '' !== (string) get_post_field( 'post_password', $parent->get_id() ) ) {
+			$reason = 'not_published';
+		} elseif ( 'yes' === $parent->get_meta( self::EXCLUDE_META ) || 'yes' === $product->get_meta( self::EXCLUDE_META ) ) {
+			$reason = 'excluded';
+		} elseif ( array_intersect( array_map( 'intval', $parent->get_category_ids() ), self::excluded_categories() ) ) {
+			$reason = 'category';
+		} elseif ( $product instanceof \WC_Product_Variation && in_array( '', array_map( 'strval', $product->get_variation_attributes() ), true ) ) {
+			$reason = 'any_attribute'; // "Any colour" variations need a choice the platform cannot send.
+		} elseif ( ! $product->is_purchasable() ) {
+			$reason = 'not_purchasable';
+		}
+
+		/**
+		 * Filter the eligibility of a product for Google UCP checkout ('' = eligible).
+		 *
+		 * @param string      $reason  Reason code or ''.
+		 * @param \WC_Product $product Product.
+		 */
+		return (string) apply_filters( 'cucp_product_ineligible_reason', $reason, $product );
+	}
+
+	/**
+	 * Eligible for Google UCP checkout (stock is checked separately).
+	 *
+	 * @param \WC_Product $product Product.
+	 * @return bool
+	 */
+	public static function is_eligible( \WC_Product $product ): bool {
+		return '' === self::reason( $product );
+	}
+
+	/**
+	 * Excluded product types (setting excluded_product_types).
+	 *
+	 * @return string[]
+	 */
+	public static function excluded_types(): array {
+		$settings = get_option( 'cucp_settings', [] );
+		$types    = is_array( $settings ) && isset( $settings['excluded_product_types'] ) && is_array( $settings['excluded_product_types'] )
+			? $settings['excluded_product_types']
+			: self::DEFAULT_EXCLUDED_TYPES;
+		return array_values( array_map( 'strval', $types ) );
+	}
+
+	/**
+	 * Excluded category ids (setting excluded_categories).
+	 *
+	 * @return int[]
+	 */
+	public static function excluded_categories(): array {
+		$settings = get_option( 'cucp_settings', [] );
+		$ids      = is_array( $settings ) && isset( $settings['excluded_categories'] ) && is_array( $settings['excluded_categories'] ) ? $settings['excluded_categories'] : [];
+		return array_values( array_filter( array_map( 'intval', $ids ) ) );
+	}
+
+	/**
+	 * Product types the admin can exclude: WooCommerce's types plus known extension types.
+	 *
+	 * @return array<string, string> type => label
+	 */
+	public static function known_types(): array {
+		$types = function_exists( 'wc_get_product_types' ) ? wc_get_product_types() : [];
+		$extra = [
+			'subscription'          => __( 'Simple subscription', 'coalition-google-ucp' ),
+			'variable-subscription' => __( 'Variable subscription', 'coalition-google-ucp' ),
+			'booking'               => __( 'Bookable product', 'coalition-google-ucp' ),
+			'accommodation-booking' => __( 'Accommodation booking', 'coalition-google-ucp' ),
+			'bundle'                => __( 'Product bundle', 'coalition-google-ucp' ),
+			'composite'             => __( 'Composite product', 'coalition-google-ucp' ),
+		];
+		return $types + $extra;
+	}
+}

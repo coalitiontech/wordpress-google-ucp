@@ -64,7 +64,7 @@ just additions.
 | 3 Loyalty | Loyalty | Out of scope | none | https://developers.google.com/merchant/ucp/guides/overview/loyalty | Optional. |
 | 3 AP2 | AP2 mandate | Out of scope | none | https://www.rfc-editor.org/rfc/rfc8785 | Optional; not declared. |
 | 3 MCP | MCP / A2A transport | Out of scope | none | https://developers.google.com/merchant/ucp/guides/overview/mcp-transport | REST only. |
-| 4 WC mapping | Simple vs variable; concrete variation IDs | Partial | class-session-manager.php:318-348 | https://developer.woocommerce.com/docs/ | Accepts any ID incl. variable *parents* (no variation attributes, price may be a range). No variation check, no `variant_option`. Custom-meta lookup uses `WP_Query` (variations may not be found with `post_status=publish`). |
+| 4 WC mapping | Simple vs variable; concrete variation IDs | Done | class-product-ids.php; class-eligibility.php; class-session-manager.php (resolve_line_items) | https://developers.google.com/merchant/ucp/guides/overview/error-codes | Step 8: variation ids are sold as their own items (title with attributes, variation price, parent image fallback, order line keeps the variation). Variable parents and "any attribute" variations return `item_ineligible`. |
 | 4 WC mapping | Sessions in custom table | Done | class-activator.php:42-57; session-manager.php:89-101 | same | Good. |
 | 4 WC mapping | Tax from WC engine | Done | class-cart-calculator.php | same | Fixed 2026-12-18, branch `feat/google-mvp`: WooCommerce cart tax (classes, compound, shipping tax). Cache leak removed (B8). |
 | 4 WC mapping | Shipping from WC engine | Done | class-cart-calculator.php | same | See Fulfillment row. |
@@ -87,8 +87,8 @@ just additions.
 | 5 Security | PCI scope | Partial | class-payment-handler.php | same | Raw card not handled (token only). Tokens are not logged. Good. Sandbox mock accepts anything. |
 | 6 Merchant Center | Supplementary feed (generator, URL, schedule) | Missing | none; settings.php:306 "Feed" tab is ID mapping only | https://developers.google.com/merchant/ucp/guides/overview/merchant-center | No feed generator at all. |
 | 6 Merchant Center | `native_commerce(checkout_eligibility)`, `merchant_item_id`, `consumer_notice`, `variant_option` | Missing | none | https://support.google.com/merchants/answer/17251586 | Attribute confirmed on Google's help page (`native_commerce` group with `checkout_eligibility` boolean). Others not opened. |
-| 6 Merchant Center | ID mapping (feed ID to checkout ID) | Partial | class-session-manager.php:312-348; settings.php:334-351 | same | Setting exists: id / sku / meta key. Nothing verifies that the IDs match what the existing Google feed plugin emits. |
-| 6 Merchant Center | Per-product / category eligibility | Missing | none | same | Every in-stock product is purchasable; subscriptions, bookings, etc. are not excluded. |
+| 6 Merchant Center | ID mapping (feed ID to checkout ID) | Done | class-product-ids.php; settings.php (Products & feed tab) | https://developers.google.com/merchant/ucp/guides/overview/merchant-center | Step 8: one id template for checkout and feed (`{id}`, `{parent_id}`, `{sku}`, `{parent_sku}` with any prefix/suffix, e.g. `woocommerce_gpf_{id}`, `gla_{id}`), or a custom meta key. Reverse lookup is confirmed by rebuilding the id. Old `id`/`sku` settings map to `{id}`/`{sku}`. Preview table of latest products. Feed plugin still unknown: set the template to match it. |
+| 6 Merchant Center | Per-product / category eligibility | Done | class-eligibility.php; admin/class-product-fields.php | https://developers.google.com/merchant/ucp/guides/overview/error-codes | Step 8: excluded product types (default grouped, external, subscriptions, bookings), excluded categories, per-product checkbox (applies to variations), unpurchasable products; filter `cucp_product_ineligible_reason`. Checkout returns `item_ineligible`; drafts/private look like `item_unavailable`. |
 | 6 Merchant Center | SLOs (p95 create ≤4 s, update ≤5 s, complete ≤10 s) | Not measured | none | same | No timing, no metrics. Tax/shipping cached 10 min via transient. |
 | 7 Testing | PHPUnit / WP_UnitTestCase | Partial | tests/phpunit/ (35 tests) | https://make.wordpress.org/cli/handbook/misc/plugin-unit-tests/ | Done 2026-12-18 (branch chore/test-tooling): real WordPress 7.2 + WooCommerce 10.8 + plugin, test DB `ucp_test`. Covers auth keys, discovery (characterization), sessions, payment handler, REST `/complete`, REST item errors on create/update. Still missing: tax, shipping, signatures (RFC 9421), idempotency, webhooks, feed, settings. |
 | 7 Testing | ucp-schema in CI; conformance suite | Missing | none | https://github.com/Universal-Commerce-Protocol/conformance | Not run. Result: 0 of N (cannot pass until profile shape is fixed). |
@@ -174,7 +174,7 @@ Order is by launch risk: money safety first, then what Google needs to call you 
 | 5 | ~~Prices, tax, shipping, coupons via WooCommerce; stock; re-price at complete~~ (B7, B8, B9, B20) | Done |
 | 6 | ~~Google Pay charge via the WooCommerce Stripe Gateway; tokenization config; `payment_ineligible`; B13; lock timeout + admin release~~ | Done |
 | 7 | ~~Order webhooks: Google endpoint, RFC 9421 signing, `Webhook-Id`/`Webhook-Timestamp`, full order entity, retries as settings (B6, B16)~~ | Done |
-| 8 | Variations + product eligibility (type/category/product) | 2–3 d |
+| 8 | ~~Variations + product eligibility (type/category/product); shared item-id format~~ | Done |
 | 9 | Merchant Center supplementary feed (`native_commerce`, scheduled, protected URL); needs the feed plugin name | 4–5 d |
 | 10 | Tests for steps 1–9 (deferred by decision: functionality first) | 4–5 d |
 | 11 | Admin restructure to the AGENTS.md tabs on the Settings API (fixes the save handler) | 4–5 d |
@@ -196,7 +196,7 @@ Dropped from the earlier plan (out of scope): cart, identity linking, loyalty, c
 1. Which existing Google feed plugin is on the store, and what ID format does it emit (product ID, SKU, `woocommerce_gpf_`-style, variation IDs)? Required before the feed and the ID mapping can be finished.
 2. ~~Which Google auth method?~~ Decided 2026-12-18: `X-API-Key` for launch, OAuth 2.0 post-launch. (It decided the auth step.)
 3. ~~Which PSP?~~ Decided 2026-12-18: WooCommerce Stripe Gateway. The dev site was updated to WooCommerce 11.4.1 + Stripe Gateway 11.3.0 (Stripe 11.x refuses to start on WooCommerce < 11.1). Production needs the same.
-4. Are subscription, bookable or personalised products sold? They must be marked ineligible.
+4. Are subscription, bookable or personalised products sold? Subscriptions, bookings, grouped and external products are excluded by default (step 8); personalised products need the per-product exclude checkbox or a category exclusion.
 5. 2026-04-08 vs 2026-08-25: not compared (latest page unavailable at audit time). Google's updates page mentions a grocery guide for 2026-08-25 and mandatory `Webhook-Id`/`Webhook-Timestamp` headers on the order webhook since June 2026. Re-check the schema diff before coding.
 6. Spec still moving: Google's updates page shows changes in each month of 2026 (promo codes, risk signals, loyalty, webhook ack/retry rules). Pin the version and re-audit before launch.
 
@@ -241,9 +241,16 @@ Proposed final structure (option names keep the `cucp_` prefix): the AGENTS.md t
 
 ## 9. Next step
 
-Steps 6 and 7 done. Next: steps 8 (variations, eligibility) and 9 (supplementary feed).
+Steps 6, 7 and 8 done. Next: step 9 (supplementary feed).
 
 ## 10. Change log
+
+### 2026-12-18: Google MVP step 8, variations and eligibility (branch `feat/google-mvp`)
+
+- `ProductIds`: one Google item-id format for checkout and feed (template with `{id}`, `{parent_id}`, `{sku}`, `{parent_sku}` and any prefix, or a custom meta key); lookups are confirmed by rebuilding the id, so a wrong prefix or junk never matches.
+- `Eligibility`: variable parents, "any attribute" variations, excluded types (default grouped, external, subscription, variable-subscription, booking, accommodation-booking), excluded categories, per-product "Exclude from Google UCP checkout" (product edit screen; applies to variations), not purchasable. Checkout returns Google's `item_ineligible`; unpublished products return `item_unavailable` without their name.
+- Variations: title with attributes, variation price, parent image fallback; order line keeps the variation.
+- Admin: "Products & feed" tab replaces "Feed & Product Mapping" (ID source/format, eligibility, preview of latest products' ids). The save handler now saves only the submitted tab's fields (no hidden copies of other tabs).
 
 ### 2026-12-18: Google MVP step 7, order webhooks (branch `feat/google-mvp`)
 

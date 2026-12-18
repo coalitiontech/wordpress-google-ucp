@@ -571,10 +571,6 @@ class SessionManager {
 	 * @return array|\WP_Error Resolved items, or a WP_Error carrying UCP messages (see UcpMessages).
 	 */
 	private function resolve_line_items( array $line_items, array $existing_ids = [] ): array|\WP_Error {
-		$settings = get_option( 'cucp_settings', [] );
-		$mapping_mode = $settings['product_id_mapping'] ?? 'id';
-		$custom_meta_key = $settings['custom_meta_field'] ?? '';
-
 		$resolved = [];
 		$problems = [];
 		$used_ids = [];
@@ -586,37 +582,23 @@ class SessionManager {
 			$raw_id = isset( $item['item']['id'] ) && is_scalar( $item['item']['id'] ) ? (string) $item['item']['id'] : '';
 			$qty    = max( 1, (int) ( $item['quantity'] ?? 1 ) );
 
-			$product = null;
-
-			if ( 'sku' === $mapping_mode ) {
-				$product_id = wc_get_product_id_by_sku( (string) $raw_id );
-				if ( $product_id ) {
-					$product = wc_get_product( $product_id );
-				}
-			} elseif ( 'custom_meta' === $mapping_mode && ! empty( $custom_meta_key ) ) {
-				$query = new \WP_Query( [
-					'post_type'      => [ 'product', 'product_variation' ],
-					'post_status'    => 'publish',
-					'posts_per_page' => 1,
-					'meta_query'     => [
-						[
-							'key'   => sanitize_key( $custom_meta_key ),
-							'value' => sanitize_text_field( $raw_id ),
-						],
-					],
-					'fields'         => 'ids',
-				] );
-				if ( ! empty( $query->posts[0] ) ) {
-					$product = wc_get_product( $query->posts[0] );
-				}
-			} else {
-				// Default: numeric ID.
-				$product = wc_get_product( absint( $raw_id ) );
-			}
+			// Same id format as the Merchant Center feed (ProductIds), confirmed by rebuilding it.
+			$product = ProductIds::resolve( $raw_id );
 
 			if ( ! $product || ! $product->exists() ) {
 				// Never echo the agent-supplied id back.
 				$problems[] = [ 'position' => $position, 'code' => 'item_unavailable', 'name' => '' ];
+				continue;
+			}
+
+			$ineligible = Eligibility::reason( $product );
+			if ( 'not_published' === $ineligible ) {
+				// Drafts and private products look like unknown items (their name is not revealed).
+				$problems[] = [ 'position' => $position, 'code' => 'item_unavailable', 'name' => '' ];
+				continue;
+			}
+			if ( '' !== $ineligible ) {
+				$problems[] = [ 'position' => $position, 'code' => 'item_ineligible', 'name' => wp_strip_all_tags( $product->get_name() ) ];
 				continue;
 			}
 
@@ -639,7 +621,7 @@ class SessionManager {
 				'unit_price' => 0, // Set by recalculate_session() from the WooCommerce cart.
 				'is_virtual' => $product->is_virtual(),
 				'sku'        => $product->get_sku(),
-				'image_url'  => (string) wp_get_attachment_image_url( (int) $product->get_image_id(), 'medium' ),
+				'image_url'  => self::image_url( $product ),
 			];
 		}
 
@@ -652,6 +634,21 @@ class SessionManager {
 		}
 
 		return $resolved;
+	}
+
+	/**
+	 * Product image (variations without their own image use the parent's).
+	 *
+	 * @param \WC_Product $product Product or variation.
+	 * @return string
+	 */
+	private static function image_url( \WC_Product $product ): string {
+		$image_id = (int) $product->get_image_id();
+		if ( ! $image_id && $product->get_parent_id() ) {
+			$parent   = wc_get_product( $product->get_parent_id() );
+			$image_id = $parent instanceof \WC_Product ? (int) $parent->get_image_id() : 0;
+		}
+		return $image_id ? (string) wp_get_attachment_image_url( $image_id, 'medium' ) : '';
 	}
 
 	/**
@@ -674,6 +671,12 @@ class SessionManager {
 					? sprintf( __( "The item '%s' is out of stock. Remove it from your cart to continue.", 'coalition-google-ucp' ), $problem['name'] )
 					/* translators: %s: product name. */
 					: sprintf( __( "Unfortunately, the item '%s' is out of stock.", 'coalition-google-ucp' ), $problem['name'] );
+			} elseif ( 'item_ineligible' === $problem['code'] ) {
+				$content = $multi
+					/* translators: %s: product name. */
+					? sprintf( __( "The item '%s' can't be bought through this checkout. Remove it from your cart to continue.", 'coalition-google-ucp' ), $problem['name'] )
+					/* translators: %s: product name. */
+					: sprintf( __( "The item '%s' can't be bought through this checkout.", 'coalition-google-ucp' ), $problem['name'] );
 			} else {
 				$content = $multi
 					? __( "An item in your cart couldn't be found. Remove it from your cart to continue.", 'coalition-google-ucp' )

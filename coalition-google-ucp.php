@@ -153,6 +153,7 @@ final class Plugin {
 		if ( is_admin() ) {
 			$this->settings    = new Admin\Settings();
 			$this->diagnostics = new Admin\Diagnostics( $this->discovery, $this->auth );
+			new Admin\ProductFields();
 		}
 	}
 
