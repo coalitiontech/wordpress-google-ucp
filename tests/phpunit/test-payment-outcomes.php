@@ -179,7 +179,7 @@ class Test_Payment_Outcomes extends Cucp_Test_Case {
 		WC_Stripe_API::$found = $this->stripe_intent( $session, 'pi_first' );
 		$this->expire_lock( $session['id'] );
 		$this->assertSame( 'completed', $manager->recover_stuck_session( $session['id'] ) );
-		$this->assertContains( 'payment_intents/pi_first', WC_Stripe_API::$paths, 'Re-fetched by id before linking.' );
+		$this->assertContains( 'payment_intents/pi_first?expand[]=latest_charge', WC_Stripe_API::$paths, 'Re-fetched by id, with its charge, before linking.' );
 
 		// Search shows succeeded, the by-id fetch has another amount: never linked, never charged again.
 		[ $session ]                        = $this->timed_out_session();

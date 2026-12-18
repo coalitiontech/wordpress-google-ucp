@@ -78,6 +78,9 @@ class WC_Stripe_API {
 	/** @var array<string, string> Create idempotency key => PaymentIntent id (Stripe replays them). */
 	public static array $keys = [];
 
+	/** @var array<string, array> Charge fields by charge id (refunded, amount_refunded, disputed, status). */
+	public static array $charges = [];
+
 	/** @var callable|null Called with ( api ) before each POST (another process acting meanwhile). */
 	public static $on_request = null;
 
@@ -102,6 +105,7 @@ class WC_Stripe_API {
 		self::$intents               = [];
 		self::$keys                  = [];
 		self::$on_request            = null;
+		self::$charges               = [];
 		self::$on_retrieve           = null;
 		WC_Stripe_Helper::$connected = false;
 		WC_Stripe_Mode::$test        = true;
@@ -129,22 +133,42 @@ class WC_Stripe_API {
 		return self::$intents[ $id ];
 	}
 
+	/** Replace a latest_charge id with a charge object (as expand[]=latest_charge does). */
+	private static function expand( $intent, bool $expand ) {
+		if ( ! $expand || ! is_object( $intent ) || ! is_string( $intent->latest_charge ?? null ) || $intent instanceof WP_Error ) {
+			return $intent;
+		}
+		$id                    = $intent->latest_charge;
+		$intent->latest_charge = (object) array_merge(
+			[
+				'id'              => $id,
+				'status'          => 'succeeded',
+				'refunded'        => false,
+				'amount_refunded' => 0,
+				'disputed'        => false,
+			],
+			self::$charges[ $id ] ?? []
+		);
+		return $intent;
+	}
+
 	public static function retrieve( $api ) {
 		self::$paths[] = (string) $api;
 		if ( self::$on_retrieve ) {
 			call_user_func( self::$on_retrieve, (string) $api );
 		}
 		if ( preg_match( '#^payment_intents/([^/?]+)(\?.*)?$#', (string) $api, $m ) && 'search' !== $m[1] ) {
-			// Retrieve by id (strongly consistent).
+			// Retrieve by id (strongly consistent), expand[]=latest_charge honoured.
+			$expand = str_contains( (string) $api, 'expand[]=latest_charge' );
 			if ( array_key_exists( $m[1], self::$by_id ) ) {
-				return self::$by_id[ $m[1] ];
+				return self::expand( self::$by_id[ $m[1] ], $expand );
 			}
 			if ( isset( self::$intents[ $m[1] ] ) ) {
-				return clone self::$intents[ $m[1] ];
+				return self::expand( clone self::$intents[ $m[1] ], $expand );
 			}
 			foreach ( array_merge( self::$found ? [ self::$found ] : [], self::$listed ) as $intent ) {
 				if ( is_object( $intent ) && ( $intent->id ?? '' ) === $m[1] ) {
-					return $intent;
+					return self::expand( clone $intent, $expand );
 				}
 			}
 			return (object) [ 'error' => (object) [ 'type' => 'invalid_request_error', 'code' => 'resource_missing' ] ];
