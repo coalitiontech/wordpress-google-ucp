@@ -81,7 +81,7 @@ developers.google.com/merchant/ucp require it.
 - Unit/integration tests added and passing; lint and static analysis clean
 - Configurable in the dashboard, where it makes sense
 - Security checklist passed (below), except inbound RFC 9421 signature verification
-  (see the note there)
+  (see the note below)
 - `docs/ucp-status.md` and `CHANGELOG.md` updated
 
 Inbound RFC 9421 verification is **deferred post-launch** (decision 2026-12-18, see

@@ -17,15 +17,28 @@ cart, identity linking, loyalty, MCP and A2A are not offered.
 - **Requirements:** WooCommerce 11.0 or later (was 9.0), because the
   WooCommerce Stripe Gateway used for Google Pay requires 11.x. PHP 8.2 and
   WordPress 6.5 minimums are unchanged.
-- **Database:** schema 1.1.0 adds the table `wp_cucp_idempotency`. It is created
-  automatically on the first request after updating (no manual step).
+- **Database:** schema 1.1.2, applied automatically on the first request after
+  updating (no manual step): the table `wp_cucp_idempotency`; delivery state
+  columns on `wp_cucp_webhook_logs` (existing rows are classified); and
+  encrypted session payloads with an email hash column (existing rows are
+  encrypted).
+- **Environment:** there is no default any more. New installs must choose
+  Sandbox or Production on the General tab; until then the UCP endpoints answer
+  503. The choice must match the WooCommerce Stripe Gateway mode (Sandbox =
+  test, Production = live). Existing installs keep their stored value, but a
+  mismatch now answers 503 instead of a warning.
+- **HTTPS** is required in every environment, except on localhost.
+- **Webhooks:** the "Delivery attempts" setting (`webhook_max_attempts`) is
+  replaced by "Retry for (hours)" (`webhook_retry_hours`, default 24).
+- **Platform profiles** are only fetched from the "Trusted platform hosts"
+  (default `ucp.goog`, `google.com`, `googleapis.com` and their subdomains).
 - **Settings:** the single legacy option is split into one option per settings
   tab on first load; existing values are kept.
 - **Authentication:** UCP requests now need the `X-API-Key` header. Generate the
   key on the Security tab or define `CUCP_API_KEY` in wp-config.php.
 - **Payments:** the mock-payment path is gone. Payments are charged through the
   WooCommerce Stripe Gateway (Google Pay). Simulated payments exist only in
-  sandbox mode, which is blocked in Production.
+  sandbox mode, and only with the Sandbox environment and Stripe in test mode.
 - **Breaking for custom code:** `PaymentAdapterInterface` has a new
   `is_available()` method; `price_changed` is replaced by Google's
   `totals_changed`.
@@ -99,11 +112,45 @@ cart, identity linking, loyalty, MCP and A2A are not offered.
     logs, expired sessions and idempotency keys.
   - `uninstall.php` removes the plugin's tables, options, scheduled jobs and
     feed files. Define `CUCP_KEEP_DATA_ON_UNINSTALL` to keep them.
+  - Checkout session payloads (buyer name, email, phone, addresses) are
+    encrypted at rest.
+  - WordPress personal data exporter and eraser for checkout sessions and
+    stored webhook payloads, and suggested privacy policy text.
 
 ### Changed
 
 - `/complete` claims the session atomically, so a session can never be charged
-  twice. A stale lock is recovered after a timeout you can set.
+  twice. A stale lock is recovered after a timeout you can set (minimum and
+  default 180 s, above Stripe's 70 s request timeout).
+- Review fixes (independent review of this branch):
+  - **Unknown payment outcomes.** A Stripe timeout, network error, `api_error`
+    or a `processing` PaymentIntent is treated as unknown, not failed. The
+    order stays pending, the session stays `complete_in_progress`, and the
+    payment is reconciled through Stripe (PaymentIntent search by session
+    metadata) before any retry. The Stripe idempotency key depends on the
+    session and the payment attempt (it advances only after Stripe confirmed
+    nothing was charged), not on the token.
+  - **Status guards.** Update, cancel, completion and revalidation write with
+    `WHERE status IN (...)`, so a request that loses a race to `/complete` gets
+    409 and changes nothing.
+  - **The order is the approved checkout.** The order is built from the same
+    calculation as the session (fees included, the chosen shipping rate, the
+    approved address for tax), and the order total is charged. Any difference
+    from the approved total, or a coupon that no longer applies: nothing is
+    charged and the response is `totals_changed`.
+  - **Stuck sessions recover by themselves.** A job every 5 minutes reconciles
+    sessions left in `complete_in_progress` with Stripe. Idempotency keys whose
+    request never finished expire after the lock timeout.
+  - **Idempotency storage failures** answer 503 and the request does not run;
+    409, 429 and 5xx responses are not stored. New setting "Require
+    Idempotency-Key" (default off); a missing key is logged.
+  - **Order webhooks are not lost.** Undelivered events are kept and retried
+    with backoff (30 s doubling, at most 1 h) for 24 hours, also while the
+    partner ID or API key is missing. Events of one order are sent in order,
+    and an older snapshot is never sent after a newer one. The Overview tab
+    alerts when events fail.
+  - **Platform profile fetches** are HTTPS only, from trusted hosts only, with
+    `wp_safe_remote_get`, in every environment (SSRF).
 - Every bad line item is reported in one response as `messages[]` with paths,
   instead of failing on the first one.
 - Webhook and lock timestamps are in UTC. `Webhook-Timestamp` uses RFC 3339
@@ -116,16 +163,25 @@ cart, identity linking, loyalty, MCP and A2A are not offered.
 - A fatal error at shutdown from WooCommerce's cart session hooks after a
   checkout recalculation (found by the conformance suite).
 - `esc_url_raw` stripped the `{partner_id}` placeholder from the webhook URL.
+- A shipping option other than the first was ignored when totals were
+  calculated (found by the new order-totals tests).
 
 ### Removed
 
 - The mock-payment fallback. Cart and identity-linking capabilities were
   removed from the profile (out of scope for Google UCP checkout).
 
+### Not included yet
+
+- Inbound RFC 9421 request signature verification, OAuth 2.0 bearer tokens and
+  failed-auth rate limiting: deferred post-launch (Google lists request signing
+  as optional; launch authentication is the `X-API-Key` header).
+
 ### Verification
 
-- PHPUnit: 156 tests, 1,031 assertions (real WordPress and WooCommerce,
-  database `ucp_test`). PHPStan: no new findings. PHPCS: 0 errors.
+- PHPUnit: 207 tests, 1,339 assertions (real WordPress and WooCommerce,
+  database `ucp_test`), including a simulated Stripe timeout and the
+  update/cancel races. PHPStan: no new findings. PHPCS: 0 errors.
 - Stripe test mode, on demand (`composer test:stripe-live`): 9 of 9 pass on
   WooCommerce 11.4.1 with Stripe Gateway 11.3.0.
 - UCP conformance suite on localhost: 131 tests, 11 failures, 0 errors.
