@@ -333,6 +333,12 @@ class Settings {
 					'help'  => __( 'Order created, shipped and delivered are required by Google and always sent while order webhooks are on (Capabilities tab). Cancellations, refunds, returns and disputes are recommended.', 'coalition-google-ucp' ),
 					'ref'   => $docs . 'guides/overview/order-lifecycle',
 				],
+				'tracking_url_templates' => [
+					'label' => __( 'Tracking URL per carrier', 'coalition-google-ucp' ),
+					'type'  => 'textarea',
+					'help'  => __( 'Google requires tracking_number and tracking_url on shipped events. One carrier per line: "Carrier | https://...{tracking_number}...". Used when the order has a tracking number but no tracking link: the link from WooCommerce Shipment Tracking (custom link, or the provider link it builds) comes first. Carrier names match the Shipment Tracking provider, ignoring case, spaces and dashes. HTTPS only.', 'coalition-google-ucp' ),
+					'ref'   => $docs . 'guides/overview/order-lifecycle',
+				],
 			],
 			'cucp_feed'     => [
 				'feed_enabled'         => [
@@ -507,6 +513,9 @@ class Settings {
 				case 'url':
 					$clean[ $key ] = esc_url_raw( trim( (string) $value ) );
 					break;
+				case 'textarea':
+					$clean[ $key ] = null === $value ? (string) ( $current[ $key ] ?? $defaults[ $key ] ) : sanitize_textarea_field( (string) $value );
+					break;
 				case 'product_types':
 					$types         = array_map( 'sanitize_key', array_map( 'strval', (array) $value ) );
 					$clean[ $key ] = array_values( array_intersect( $types, array_keys( Eligibility::known_types() ) ) );
@@ -554,6 +563,13 @@ class Settings {
 				$clean['webhook_url'] = str_replace( '%7Bpartner_id%7D', '{partner_id}', esc_url_raw( $raw, [ 'https' ] ) );
 				if ( '' !== trim( (string) ( $input['webhook_url'] ?? '' ) ) && '' === $clean['webhook_url'] ) {
 					self::notice( $group, 'cucp_webhook_https', __( 'The webhook URL must use HTTPS. Google\'s endpoint is used.', 'coalition-google-ucp' ), 'error' );
+				}
+				// Keep only well-formed "Carrier | https://...{tracking_number}..." lines.
+				[ $templates, $dropped ]         = OrderWebhooks::parse_tracking_templates( (string) $clean['tracking_url_templates'] );
+				$clean['tracking_url_templates'] = implode( "\n", array_map( static fn( $t ) => $t['carrier'] . ' | ' . $t['url'], $templates ) );
+				if ( $dropped > 0 ) {
+					/* translators: %d: number of lines. */
+					self::notice( $group, 'cucp_tracking_templates', sprintf( __( '%d tracking URL line(s) were ignored: each line needs a carrier, "|", and an HTTPS URL containing {tracking_number}.', 'coalition-google-ucp' ), $dropped ), 'error' );
 				}
 				break;
 		}
@@ -663,6 +679,9 @@ class Settings {
 				break;
 			case 'checkbox':
 				echo '<label><input type="checkbox" id="' . esc_attr( $id ) . '" name="' . esc_attr( $name ) . '" value="yes"' . checked( 'yes', (string) $value, false ) . ' /> ' . esc_html( (string) ( $field['checkbox'] ?? '' ) ) . '</label>';
+				break;
+			case 'textarea':
+				echo '<textarea class="large-text code" rows="5" id="' . esc_attr( $id ) . '" name="' . esc_attr( $name ) . '">' . esc_textarea( (string) $value ) . '</textarea>';
 				break;
 			case 'number':
 				echo '<input type="number" class="small-text" id="' . esc_attr( $id ) . '" name="' . esc_attr( $name ) . '" min="' . esc_attr( (string) $field['min'] ) . '" max="' . esc_attr( (string) $field['max'] ) . '" value="' . esc_attr( (string) $value ) . '" />';
@@ -983,6 +1002,21 @@ class Settings {
 				</p>
 			</div>
 		<?php endif; ?>
+		<?php
+		$untracked = OrderWebhooks::shipped_without_tracking();
+		if ( [] !== $untracked ) :
+			?>
+			<div class="notice notice-warning inline">
+				<p>
+					<strong><?php esc_html_e( 'Shipped orders were sent to Google without tracking.', 'coalition-google-ucp' ); ?></strong>
+					<?php esc_html_e( 'Google requires a tracking number and URL on shipped events (it uses them to group items on "My orders"). Add tracking with WooCommerce Shipment Tracking or a carrier URL template (Webhooks tab), then use the order action "Google UCP: send shipped again with tracking". Last 30 days:', 'coalition-google-ucp' ); ?>
+					<?php
+					$links = array_map( [ self::class, 'order_link' ], $untracked );
+					echo wp_kses_post( implode( ', ', $links ) );
+					?>
+				</p>
+			</div>
+		<?php endif; ?>
 		<h2><?php esc_html_e( 'Health checks', 'coalition-google-ucp' ); ?></h2>
 		<?php
 		MerchantCenterChecklist::render();
@@ -990,6 +1024,18 @@ class Settings {
 		if ( $diagnostics ) {
 			$diagnostics->render_health_checks();
 		}
+	}
+
+	/**
+	 * Link to an order's edit screen (HPOS or posts), for admin notices.
+	 *
+	 * @param int $order_id Order id.
+	 * @return string HTML.
+	 */
+	public static function order_link( int $order_id ): string {
+		$order = wc_get_order( $order_id );
+		$url   = $order instanceof \WC_Order ? $order->get_edit_order_url() : '';
+		return '' === $url ? '#' . esc_html( (string) $order_id ) : '<a href="' . esc_url( $url ) . '">#' . esc_html( (string) $order_id ) . '</a>';
 	}
 
 	/**

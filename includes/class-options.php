@@ -69,6 +69,7 @@ final class Options {
 			'webhook_url'          => '',
 			'webhook_retry_hours'  => 24,
 			'webhook_events'       => [ 'cancellation', 'refund', 'return', 'dispute' ],
+			'tracking_url_templates' => "UPS | https://www.ups.com/track?tracknum={tracking_number}\nUSPS | https://tools.usps.com/go/TrackConfirmAction?tLabels={tracking_number}\nFedEx | https://www.fedex.com/fedextrack/?trknbr={tracking_number}\nDHL | https://www.dhl.com/global-en/home/tracking/tracking-express.html?tracking-id={tracking_number}",
 		],
 		'cucp_feed'     => [
 			'feed_enabled'         => 'no',

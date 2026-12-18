@@ -21,6 +21,11 @@ defined( 'ABSPATH' ) || exit;
  */
 class OrderWebhooks {
 
+	/**
+	 * Order meta: the order was sent to Google as shipped without tracking (time, ISO 8601).
+	 */
+	public const NO_TRACKING_META = '_cucp_shipped_without_tracking';
+
 	public const ACTION_HOOK          = 'cucp_dispatch_order_webhook';
 	public const DEFAULT_URL          = 'https://shoppingdataintegration.googleapis.com/v1/webhooks/partners/{partner_id}/events/order';
 	public const DEFAULT_RETRY_HOURS  = 24;
@@ -88,6 +93,7 @@ class OrderWebhooks {
 		// Admin: "Google UCP: mark delivered" order action.
 		add_filter( 'woocommerce_order_actions', [ $this, 'add_order_actions' ], 10, 2 );
 		add_action( 'woocommerce_order_action_cucp_mark_delivered', [ $this, 'order_action_mark_delivered' ] );
+		add_action( 'woocommerce_order_action_cucp_send_tracking', [ $this, 'order_action_send_tracking' ] );
 
 		add_action( self::ACTION_HOOK, [ $this, 'execute_webhook_dispatch' ], 10, 2 );
 		add_action( SessionManager::SWEEP_HOOK, [ $this, 'run_sweep' ] );
@@ -162,7 +168,7 @@ class OrderWebhooks {
 			return;
 		}
 		if ( ! in_array( 'shipped', $types, true ) ) {
-			$this->record_fulfillment( $order, 'shipped', self::tracking_from_meta( $order ) );
+			$this->record_fulfillment( $order, 'shipped', self::tracking_for( $order ) );
 		}
 	}
 
@@ -200,7 +206,7 @@ class OrderWebhooks {
 			return;
 		}
 		if ( ( $order->has_shipping_address() || ! empty( $order->get_items( 'shipping' ) ) ) && ! in_array( 'shipped', $types, true ) ) {
-			$this->record_fulfillment( $order, 'shipped', self::tracking_from_meta( $order ) );
+			$this->record_fulfillment( $order, 'shipped', self::tracking_for( $order ) );
 		}
 		$this->record_fulfillment( $order, 'delivered' );
 	}
@@ -301,6 +307,9 @@ class OrderWebhooks {
 	public function add_order_actions( $actions, $order = null ) {
 		if ( $order instanceof \WC_Order && $this->is_ucp_order( $order ) ) {
 			$actions['cucp_mark_delivered'] = __( 'Google UCP: send "delivered" to Google', 'coalition-google-ucp' );
+			if ( '' !== (string) $order->get_meta( self::NO_TRACKING_META ) ) {
+				$actions['cucp_send_tracking'] = __( 'Google UCP: send "shipped" again with tracking', 'coalition-google-ucp' );
+			}
 		}
 		return $actions;
 	}
@@ -316,6 +325,22 @@ class OrderWebhooks {
 	}
 
 	/**
+	 * Order action: the order was sent as shipped without tracking; send "shipped" again now that
+	 * a tracking number and URL are known (Shipment Tracking or the carrier templates).
+	 *
+	 * @param \WC_Order $order Order.
+	 */
+	public function order_action_send_tracking( \WC_Order $order ): void {
+		$tracking = self::tracking_for( $order );
+		if ( empty( $tracking['tracking_number'] ) || empty( $tracking['tracking_url'] ) ) {
+			$order->add_order_note( __( 'Google UCP: no tracking number and URL found yet. Add tracking (WooCommerce Shipment Tracking), or a tracking URL template for the carrier on the Webhooks tab, then try again.', 'coalition-google-ucp' ) );
+			return;
+		}
+		$this->record_fulfillment( $order, 'shipped', $tracking );
+		$order->add_order_note( __( 'Google UCP: shipped event with tracking queued.', 'coalition-google-ucp' ) );
+	}
+
+	/**
 	 * Append a fulfillment event and queue the webhook.
 	 *
 	 * @param \WC_Order $order  Order.
@@ -323,9 +348,15 @@ class OrderWebhooks {
 	 * @param array     $fields Tracking fields.
 	 */
 	private function record_fulfillment( \WC_Order $order, string $type, array $fields = [] ): void {
-		if ( 'shipped' === $type && ( empty( $fields['tracking_number'] ) || empty( $fields['tracking_url'] ) ) ) {
-			// Google requires tracking_number and tracking_url on shipped events.
-			$this->logger->warning( 'Shipped event without tracking number/URL; Google may reject it', [ 'order_id' => $order->get_id() ] );
+		if ( 'shipped' === $type ) {
+			if ( empty( $fields['tracking_number'] ) || empty( $fields['tracking_url'] ) ) {
+				// Google requires tracking_number and tracking_url on shipped events: alert on Overview.
+				$this->logger->warning( 'Shipped event without tracking number/URL; Google may reject it', [ 'order_id' => $order->get_id() ] );
+				$order->update_meta_data( self::NO_TRACKING_META, gmdate( 'c' ) );
+			} else {
+				$order->delete_meta_data( self::NO_TRACKING_META );
+			}
+			$order->save();
 		}
 		$event = OrderEntity::add_fulfillment_event( $order, $type, $fields );
 		$this->enqueue( $order, $event['id'], $type );
@@ -351,18 +382,37 @@ class OrderWebhooks {
 	}
 
 	/**
-	 * Tracking from WooCommerce Shipment Tracking (first item), if that plugin is used.
+	 * Tracking for a shipped event. From WooCommerce Shipment Tracking (first item): its custom
+	 * link, else the provider link it builds for its built-in carriers (formatted_tracking_link;
+	 * it stores none for UPS, USPS and so on). Without a link, the carrier's URL template from the
+	 * Webhooks tab is filled in with the tracking number.
 	 *
 	 * @param \WC_Order $order Order.
 	 * @return array
 	 */
-	private static function tracking_from_meta( \WC_Order $order ): array {
-		$items = $order->get_meta( '_wc_shipment_tracking_items' );
-		$first = is_array( $items ) && isset( $items[0] ) && is_array( $items[0] ) ? $items[0] : [];
+	public static function tracking_for( \WC_Order $order ): array {
+		$items   = $order->get_meta( '_wc_shipment_tracking_items' );
+		$first   = is_array( $items ) && isset( $items[0] ) && is_array( $items[0] ) ? $items[0] : [];
+		$number  = (string) ( $first['tracking_number'] ?? '' );
+		$url     = (string) ( $first['custom_tracking_link'] ?? '' );
+		$carrier = (string) ( $first['tracking_provider'] ?? '' );
+		$carrier = '' !== $carrier ? $carrier : (string) ( $first['custom_tracking_provider'] ?? '' );
+		$tracker = [ 'WC_Shipment_Tracking_Actions', 'get_instance' ]; // WooCommerce Shipment Tracking, when active.
+		if ( '' === $url && [] !== $first && class_exists( $tracker[0] ) && is_callable( $tracker ) ) {
+			$actions = call_user_func( $tracker );
+			if ( is_object( $actions ) && method_exists( $actions, 'get_formatted_tracking_item' ) ) {
+				$formatted = (array) $actions->get_formatted_tracking_item( $order->get_id(), $first );
+				$url       = (string) ( $formatted['formatted_tracking_link'] ?? '' );
+				$carrier   = '' !== $carrier ? $carrier : (string) ( $formatted['formatted_tracking_provider'] ?? '' );
+			}
+		}
+		if ( '' === $url && '' !== $number ) {
+			$url = self::template_url( $carrier, $number );
+		}
 		$tracking = [
-			'tracking_number' => (string) ( $first['tracking_number'] ?? '' ),
-			'tracking_url'    => (string) ( $first['custom_tracking_link'] ?? '' ),
-			'carrier'         => (string) ( $first['tracking_provider'] ?? $first['custom_tracking_provider'] ?? '' ),
+			'tracking_number' => $number,
+			'tracking_url'    => $url,
+			'carrier'         => $carrier,
 		];
 		/**
 		 * Filter the tracking sent with a shipped event.
@@ -371,6 +421,86 @@ class OrderWebhooks {
 		 * @param \WC_Order $order    Order.
 		 */
 		return (array) apply_filters( 'cucp_order_tracking', $tracking, $order );
+	}
+
+	/**
+	 * Tracking URL from the carrier's template ('' if the carrier has none).
+	 *
+	 * @param string $carrier Carrier (Shipment Tracking provider name or slug).
+	 * @param string $number  Tracking number.
+	 * @return string
+	 */
+	public static function template_url( string $carrier, string $number ): string {
+		[ $templates ] = self::parse_tracking_templates( (string) Options::value( 'tracking_url_templates' ) );
+		$wanted        = self::carrier_key( $carrier );
+		foreach ( $templates as $template ) {
+			if ( '' !== $wanted && self::carrier_key( $template['carrier'] ) === $wanted ) {
+				return str_replace( '{tracking_number}', rawurlencode( $number ), $template['url'] );
+			}
+		}
+		return '';
+	}
+
+	/**
+	 * Carrier name for matching: lower case, letters and digits only ("Fed-Ex" = "fedex").
+	 *
+	 * @param string $carrier Carrier.
+	 * @return string
+	 */
+	private static function carrier_key( string $carrier ): string {
+		return (string) preg_replace( '/[^a-z0-9]/', '', strtolower( $carrier ) );
+	}
+
+	/**
+	 * Parse "Carrier | https://...{tracking_number}..." lines.
+	 *
+	 * @param string $text Setting value.
+	 * @return array{0: array<int, array{carrier: string, url: string}>, 1: int} Templates, lines dropped.
+	 */
+	public static function parse_tracking_templates( string $text ): array {
+		$templates = [];
+		$dropped   = 0;
+		$lines = preg_split( '/\r\n|\r|\n/', $text );
+		foreach ( is_array( $lines ) ? $lines : [] as $line ) {
+			if ( '' === trim( $line ) ) {
+				continue;
+			}
+			$parts   = array_map( 'trim', explode( '|', $line, 2 ) );
+			$carrier = sanitize_text_field( $parts[0] );
+			$raw     = (string) ( $parts[1] ?? '' );
+			// esc_url_raw() drops "{" and "}": encode the placeholder around it.
+			$url = str_replace( '%7Btracking_number%7D', '{tracking_number}', esc_url_raw( str_replace( '{tracking_number}', '%7Btracking_number%7D', $raw ), [ 'https' ] ) );
+			if ( '' === self::carrier_key( $carrier ) || ! str_starts_with( $url, 'https://' ) || ! str_contains( $url, '{tracking_number}' ) ) {
+				++$dropped;
+				continue;
+			}
+			$templates[] = [
+				'carrier' => $carrier,
+				'url'     => $url,
+			];
+		}
+		return [ $templates, $dropped ];
+	}
+
+	/**
+	 * Recent UCP orders sent to Google as shipped without a tracking number or URL (Overview).
+	 *
+	 * @param int $limit Most orders returned.
+	 * @return int[] Order ids, newest first.
+	 */
+	public static function shipped_without_tracking( int $limit = 20 ): array {
+		$orders = wc_get_orders(
+			[
+				'limit'        => $limit,
+				'status'       => 'any',
+				'orderby'      => 'date',
+				'order'        => 'DESC',
+				'date_created' => '>' . ( time() - 30 * DAY_IN_SECONDS ),
+				'meta_key'     => self::NO_TRACKING_META, // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_key
+				'meta_compare' => 'EXISTS',
+			]
+		);
+		return is_array( $orders ) ? array_values( array_map( static fn( \WC_Order $order ): int => $order->get_id(), $orders ) ) : [];
 	}
 
 	/**
