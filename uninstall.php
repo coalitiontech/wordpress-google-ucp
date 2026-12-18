@@ -2,7 +2,7 @@
 /**
  * Uninstall: removes everything the plugin stores, except order data.
  *
- * Removed: the cucp_sessions and cucp_webhook_logs tables, all cucp_* options (settings,
+ * Removed: the cucp_sessions, cucp_webhook_logs and cucp_idempotency tables, all cucp_* options (settings,
  * encrypted secrets, signing keys, feed state, DB version), the plugin's transients, its
  * Action Scheduler jobs, the generated feed files and the per-product exclude flag.
  *
@@ -29,6 +29,7 @@ function cucp_uninstall_site(): void {
 	// Tables.
 	$wpdb->query( "DROP TABLE IF EXISTS {$wpdb->prefix}cucp_sessions" ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.DirectDatabaseQuery.SchemaChange
 	$wpdb->query( "DROP TABLE IF EXISTS {$wpdb->prefix}cucp_webhook_logs" ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.DirectDatabaseQuery.SchemaChange
+	$wpdb->query( "DROP TABLE IF EXISTS {$wpdb->prefix}cucp_idempotency" ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.DirectDatabaseQuery.SchemaChange
 
 	// Options: one per settings tab, the legacy single option, encrypted secrets, signing keys,
 	// feed state, schema and options versions.

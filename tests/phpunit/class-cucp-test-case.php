@@ -165,11 +165,15 @@ abstract class Cucp_Test_Case extends WP_UnitTestCase {
 	 * @param string      $route   Route, e.g. /ucp/v1/checkout-sessions/{id}/complete.
 	 * @param array       $body    JSON body.
 	 * @param string|null $api_key API key (X-API-Key header), or null for no key.
+	 * @param array       $headers Extra headers (name => value).
 	 * @return WP_REST_Response
 	 */
-	protected function rest( string $method, string $route, array $body = [], ?string $api_key = self::API_KEY ): WP_REST_Response {
+	protected function rest( string $method, string $route, array $body = [], ?string $api_key = self::API_KEY, array $headers = [] ): WP_REST_Response {
 		$request = new WP_REST_Request( $method, $route );
 		$request->set_header( 'content-type', 'application/json' );
+		foreach ( $headers as $name => $value ) {
+			$request->set_header( $name, $value );
+		}
 		if ( null !== $api_key ) {
 			$request->set_header( 'x-api-key', $api_key );
 		}

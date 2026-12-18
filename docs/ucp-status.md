@@ -185,7 +185,7 @@ Order is by launch risk: money safety first, then what Google needs to call you 
 - OAuth 2.0 bearer tokens (client credentials; Google's recommended method). Needs a token endpoint and token table.
 - Failed-auth rate limiting (429 + `Retry-After`).
 - Inbound RFC 9421 signature verification (Content-Digest, `UCP-Agent` parsing, trusted-host allowlist, profile/key fetch and cache, ES256 verify).
-- `Idempotency-Key` table for POST/PUT (replay of stored responses, 409 on mismatch, 48 h retention). `/complete` is already protected by the atomic lock.
+- ~~`Idempotency-Key` table for POST/PUT~~ Done 2026-12-18 (moved before launch: the conformance suite tests it).
 
 **Phase 2: nice to have:** settings export/import, multisite, health/analytics dashboard, tax-inclusive edge cases.
 
@@ -244,6 +244,14 @@ Proposed final structure (option names keep the `cucp_` prefix): the AGENTS.md t
 Google MVP steps 1–12 are done on `feat/google-mvp`. Next: step 13 (conformance, SLO run, ucp-schema validation). Before launch: set the item-id format to match the store's Merchant Center feed plugin, and confirm the open spec points in section 6.
 
 ## 10. Change log
+
+### 2026-12-18: Idempotency-Key (branch `feat/google-mvp`, schema 1.1.0)
+
+- Per https://ucp.dev/2026-04-08/specification/checkout-rest/ (Specific Header Requirements): with an `Idempotency-Key`, a repeat with the same body returns the stored result (same status and body); the same key with a different body is `409` `idempotency_conflict` and is not executed; a request still running is `409` `idempotency_in_progress`. Without the header requests run normally (the binding says SHOULD).
+- Applies to create, update, complete and cancel. Keys are scoped by method + route (the session id is in the route). The body is compared after sorting object keys. 5xx results are not stored, so a retry runs again; an exception releases the key.
+- New table `wp_cucp_idempotency` (lookup = sha256 of method, route and key; request hash; status; response). Stored responses contain buyer data and are encrypted (`Secrets`, AES-256-GCM). Kept 48 h (`Idempotency::RETENTION_HOURS`, filter `cucp_idempotency_retention_hours`, never under the spec's 24 h); removed by the daily retention cleanup and dropped on uninstall.
+- Migration: schema version 1.1.0 (`Activator::DB_VERSION`); `Activator::maybe_upgrade()` runs dbDelta on `init` when the stored `cucp_db_version` is older, so updates without reactivation get the table. Plugin version 1.1.0.
+- Tests: tests/phpunit/test-idempotency.php (8).
 
 ### 2026-12-18: ucp-schema validation (branch `feat/google-mvp`)
 

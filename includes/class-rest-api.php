@@ -57,7 +57,7 @@ class RestApi {
 			'/checkout-sessions',
 			[
 				'methods'             => \WP_REST_Server::CREATABLE,
-				'callback'            => [ $this, 'create_session' ],
+				'callback'            => Idempotency::wrap( [ $this, 'create_session' ] ),
 				'permission_callback' => [ $this->auth, 'validate_rest_request' ],
 			]
 		);
@@ -79,7 +79,7 @@ class RestApi {
 			'/checkout-sessions/(?P<id>[a-zA-Z0-9_\-]+)',
 			[
 				'methods'             => 'PUT',
-				'callback'            => [ $this, 'update_session' ],
+				'callback'            => Idempotency::wrap( [ $this, 'update_session' ] ),
 				'permission_callback' => [ $this->auth, 'validate_rest_request' ],
 			]
 		);
@@ -90,7 +90,7 @@ class RestApi {
 			'/checkout-sessions/(?P<id>[a-zA-Z0-9_\-]+)/complete',
 			[
 				'methods'             => \WP_REST_Server::CREATABLE,
-				'callback'            => [ $this, 'complete_session' ],
+				'callback'            => Idempotency::wrap( [ $this, 'complete_session' ] ),
 				'permission_callback' => [ $this->auth, 'validate_rest_request' ],
 			]
 		);
@@ -101,7 +101,7 @@ class RestApi {
 			'/checkout-sessions/(?P<id>[a-zA-Z0-9_\-]+)/cancel',
 			[
 				'methods'             => \WP_REST_Server::CREATABLE,
-				'callback'            => [ $this, 'cancel_session' ],
+				'callback'            => Idempotency::wrap( [ $this, 'cancel_session' ] ),
 				'permission_callback' => [ $this->auth, 'validate_rest_request' ],
 			]
 		);

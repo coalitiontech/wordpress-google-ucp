@@ -82,9 +82,9 @@ class Diagnostics {
 		if ( isset( $_POST['cucp_run_retention'] ) ) {
 			check_admin_referer( 'cucp_run_retention_action', 'cucp_run_retention_nonce' ); // Dies on a bad nonce.
 			$retention = Plugin::instance()->retention;
-			$result    = $retention ? $retention->cleanup() : [ 'webhook_logs' => 0, 'sessions' => 0 ];
-			/* translators: 1: days, 2: webhook log rows, 3: sessions. */
-			add_settings_error( 'cucp_messages', 'cucp_retention', sprintf( __( 'Retention cleanup (%1$d days): %2$d webhook log rows and %3$d sessions deleted.', 'coalition-google-ucp' ), Retention::days(), $result['webhook_logs'], $result['sessions'] ), 'updated' );
+			$result    = $retention ? $retention->cleanup() : [ 'webhook_logs' => 0, 'sessions' => 0, 'idempotency_keys' => 0 ];
+			/* translators: 1: days, 2: webhook log rows, 3: sessions, 4: expired idempotency keys. */
+			add_settings_error( 'cucp_messages', 'cucp_retention', sprintf( __( 'Retention cleanup (%1$d days): %2$d webhook log rows, %3$d sessions and %4$d expired idempotency keys deleted.', 'coalition-google-ucp' ), Retention::days(), $result['webhook_logs'], $result['sessions'], $result['idempotency_keys'] ), 'updated' );
 		}
 	}
 

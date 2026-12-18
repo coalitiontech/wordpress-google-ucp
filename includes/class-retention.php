@@ -82,7 +82,7 @@ final class Retention {
 	 * whose completion is still in progress is kept for the admin "release" action.
 	 *
 	 * @param int|null $days Override the setting (tests and the Tools tab).
-	 * @return array{webhook_logs: int, sessions: int}
+	 * @return array{webhook_logs: int, sessions: int, idempotency_keys: int}
 	 */
 	public function cleanup( ?int $days = null ): array {
 		global $wpdb;
@@ -93,12 +93,16 @@ final class Retention {
 		$logs = (int) $wpdb->query( $wpdb->prepare( "DELETE FROM {$wpdb->prefix}cucp_webhook_logs WHERE updated_at < %s", $cutoff ) ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.DirectDatabaseQuery
 		$sess = (int) $wpdb->query( $wpdb->prepare( "DELETE FROM {$wpdb->prefix}cucp_sessions WHERE expires_at < %s AND status <> %s", $cutoff, SessionManager::STATUS_COMPLETE_IN_PROGRESS ) ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.DirectDatabaseQuery
 
-		if ( $logs > 0 || $sess > 0 ) {
-			$this->logger->info( 'Retention cleanup', [ 'days' => $days, 'webhook_logs' => $logs, 'sessions' => $sess ] );
+		// Idempotency keys follow their own, shorter retention (Idempotency::retention_hours()).
+		$keys = Idempotency::cleanup();
+
+		if ( $logs > 0 || $sess > 0 || $keys > 0 ) {
+			$this->logger->info( 'Retention cleanup', [ 'days' => $days, 'webhook_logs' => $logs, 'sessions' => $sess, 'idempotency_keys' => $keys ] );
 		}
 		return [
-			'webhook_logs' => $logs,
-			'sessions'     => $sess,
+			'webhook_logs'     => $logs,
+			'sessions'         => $sess,
+			'idempotency_keys' => $keys,
 		];
 	}
 }

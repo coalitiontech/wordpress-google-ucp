@@ -12,6 +12,11 @@ defined( 'ABSPATH' ) || exit;
 class Activator {
 
 	/**
+	 * Database schema version (1.1.0: Idempotency-Key table).
+	 */
+	public const DB_VERSION = '1.1.0';
+
+	/**
 	 * Run plugin activation routines.
 	 */
 	public static function activate(): void {
@@ -78,10 +83,35 @@ class Activator {
 			KEY event_type (event_type)
 		) {$charset_collate};";
 
+		// 3. Idempotency-Key results (since 1.1.0). lookup = sha256(method, route, key).
+		$table_idem = $wpdb->prefix . Idempotency::TABLE;
+		$sql_idem   = "CREATE TABLE {$table_idem} (
+			id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+			lookup char(64) NOT NULL,
+			request_hash char(64) NOT NULL,
+			status_code smallint(5) unsigned NOT NULL DEFAULT 0,
+			response longtext DEFAULT NULL,
+			created_at datetime NOT NULL,
+			PRIMARY KEY (id),
+			UNIQUE KEY lookup (lookup),
+			KEY created_at (created_at)
+		) {$charset_collate};";
+
 		dbDelta( $sql_sessions );
 		dbDelta( $sql_logs );
+		dbDelta( $sql_idem );
 
-		update_option( 'cucp_db_version', CUCP_VERSION );
+		update_option( 'cucp_db_version', self::DB_VERSION );
+	}
+
+	/**
+	 * Schema migration on plugin update (activation does not run on updates): dbDelta adds new
+	 * tables and columns when the stored schema version is older.
+	 */
+	public static function maybe_upgrade(): void {
+		if ( version_compare( (string) get_option( 'cucp_db_version', '0' ), self::DB_VERSION, '<' ) ) {
+			self::create_tables();
+		}
 	}
 
 	/**
