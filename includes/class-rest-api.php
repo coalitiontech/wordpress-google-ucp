@@ -300,8 +300,11 @@ class RestApi {
 		if ( ! $this->session_manager->claim_for_completion( $session_id, $previous_status, $read_version ) ) {
 			return $this->claim_lost_response( $session_id );
 		}
-		// The claim moved the row to the next version: that is the claim this request holds.
-		$session['row_version'] = $read_version + 1;
+		// The claim moved the row to the next version: that is the claim this request holds. The
+		// payment handler re-checks it before charging and before marking the order paid.
+		$claim_version            = $read_version + 1;
+		$session['row_version']   = $claim_version;
+		$session['claim_version'] = $claim_version;
 
 		try {
 			$completion_result = $this->payment_handler->process_payment_and_create_order( $session, $body );
@@ -312,8 +315,14 @@ class RestApi {
 		}
 
 		if ( is_wp_error( $completion_result ) ) {
-			$this->session_manager->release_completion_claim( $session_id, $previous_status );
+			$this->session_manager->release_completion_claim( $session_id, $previous_status, $claim_version );
 			return $completion_result;
+		}
+
+		// The claim was taken over (stuck-session recovery) before charging or before the order
+		// was marked paid: this request completes nothing and leaves the session to its new owner.
+		if ( ! empty( $completion_result['claim_lost'] ) ) {
+			return $this->claim_lost_response( $session_id );
 		}
 
 		// Unknown outcome (gateway timeout or outage): keep the claim; the session is reconciled with
@@ -326,10 +335,10 @@ class RestApi {
 
 		// Payment declined or failed: Google requires HTTP 200 + messages[] for payment errors.
 		if ( ! empty( $completion_result['is_payment_error'] ) ) {
-			if ( ! empty( $completion_result['advance_attempt'] ) ) {
-				$this->session_manager->advance_payment_attempt( $session_id );
+			if ( ! empty( $completion_result['advance_attempt'] ) && $this->session_manager->advance_payment_attempt( $session_id, $claim_version ) > 0 ) {
+				++$claim_version;
 			}
-			$this->session_manager->release_completion_claim( $session_id, $previous_status );
+			$this->session_manager->release_completion_claim( $session_id, $previous_status, $claim_version );
 			return new \WP_REST_Response( $completion_result['payload'], 200 );
 		}
 
@@ -345,7 +354,9 @@ class RestApi {
 	/**
 	 * Answer for a /complete whose claim failed after the session was read: another /complete
 	 * got there first (409), the session was canceled (409), or it was changed (e.g. a PUT) and
-	 * the current checkout is returned for review. Nothing was charged.
+	 * the current checkout is returned for review. Also used when the claim was taken over during
+	 * the payment (stuck-session recovery): nothing is completed by this request, and a charge that
+	 * landed anyway is recorded on its order and linked by the next attempt, never repeated.
 	 *
 	 * @param string $session_id Session id.
 	 * @return \WP_REST_Response|\WP_Error

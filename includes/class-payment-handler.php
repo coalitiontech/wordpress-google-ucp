@@ -445,6 +445,13 @@ class SimulatedPaymentAdapter implements PaymentAdapterInterface {
  */
 class PaymentHandler {
 
+	/**
+	 * Seconds that must remain on the /complete lock before a charge starts: Stripe's 70 s
+	 * client timeout plus a margin, so stuck-session recovery cannot start while a charge
+	 * is still in flight.
+	 */
+	const CHARGE_BUDGET = 90;
+
 	private Logger $logger;
 
 	/**
@@ -626,8 +633,11 @@ class PaymentHandler {
 		}
 
 		// Unpaid orders left by an earlier, interrupted attempt for this session (declined attempts
-		// delete theirs, so any found here mean the earlier outcome is unknown).
-		$prior_orders = self::unpaid_orders( (string) ( $session['id'] ?? '' ) );
+		// delete theirs, so any found here mean the earlier outcome is unknown). Cancelled ones also
+		// count for the Stripe lookup: a charge that landed after its claim was released is linked,
+		// never repeated.
+		$prior_orders  = self::unpaid_orders( (string) ( $session['id'] ?? '' ) );
+		$lookup_orders = self::session_orders( (string) ( $session['id'] ?? '' ) );
 		$attempt      = max( 1, (int) ( $session['payment_attempt'] ?? 1 ) );
 
 		// 1. Create WooCommerce Order in 'pending' state, from the same calculation as the session.
@@ -650,7 +660,25 @@ class PaymentHandler {
 		$order->update_meta_data( '_cucp_payment_attempt', (string) $attempt );
 		$order->save();
 
-		// 2. Execute Payment Charge: the ORDER total (checked equal to the approved session total).
+		// 2. The claim must still be ours, with time left for the whole charge (review round 2, C).
+		if ( ! self::holds_claim( $session, self::CHARGE_BUDGET ) ) {
+			$order->delete( true );
+			if ( ! self::holds_claim( $session ) ) {
+				$this->logger->warning( 'Checkout claim lost before charging; nothing charged', [ 'session_id' => $session['id'] ?? '' ] );
+				return [ 'claim_lost' => true ];
+			}
+			$this->logger->warning( 'Too little time left on the checkout lock to charge safely; nothing charged', [ 'session_id' => $session['id'] ?? '' ] );
+			return [
+				'is_payment_error' => true,
+				'payload'          => $this->build_payment_error_payload(
+					'payment_failed',
+					__( 'Payment could not be processed. Try again.', 'coalition-google-ucp' ),
+					'recoverable'
+				),
+			];
+		}
+
+		// 3. Execute Payment Charge: the ORDER total (checked equal to the approved session total).
 		$currency = (string) $session['currency'];
 		$amount   = (float) $order->get_total( 'edit' );
 
@@ -659,9 +687,9 @@ class PaymentHandler {
 			'buyer_email'     => $order->get_billing_email(),
 			'session_id'      => (string) ( $session['id'] ?? '' ),
 			'attempt'         => $attempt,
-			'prior_attempt'   => ! empty( $prior_orders ),
+			'prior_attempt'   => ! empty( $lookup_orders ),
 			// After an earlier attempt, "nothing charged" must be confirmed by the List API.
-			'lookup_since'    => self::lookup_since( $prior_orders ),
+			'lookup_since'    => self::lookup_since( $lookup_orders ),
 		] );
 
 		// Unknown outcome (timeout, Stripe outage): the money may have moved. Keep the order and the
@@ -682,7 +710,7 @@ class PaymentHandler {
 			];
 		}
 
-		// 3. Handle Payment Declines (Soft Decline per Section 4).
+		// 4. Handle Payment Declines (Soft Decline per Section 4).
 		if ( ! $charge_result['success'] ) {
 			// Logged before the unpaid order is deleted (no token, card or buyer data).
 			$this->logger->warning( 'Payment attempt failed/declined', [
@@ -727,8 +755,14 @@ class PaymentHandler {
 			];
 		}
 
-		// 4. Payment Succeeded: finalize Order.
-		$this->finalize_paid_order( $order, $charge_result, $adapter->get_id(), $session, $prior_orders );
+		// 5. Payment Succeeded: finalize Order (only while the claim is still ours).
+		if ( ! $this->finalize_paid_order( $order, $charge_result, $adapter->get_id(), $session, $prior_orders ) ) {
+			return [
+				'claim_lost' => true,
+				'charged'    => true,
+				'order_id'   => $order->get_id(),
+			];
+		}
 
 		return [
 			'is_payment_error' => false,
@@ -752,6 +786,44 @@ class PaymentHandler {
 			$oldest  = $created > 0 && ( 0 === $oldest || $created < $oldest ) ? $created : $oldest;
 		}
 		return $oldest > 0 ? $oldest - StripePaymentAdapter::LIST_MARGIN : 0;
+	}
+
+	/**
+	 * Whether the session's /complete claim is still held (always true for a session that carries
+	 * no claim_version, e.g. a direct call outside /complete).
+	 *
+	 * @param array $session          Internal session.
+	 * @param int   $min_seconds_left Seconds that must remain on the lock.
+	 * @return bool
+	 */
+	private static function holds_claim( array $session, int $min_seconds_left = 0 ): bool {
+		if ( ! isset( $session['claim_version'] ) ) {
+			return true;
+		}
+		return SessionManager::claim_held( (string) ( $session['id'] ?? '' ), (int) $session['claim_version'], $min_seconds_left );
+	}
+
+	/**
+	 * Orders of a session that were never paid: unpaid ones plus cancelled ones (newest first).
+	 *
+	 * @param string $session_id Session UUID.
+	 * @return \WC_Order[]
+	 */
+	public static function session_orders( string $session_id ): array {
+		if ( '' === $session_id ) {
+			return [];
+		}
+		$orders = wc_get_orders(
+			[
+				'limit'      => 20,
+				'status'     => [ 'pending', 'failed', 'on-hold', 'cancelled' ],
+				'orderby'    => 'ID',
+				'order'      => 'DESC',
+				'meta_key'   => '_cucp_session_id', // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_key
+				'meta_value' => $session_id, // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_value
+			]
+		);
+		return is_array( $orders ) ? array_values( $orders ) : [];
 	}
 
 	/**
@@ -809,7 +881,7 @@ class PaymentHandler {
 		$adapter_id = '' === $adapter_id ? 'stripe' : $adapter_id; // Orders from before this meta existed.
 		$intent     = null;
 		if ( 'stripe' === $adapter_id ) {
-			$lookup  = StripePaymentAdapter::lookup_session_payment( $session_id, self::lookup_since( $unpaid ) );
+			$lookup  = StripePaymentAdapter::lookup_session_payment( $session_id, self::lookup_since( self::session_orders( $session_id ) ) );
 			$outcome = [
 				'succeeded'     => 'paid',
 				'none'          => 'not_paid',
@@ -833,7 +905,9 @@ class PaymentHandler {
 
 		if ( 'paid' === $outcome && is_object( $intent ) ) {
 			$result = StripePaymentAdapter::linked_result( $intent, (string) ( $session['currency'] ?? $order->get_currency() ) );
-			$this->finalize_paid_order( $order, $result, $adapter_id, $session, array_slice( $unpaid, 1 ) );
+			if ( ! $this->finalize_paid_order( $order, $result, $adapter_id, $session, array_slice( $unpaid, 1 ) ) ) {
+				return [ 'outcome' => 'unknown' ];
+			}
 			$this->logger->warning( 'Unknown payment outcome reconciled: paid in Stripe, order completed', [ 'session_id' => $session_id, 'order_id' => $order->get_id() ] );
 			return [
 				'outcome'  => 'paid',
@@ -860,8 +934,19 @@ class PaymentHandler {
 	 * @param string      $adapter_id    Adapter id.
 	 * @param array       $session       Internal session.
 	 * @param \WC_Order[] $prior_orders  Earlier unpaid orders of the session (cancelled).
+	 * @return bool False if the claim was lost or the order is no longer unpaid: the order is then
+	 *              never marked paid; the charge is recorded on it for the merchant instead.
 	 */
-	private function finalize_paid_order( \WC_Order $order, array $charge_result, string $adapter_id, array $session, array $prior_orders ): void {
+	private function finalize_paid_order( \WC_Order $order, array $charge_result, string $adapter_id, array $session, array $prior_orders ): bool {
+		// Re-check right before marking paid (review round 2, C): the claim must still be ours and
+		// the order still unpaid, read fresh (recovery may have cancelled it in another process).
+		$fresh  = self::fresh_order( $order->get_id() );
+		$status = $fresh ? $fresh->get_status() : '';
+		if ( ! self::holds_claim( $session ) || ! in_array( $status, [ 'pending', 'failed', 'on-hold' ], true ) ) {
+			$this->record_charge_after_release( $fresh ? $fresh : $order, $charge_result, $session, $status );
+			return false;
+		}
+		$order = $fresh;
 		if ( ! empty( $charge_result['payment_method'] ) ) {
 			$order->set_payment_method( (string) $charge_result['payment_method'] );
 			$order->set_payment_method_title( __( 'Google Pay (Google UCP, via Stripe)', 'coalition-google-ucp' ) );
@@ -902,6 +987,47 @@ class PaymentHandler {
 			'session_id' => $session['id'],
 			'order_id'   => $order->get_id(),
 			'tx_id'      => $charge_result['transaction_id'],
+		] );
+		return true;
+	}
+
+	/**
+	 * The order as stored now, bypassing the in-process order cache.
+	 *
+	 * @param int $order_id Order id.
+	 * @return \WC_Order|null
+	 */
+	private static function fresh_order( int $order_id ): ?\WC_Order {
+		if ( class_exists( \Automattic\WooCommerce\Caches\OrderCache::class ) && function_exists( 'wc_get_container' ) ) {
+			wc_get_container()->get( \Automattic\WooCommerce\Caches\OrderCache::class )->remove( $order_id );
+		}
+		clean_post_cache( $order_id );
+		$order = wc_get_order( $order_id );
+		return $order instanceof \WC_Order ? $order : null;
+	}
+
+	/**
+	 * A charge succeeded but the checkout was no longer ours to complete (claim lost, order
+	 * cancelled). The order is never marked paid; the charge is recorded on it so a later attempt
+	 * links it (Stripe lookup) and the merchant can see or refund it.
+	 *
+	 * @param \WC_Order $order         Order the charge was made for.
+	 * @param array     $charge_result Adapter success result.
+	 * @param array     $session       Internal session.
+	 * @param string    $status        Order status when checked.
+	 */
+	private function record_charge_after_release( \WC_Order $order, array $charge_result, array $session, string $status ): void {
+		foreach ( (array) ( $charge_result['meta'] ?? [] ) as $meta_key => $meta_value ) {
+			$order->update_meta_data( (string) $meta_key, $meta_value );
+		}
+		$order->update_meta_data( '_cucp_charged_after_release', (string) ( $charge_result['transaction_id'] ?? '' ) );
+		/* translators: %s: transaction id. */
+		$order->add_order_note( sprintf( __( 'Google UCP: a payment (transaction %s) succeeded after this checkout attempt was released or cancelled. The order was not marked paid. A new attempt for the same checkout links this payment instead of charging again; otherwise refund it.', 'coalition-google-ucp' ), (string) ( $charge_result['transaction_id'] ?? '' ) ) );
+		$order->save();
+		$this->logger->error( 'Payment succeeded after the checkout claim was lost; order not marked paid', [
+			'session_id'   => $session['id'] ?? '',
+			'order_id'     => $order->get_id(),
+			'order_status' => $status,
 		] );
 	}
 

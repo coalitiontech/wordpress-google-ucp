@@ -150,7 +150,7 @@ class SessionManager {
 	 */
 	public static function encode_payload( array $session ): string {
 		// The row version lives in its own column (see get_session()), never in the payload.
-		unset( $session['row_version'] );
+		unset( $session['row_version'], $session['claim_version'] );
 		// Encrypted at rest (AES-256-GCM, Secrets): the payload holds the buyer's name, email,
 		// phone and addresses.
 		return Secrets::encrypt( (string) wp_json_encode( $session ) );
@@ -538,24 +538,49 @@ class SessionManager {
 	/**
 	 * Release a completion claim after a payment error, so the buyer can retry.
 	 *
-	 * Only touches a row that is still complete_in_progress.
+	 * Only touches a row that is still complete_in_progress, and with $claim_version only the
+	 * caller's own claim: a request whose claim was taken over (stuck-session recovery) can
+	 * never release someone else's.
 	 *
-	 * @param string $session_id Session UUID.
-	 * @param string $to_status  Status to restore.
+	 * @param string   $session_id    Session UUID.
+	 * @param string   $to_status     Status to restore.
+	 * @param int|null $claim_version Row version of the caller's claim; null = any.
+	 * @return bool True if the claim was released.
 	 */
-	public function release_completion_claim( string $session_id, string $to_status ): void {
+	public function release_completion_claim( string $session_id, string $to_status, ?int $claim_version = null ): bool {
 		global $wpdb;
 
 		$table_name = $wpdb->prefix . 'cucp_sessions';
-		$wpdb->query(
-			$wpdb->prepare(
-				"UPDATE {$table_name} SET status = %s, updated_at = %s, version = version + 1 WHERE session_id = %s AND status = %s", // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
-				$to_status,
-				current_time( 'mysql', true ),
-				$session_id,
-				self::STATUS_COMPLETE_IN_PROGRESS
-			)
-		);
+		$sql        = "UPDATE {$table_name} SET status = %s, updated_at = %s, version = version + 1 WHERE session_id = %s AND status = %s";
+		$args       = [ $to_status, current_time( 'mysql', true ), $session_id, self::STATUS_COMPLETE_IN_PROGRESS ];
+		if ( null !== $claim_version ) {
+			$sql   .= ' AND version = %d';
+			$args[] = $claim_version;
+		}
+		return 1 === $wpdb->query( $wpdb->prepare( $sql, $args ) ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared
+	}
+
+	/**
+	 * Whether a /complete claim is still held: the row is complete_in_progress at the claim's
+	 * version, and (with $min_seconds_left) the lock has at least that long before it counts as
+	 * stuck. Checked right before charging and before marking the order paid (review round 2,
+	 * finding C), so a request that outlived its lock never charges or completes behind the
+	 * recovery's back.
+	 *
+	 * @param string $session_id       Session UUID.
+	 * @param int    $claim_version    Row version of the claim.
+	 * @param int    $min_seconds_left Seconds that must remain before the lock timeout.
+	 * @return bool
+	 */
+	public static function claim_held( string $session_id, int $claim_version, int $min_seconds_left = 0 ): bool {
+		global $wpdb;
+		$table = $wpdb->prefix . 'cucp_sessions';
+		$row   = $wpdb->get_row( $wpdb->prepare( "SELECT status, version, updated_at FROM {$table} WHERE session_id = %s", $session_id ), ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		if ( ! is_array( $row ) || self::STATUS_COMPLETE_IN_PROGRESS !== $row['status'] || (int) $row['version'] !== $claim_version ) {
+			return false;
+		}
+		$age = time() - (int) strtotime( (string) $row['updated_at'] . ' UTC' );
+		return $age <= self::lock_timeout() - $min_seconds_left;
 	}
 
 	/**
@@ -575,20 +600,25 @@ class SessionManager {
 	 * the current attempt charged nothing (the next charge may then use a new gateway idempotency
 	 * key). Only while the session is still claimed.
 	 *
-	 * @param string $session_id Session UUID.
-	 * @return int The new attempt number (0 if the session is not claimed).
+	 * With $claim_version only the caller's own claim is touched; the claim then moves to
+	 * $claim_version + 1.
+	 *
+	 * @param string   $session_id    Session UUID.
+	 * @param int|null $claim_version Row version of the caller's claim; null = any.
+	 * @return int The new attempt number (0 if the session is not claimed (by the caller)).
 	 */
-	public function advance_payment_attempt( string $session_id ): int {
+	public function advance_payment_attempt( string $session_id, ?int $claim_version = null ): int {
 		global $wpdb;
 		$table = $wpdb->prefix . 'cucp_sessions';
-		$row   = $wpdb->get_row( $wpdb->prepare( "SELECT payload FROM {$table} WHERE session_id = %s AND status = %s", $session_id, self::STATUS_COMPLETE_IN_PROGRESS ), ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		$row   = $wpdb->get_row( $wpdb->prepare( "SELECT payload, version FROM {$table} WHERE session_id = %s AND status = %s", $session_id, self::STATUS_COMPLETE_IN_PROGRESS ), ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
 		$data  = is_array( $row ) ? self::decode_payload( (string) $row['payload'] ) : null;
 		if ( ! is_array( $data ) ) {
 			return 0;
 		}
+		$version                 = null !== $claim_version ? $claim_version : (int) $row['version'];
 		$data['payment_attempt'] = max( 1, (int) ( $data['payment_attempt'] ?? 1 ) ) + 1;
-		$wpdb->query( $wpdb->prepare( "UPDATE {$table} SET payload = %s, version = version + 1 WHERE session_id = %s AND status = %s", self::encode_payload( $data ), $session_id, self::STATUS_COMPLETE_IN_PROGRESS ) ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
-		return (int) $data['payment_attempt'];
+		$updated                 = $wpdb->query( $wpdb->prepare( "UPDATE {$table} SET payload = %s, version = version + 1 WHERE session_id = %s AND status = %s AND version = %d", self::encode_payload( $data ), $session_id, self::STATUS_COMPLETE_IN_PROGRESS, $version ) ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		return 1 === $updated ? (int) $data['payment_attempt'] : 0;
 	}
 
 	/**
@@ -660,6 +690,8 @@ class SessionManager {
 		if ( is_wp_error( $session ) ) {
 			return 'not_stuck';
 		}
+		// The re-claim above is the claim this recovery holds (checked before marking paid).
+		$session['claim_version'] = (int) $session['row_version'];
 		if ( $this->reconciler ) {
 			$result = (array) call_user_func( $this->reconciler, $session );
 		} else {
@@ -676,7 +708,7 @@ class SessionManager {
 			return 'unknown';
 		}
 
-		$this->advance_payment_attempt( $session_id );
+		$this->advance_payment_attempt( $session_id, (int) $session['claim_version'] );
 		$updated = $wpdb->query(
 			$wpdb->prepare(
 				"UPDATE {$table_name} SET status = %s, updated_at = %s, version = version + 1 WHERE session_id = %s AND status = %s AND updated_at = %s", // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
