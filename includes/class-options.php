@@ -50,6 +50,7 @@ final class Options {
 			'custom_meta_field'      => '',
 			'excluded_product_types' => [ 'grouped', 'external', 'subscription', 'variable-subscription', 'booking', 'accommodation-booking' ],
 			'excluded_categories'    => [],
+			'exclusion_rules'        => [],
 		],
 		'cucp_checkout' => [
 			'session_ttl_hours'     => 24,

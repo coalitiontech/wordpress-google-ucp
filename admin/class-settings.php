@@ -220,6 +220,12 @@ class Settings {
 					'type'  => 'product_categories',
 					'help'  => __( 'Ctrl/Cmd-click to select several.', 'coalition-google-ucp' ),
 				],
+				'exclusion_rules'        => [
+					'label' => __( 'Ineligible categories (Google)', 'coalition-google-ucp' ),
+					'type'  => 'exclusion_rules',
+					'help'  => __( 'Google does not allow these kinds of products in UCP checkout. Pick the product categories and tags that hold them; single products can also be marked on their edit screen. Matching products get the item_ineligible error and checkout_eligibility false in the feed.', 'coalition-google-ucp' ),
+					'ref'   => $docs . 'guides/overview/merchant-center',
+				],
 			],
 			'cucp_checkout' => [
 				'session_ttl_hours'     => [
@@ -453,6 +459,9 @@ class Settings {
 				case 'product_categories':
 					$clean[ $key ] = array_values( array_filter( array_map( 'absint', (array) $value ) ) );
 					break;
+				case 'exclusion_rules':
+					$clean[ $key ] = self::sanitize_exclusion_rules( $value );
+					break;
 				case 'countries':
 					$codes         = array_map( 'strtoupper', array_map( 'sanitize_key', array_map( 'strval', (array) $value ) ) );
 					$clean[ $key ] = array_values( array_intersect( $codes, array_keys( WC()->countries->get_countries() ) ) );
@@ -615,6 +624,9 @@ class Settings {
 					echo '<option value="' . esc_attr( (string) $term->term_id ) . '"' . selected( in_array( (int) $term->term_id, array_map( 'intval', (array) $value ), true ), true, false ) . '>' . esc_html( $term->name ) . '</option>';
 				}
 				echo '</select>';
+				break;
+			case 'exclusion_rules':
+				$this->render_exclusion_rules( $name, is_array( $value ) ? $value : [] );
 				break;
 			case 'countries':
 				echo '<select id="' . esc_attr( $id ) . '" name="' . esc_attr( $name ) . '[]" multiple size="8" style="min-width: 320px;">';
@@ -1180,6 +1192,86 @@ class Settings {
 		if ( $feed && SupplementaryFeed::settings()['enabled'] ) {
 			$feed->start_build();
 		}
+	}
+
+	/**
+	 * Clean the exclusion rules: reason => [categories => ids, tags => ids]. The form sends
+	 * reason => ["cat:12", "tag:7", ...]; stored rules keep only known reasons with terms.
+	 *
+	 * @param mixed $value Submitted value.
+	 * @return array<string, array{categories: int[], tags: int[]}>
+	 */
+	public static function sanitize_exclusion_rules( $value ): array {
+		$known = Eligibility::exclusion_reasons();
+		$clean = [];
+		foreach ( is_array( $value ) ? $value : [] as $reason => $items ) {
+			$reason = sanitize_key( (string) $reason );
+			if ( ! isset( $known[ $reason ] ) ) {
+				continue;
+			}
+			$rule = [
+				'categories' => [],
+				'tags'       => [],
+			];
+			if ( is_array( $items ) && ( isset( $items['categories'] ) || isset( $items['tags'] ) ) ) {
+				$rule['categories'] = array_map( 'absint', (array) ( $items['categories'] ?? [] ) );
+				$rule['tags']       = array_map( 'absint', (array) ( $items['tags'] ?? [] ) );
+			} else {
+				foreach ( (array) $items as $item ) {
+					if ( preg_match( '/^(cat|tag):(\d+)$/', (string) $item, $m ) ) {
+						$rule[ 'cat' === $m[1] ? 'categories' : 'tags' ][] = (int) $m[2];
+					}
+				}
+			}
+			$rule['categories'] = array_values( array_unique( array_filter( $rule['categories'] ) ) );
+			$rule['tags']       = array_values( array_unique( array_filter( $rule['tags'] ) ) );
+			if ( $rule['categories'] || $rule['tags'] ) {
+				$clean[ $reason ] = $rule;
+			}
+		}
+		return $clean;
+	}
+
+	/**
+	 * Exclusion rules table: one row per Google reason, one multi-select of categories and tags.
+	 *
+	 * @param string $name  Field name.
+	 * @param array  $rules Saved rules.
+	 */
+	private function render_exclusion_rules( string $name, array $rules ): void {
+		$taxonomies = [
+			'cat' => [ 'product_cat', __( 'Categories', 'coalition-google-ucp' ), 'categories' ],
+			'tag' => [ 'product_tag', __( 'Tags', 'coalition-google-ucp' ), 'tags' ],
+		];
+		$terms      = [];
+		foreach ( $taxonomies as $prefix => $taxonomy ) {
+			$found            = get_terms(
+				[
+					'taxonomy'   => $taxonomy[0],
+					'hide_empty' => false,
+				]
+			);
+			$terms[ $prefix ] = is_array( $found ) ? $found : [];
+		}
+		echo '<table class="widefat striped" style="max-width: 760px;"><tbody>';
+		foreach ( Eligibility::exclusion_reasons() as $reason => $label ) {
+			$rule = isset( $rules[ $reason ] ) && is_array( $rules[ $reason ] ) ? $rules[ $reason ] : [];
+			echo '<tr><td style="width: 45%;"><label for="' . esc_attr( 'cucp_rule_' . $reason ) . '">' . esc_html( $label ) . '</label></td><td>';
+			echo '<select id="' . esc_attr( 'cucp_rule_' . $reason ) . '" name="' . esc_attr( $name . '[' . $reason . '][]' ) . '" multiple size="3" style="min-width: 300px;">';
+			foreach ( $taxonomies as $prefix => $taxonomy ) {
+				if ( ! $terms[ $prefix ] ) {
+					continue;
+				}
+				$selected = array_map( 'intval', (array) ( $rule[ $taxonomy[2] ] ?? [] ) );
+				echo '<optgroup label="' . esc_attr( $taxonomy[1] ) . '">';
+				foreach ( $terms[ $prefix ] as $term ) {
+					echo '<option value="' . esc_attr( $prefix . ':' . $term->term_id ) . '"' . selected( in_array( (int) $term->term_id, $selected, true ), true, false ) . '>' . esc_html( $term->name ) . '</option>';
+				}
+				echo '</optgroup>';
+			}
+			echo '</select></td></tr>';
+		}
+		echo '</tbody></table>';
 	}
 
 	/**
