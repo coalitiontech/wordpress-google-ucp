@@ -104,6 +104,10 @@ class SessionManager {
 		);
 
 		$session = $this->recalculate_session( $session );
+		$error   = $this->line_problems_error( $session );
+		if ( null !== $error ) {
+			return $error;
+		}
 
 		$inserted = $wpdb->insert(
 			$wpdb->prefix . 'cucp_sessions',
@@ -212,6 +216,10 @@ class SessionManager {
 			$this->parse_mutable_fields( $update_data, $current )
 		);
 		$session = $this->recalculate_session( $session );
+		$error   = $this->line_problems_error( $session );
+		if ( null !== $error ) {
+			return $error;
+		}
 
 		$wpdb->update(
 			$wpdb->prefix . 'cucp_sessions',
@@ -527,7 +535,7 @@ class SessionManager {
 				'product_id' => $product->get_id(),
 				'title'      => wp_strip_all_tags( $product->get_name() ),
 				'quantity'   => $qty,
-				'unit_price' => Money::to_minor( (float) wc_get_price_to_display( $product ) ),
+				'unit_price' => 0, // Set by recalculate_session() from the WooCommerce cart.
 				'is_virtual' => $product->is_virtual(),
 				'sku'        => $product->get_sku(),
 				'image_url'  => (string) wp_get_attachment_image_url( (int) $product->get_image_id(), 'medium' ),
@@ -583,215 +591,117 @@ class SessionManager {
 	}
 
 	/**
-	 * Recalculate amounts, fulfillment options, discounts and status. Amounts in minor units.
+	 * Recalculate prices, tax, shipping, discounts and status with WooCommerce's engines
+	 * (CartCalculator). Amounts in minor units.
+	 *
+	 * Item problems found by WooCommerce (e.g. quantity above stock) are put in
+	 * $session['line_problems'] (line id => UCP code); callers turn them into errors.
 	 *
 	 * @param array $session Internal session.
 	 * @return array
 	 */
 	public function recalculate_session( array $session ): array {
-		$currency       = get_woocommerce_currency();
-		$subtotal       = 0;
-		$needs_shipping = false;
+		$destination = $session['destination'] ?? null;
+		$result      = CartCalculator::calculate(
+			$session['line_items'],
+			is_array( $destination ) ? $destination : null,
+			$session['discount_codes'] ?? [],
+			$session['selected_fulfillment_option'] ?? null,
+			(string) ( $session['buyer']['email'] ?? '' )
+		);
 
-		foreach ( $session['line_items'] as $item ) {
-			$subtotal += (int) $item['unit_price'] * (int) $item['quantity'];
-			if ( empty( $item['is_virtual'] ) ) {
-				$needs_shipping = true;
+		foreach ( $session['line_items'] as &$item ) {
+			if ( isset( $result['lines'][ $item['id'] ] ) ) {
+				$item['unit_price'] = $result['lines'][ $item['id'] ]['unit_price'];
 			}
 		}
+		unset( $item );
 
-		// Discount codes.
-		$discount_total = 0;
-		$applied        = [];
-		$messages       = [];
-		foreach ( array_values( $session['discount_codes'] ?? [] ) as $index => $code ) {
-			$coupon = new \WC_Coupon( $code );
-			if ( ! $coupon->get_id() || ! $coupon->is_valid() ) {
-				$messages[] = [
-					'type'    => 'warning',
-					'code'    => 'discount_code_invalid',
-					'path'    => sprintf( '$.discounts.codes[%d]', $index ),
-					/* translators: %s: discount code. */
-					'content' => sprintf( __( "Code '%s' isn't valid.", 'coalition-google-ucp' ), $code ),
-				];
-				continue;
-			}
-			if ( 'percent' === $coupon->get_discount_type() ) {
-				$amount = (int) round( ( $subtotal - $discount_total ) * ( $coupon->get_amount() / 100 ) );
-			} else {
-				$amount = Money::to_minor( (float) $coupon->get_amount() );
-			}
-			$amount          = min( $amount, $subtotal - $discount_total );
-			$discount_total += $amount;
-			$applied[]       = [
-				'code'   => $code,
-				/* translators: %s: discount code. */
-				'title'  => sprintf( __( 'Discount (%s)', 'coalition-google-ucp' ), $code ),
-				'amount' => $amount,
-			];
-		}
-		$discounted_subtotal = max( 0, $subtotal - $discount_total );
-
-		// Fulfillment and tax.
-		$destination  = $session['destination'] ?? null;
-		$has_address  = is_array( $destination ) && ! empty( $destination['postal_code'] ) && ! empty( $destination['address_country'] );
-		$options      = [];
-		$selected     = $session['selected_fulfillment_option'] ?? null;
-		$shipping     = 0;
-		$tax          = 0;
-
-		if ( $has_address ) {
-			$legacy_address = [
-				'country'     => $destination['address_country'],
-				'state'       => $destination['address_region'] ?? '',
-				'postal_code' => $destination['postal_code'],
-			];
-			$rates          = $this->calculate_shipping_and_tax( $legacy_address, Money::from_minor( $discounted_subtotal ), $session['line_items'] );
-
-			if ( $needs_shipping ) {
-				foreach ( $rates['options'] as $option ) {
-					$options[] = [
-						'id'          => (string) $option['id'],
-						'title'       => (string) $option['title'],
-						'description' => (string) $option['description'],
-						'amount'      => Money::to_minor( (float) $option['price'] ),
-					];
-				}
-				$ids = array_column( $options, 'id' );
-				if ( ! in_array( $selected, $ids, true ) ) {
-					$selected = $ids[0] ?? null;
-				}
-				foreach ( $options as $option ) {
-					if ( $option['id'] === $selected ) {
-						$shipping = $option['amount'];
-					}
-				}
-			}
-
-			if ( wc_tax_enabled() ) {
-				$tax = (int) round( ( $discounted_subtotal + $shipping ) * (float) $rates['tax_rate'] );
-			}
-		} elseif ( ! $needs_shipping ) {
-			$selected = null;
-		}
-
-		// Status: ready once everything needed to place the order is known.
-		$ready = ! empty( $session['buyer']['email'] )
-			&& ( ! $needs_shipping || ( $has_address && null !== $selected ) );
+		$has_address   = is_array( $destination ) && ! empty( $destination['postal_code'] ) && ! empty( $destination['address_country'] );
+		$undeliverable = in_array( 'address_undeliverable', array_column( $result['messages'], 'code' ), true );
+		$ready         = empty( $result['line_problems'] )
+			&& ! empty( $session['buyer']['email'] )
+			&& ( ! $result['needs_shipping'] || ( $has_address && ! $undeliverable && null !== $result['selected'] ) );
 
 		$session['status']                      = $ready ? self::STATUS_READY_FOR_COMPLETE : self::STATUS_INCOMPLETE;
-		$session['currency']                    = $currency;
-		$session['needs_shipping']              = $needs_shipping;
-		$session['fulfillment_options']         = $options;
-		$session['selected_fulfillment_option'] = $needs_shipping ? $selected : null;
-		$session['discounts_applied']           = $applied;
-		$session['messages']                    = $messages;
-		$session['amounts']                     = [
-			'subtotal'    => $subtotal,
-			'discount'    => $discount_total,
-			'fulfillment' => $shipping,
-			'tax'         => $tax,
-			'total'       => $discounted_subtotal + $shipping + $tax,
-		];
+		$session['currency']                    = get_woocommerce_currency();
+		$session['needs_shipping']              = $result['needs_shipping'];
+		$session['fulfillment_options']         = $result['options'];
+		$session['selected_fulfillment_option'] = $result['selected'];
+		$session['discounts_applied']           = $result['applied'];
+		$session['messages']                    = $result['messages'];
+		$session['amounts']                     = $result['amounts'];
+		$session['line_problems']               = $result['line_problems'];
 
 		return $session;
 	}
 
 	/**
-	 * Fast zip-code tax and shipping calculator with transient caching (SLO optimization).
+	 * Turn WooCommerce item problems from recalculate_session() into a UCP business error.
 	 *
-	 * @param array $address
-	 * @param float $subtotal
-	 * @param array $line_items
-	 * @return array
+	 * @param array $session Recalculated session.
+	 * @return \WP_Error|null
 	 */
-	private function calculate_shipping_and_tax( array $address, float $subtotal, array $line_items ): array {
-		$country  = strtoupper( sanitize_text_field( $address['country'] ?? 'US' ) );
-		$state    = strtoupper( sanitize_text_field( $address['region'] ?? $address['state'] ?? '' ) );
-		$postcode = strtoupper( sanitize_text_field( $address['postal_code'] ?? '' ) );
-
-		$cache_key = 'cucp_rate_' . md5( sprintf( '%s_%s_%s_%d', $country, $state, substr( $postcode, 0, 5 ), (int) $subtotal ) );
-		$cached = get_transient( $cache_key );
-		if ( false !== $cached && is_array( $cached ) ) {
-			return $cached;
+	private function line_problems_error( array $session ): ?\WP_Error {
+		if ( empty( $session['line_problems'] ) ) {
+			return null;
 		}
-
-		// 1. Calculate Tax Rate.
-		$tax_rate = 0.0;
-		if ( wc_tax_enabled() ) {
-			$tax_rates = \WC_Tax::find_rates( [
-				'country'   => $country,
-				'state'     => $state,
-				'postcode'  => $postcode,
-				'tax_class' => '',
-			] );
-
-			if ( ! empty( $tax_rates ) ) {
-				foreach ( $tax_rates as $rate ) {
-					$tax_rate += (float) ( $rate['rate'] / 100 );
-				}
-			}
-		}
-
-		// 2. Calculate Available Shipping Methods.
-		$options = [];
-		$delivery_zones = \WC_Shipping_Zones::get_zones();
-		$matched_zone = null;
-
-		$package = [
-			'destination' => [
-				'country'  => $country,
-				'state'    => $state,
-				'postcode' => $postcode,
-			],
-		];
-
-		$shipping_zone = \WC_Shipping_Zones::get_zone_matching_package( $package );
-		$shipping_methods = $shipping_zone->get_shipping_methods( true );
-
-		if ( ! empty( $shipping_methods ) ) {
-			foreach ( $shipping_methods as $method ) {
-				if ( ! $method->is_enabled() ) {
-					continue;
-				}
-
-				$method_cost = 0.0;
-				if ( isset( $method->cost ) && is_numeric( $method->cost ) ) {
-					$method_cost = (float) $method->cost;
-				} elseif ( 'free_shipping' === $method->id ) {
-					$method_cost = 0.0;
-				}
-
-				$option_id = 'ship_' . $method->get_instance_id();
-				$options[ $option_id ] = [
-					'id'          => $option_id,
-					'title'       => $method->get_title(),
-					'description' => sprintf( __( 'Standard delivery via %s', 'coalition-google-ucp' ), $method->get_title() ),
-					'price'       => round( $method_cost, 2 ),
-					'currency'    => get_woocommerce_currency(),
+		$problems = [];
+		foreach ( array_values( $session['line_items'] ) as $position => $item ) {
+			if ( isset( $session['line_problems'][ $item['id'] ] ) ) {
+				$problems[] = [
+					'position' => $position,
+					'code'     => $session['line_problems'][ $item['id'] ],
+					'name'     => (string) $item['title'],
 				];
 			}
 		}
+		$total = count( $session['line_items'] );
+		return UcpMessages::to_wp_error( $this->item_problem_messages( $problems, $total, $total - count( $problems ) ) );
+	}
 
-		// Fallback standard rate if no zone matched.
-		if ( empty( $options ) ) {
-			$options['standard'] = [
-				'id'          => 'standard',
-				'title'       => __( 'Standard Shipping', 'coalition-google-ucp' ),
-				'description' => __( 'Estimated 3-5 business days', 'coalition-google-ucp' ),
-				'price'       => 0.00,
-				'currency'    => get_woocommerce_currency(),
-			];
+	/**
+	 * Re-check stock and prices right before payment (/complete).
+	 *
+	 * @param array $session Stored session (ready_for_complete).
+	 * @return array|\WP_Error The session; with 'changed' => true when the total moved (the
+	 *                         updated session is saved and must be shown to the buyer again).
+	 */
+	public function revalidate_for_completion( array $session ) {
+		global $wpdb;
+
+		$fresh = $this->recalculate_session( $session );
+		$error = $this->line_problems_error( $fresh );
+		if ( null !== $error ) {
+			return $error;
 		}
 
-		$result = [
-			'options'  => $options,
-			'tax_rate' => $tax_rate,
+		$old_total = (int) ( $session['amounts']['total'] ?? -1 );
+		$changed   = (int) $fresh['amounts']['total'] !== $old_total
+			|| self::STATUS_READY_FOR_COMPLETE !== $fresh['status'];
+		if ( ! $changed ) {
+			return $session;
+		}
+
+		$fresh['messages'][] = [
+			'type'    => 'warning',
+			'code'    => 'price_changed',
+			'content' => __( 'Prices or availability changed. Review the updated total before completing.', 'coalition-google-ucp' ),
 		];
+		$wpdb->update(
+			$wpdb->prefix . 'cucp_sessions',
+			[
+				'status'     => $fresh['status'],
+				'payload'    => wp_json_encode( $fresh ),
+				'updated_at' => current_time( 'mysql', true ),
+			],
+			[ 'session_id' => $session['id'] ],
+			[ '%s', '%s', '%s' ],
+			[ '%s' ]
+		);
+		$this->logger->info( 'Checkout changed at /complete; not charged', [ 'session_id' => $session['id'] ] );
 
-		// Cache for 10 minutes.
-		set_transient( $cache_key, $result, 600 );
-
-		return $result;
+		$fresh['changed'] = true;
+		return $fresh;
 	}
 }

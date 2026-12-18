@@ -220,6 +220,12 @@ final class Checkout {
 				'amount' => (int) ( $amounts['fulfillment'] ?? 0 ),
 			];
 		}
+		if ( ! empty( $amounts['fee'] ) ) {
+			$totals[] = [
+				'type'   => 'fee',
+				'amount' => (int) $amounts['fee'],
+			];
+		}
 		if ( wc_tax_enabled() ) {
 			$totals[] = [
 				'type'   => 'tax',

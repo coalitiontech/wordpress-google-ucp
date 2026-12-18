@@ -13,16 +13,28 @@ class Test_Session_Manager extends Cucp_Test_Case {
 	public function test_state_machine_incomplete_until_address_and_email_then_ready_for_complete(): void {
 		$manager = new SessionManager( new Cucp_Recording_Logger() );
 
+		$product = new WC_Product_Simple();
+		$product->set_name( 'T-Shirt' );
+		$product->set_regular_price( '25.00' );
+		$product->set_status( 'publish' );
+		$product->save();
+
+		$zone = new WC_Shipping_Zone();
+		$zone->set_zone_name( 'US' );
+		$zone->add_location( 'US', 'country' );
+		$zone->save();
+		$zone->add_shipping_method( 'free_shipping' );
+
 		$session = [
 			'id'         => 'sess-test',
 			'line_items' => [
 				[
 					'id'         => 'li_1',
-					'item_id'    => '101',
-					'product_id' => 101,
+					'item_id'    => (string) $product->get_id(),
+					'product_id' => $product->get_id(),
 					'title'      => 'T-Shirt',
 					'quantity'   => 2,
-					'unit_price' => 2500,
+					'unit_price' => 0,
 					'is_virtual' => false,
 				],
 			],

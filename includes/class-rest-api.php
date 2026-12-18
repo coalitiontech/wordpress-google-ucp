@@ -241,6 +241,17 @@ class RestApi {
 			return new \WP_REST_Response( Checkout::to_response( $session ), 200 );
 		}
 
+		// Re-check stock and prices with WooCommerce before taking money.
+		if ( SessionManager::STATUS_READY_FOR_COMPLETE === $session['status'] ) {
+			$checked = $this->session_manager->revalidate_for_completion( $session );
+			if ( is_wp_error( $checked ) ) {
+				return $this->error_response( $checked );
+			}
+			if ( ! empty( $checked['changed'] ) ) {
+				return new \WP_REST_Response( Checkout::to_response( $checked ), 200 );
+			}
+		}
+
 		// Atomic claim: only one request may run payment + order creation for a session.
 		$previous_status = (string) $session['status'];
 		if ( SessionManager::STATUS_COMPLETE_IN_PROGRESS === $previous_status
