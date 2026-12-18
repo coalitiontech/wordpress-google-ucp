@@ -1,6 +1,11 @@
 <?php
 /**
- * Merchant Center supplementary feed: native_commerce(checkout_eligibility) per item.
+ * Merchant Center supplementary feed: the native_commerce group per item.
+ *
+ * Google overwrites the whole native_commerce group on each upload ("You must include all
+ * applicable flags in every update, or missing flags will be erased"), so every row always
+ * carries both checkout_eligibility and cart_eligibility. Variations also carry item_group_id and
+ * item_group_title (strongly recommended with variant_option).
  *
  * One row per sellable item (simple products and variations; variable parents are skipped), keyed
  * by the same Google item id as checkout (ProductIds). Eligibility comes from Eligibility plus
@@ -9,6 +14,8 @@
  * https://developers.google.com/merchant/ucp/guides/overview/merchant-center
  * https://support.google.com/merchants/answer/17251586
  * https://support.google.com/merchants/answer/17085214 (variant_option)
+ * https://support.google.com/merchants/answer/6324507 (item_group_id)
+ * https://support.google.com/merchants/answer/17085146 (item_group_title)
  *
  * @package Coalition\GoogleUCP
  */
@@ -55,16 +62,19 @@ class SupplementaryFeed {
 	/**
 	 * Feed settings with defaults.
 	 *
-	 * @return array{enabled: bool, format: string, variant_options: bool, price: bool, interval_hours: int}
+	 * @return array{enabled: bool, format: string, variant_options: bool, item_group: bool, cart_eligibility: string, price: bool, interval_hours: int}
 	 */
 	public static function settings(): array {
-		$s = Options::all();
+		$s    = Options::all();
+		$cart = (string) ( $s['feed_cart_eligibility'] ?? 'true' );
 		return [
-			'enabled'         => 'yes' === ( $s['feed_enabled'] ?? 'no' ),
-			'format'          => 'xml' === ( $s['feed_format'] ?? 'tsv' ) ? 'xml' : 'tsv',
-			'variant_options' => 'no' !== ( $s['feed_variant_options'] ?? 'yes' ),
-			'price'           => 'yes' === ( $s['feed_price'] ?? 'no' ),
-			'interval_hours'  => max( 1, min( 168, (int) ( $s['feed_interval_hours'] ?? 24 ) ) ),
+			'enabled'          => 'yes' === ( $s['feed_enabled'] ?? 'no' ),
+			'format'           => 'xml' === ( $s['feed_format'] ?? 'tsv' ) ? 'xml' : 'tsv',
+			'variant_options'  => 'no' !== ( $s['feed_variant_options'] ?? 'yes' ),
+			'item_group'       => 'no' !== ( $s['feed_item_group'] ?? 'yes' ),
+			'cart_eligibility' => in_array( $cart, [ 'true', 'checkout', 'false' ], true ) ? $cart : 'true',
+			'price'            => 'yes' === ( $s['feed_price'] ?? 'no' ),
+			'interval_hours'   => max( 1, min( 168, (int) ( $s['feed_interval_hours'] ?? 24 ) ) ),
 		];
 	}
 
@@ -257,11 +267,22 @@ class SupplementaryFeed {
 		if ( '' === $id || 'not_published' === $reason ) {
 			return null; // No Google id, or not on the storefront (draft/private parent).
 		}
-		$row = [
-			'id'       => $id,
-			'eligible' => '' === $reason && $product->is_in_stock(),
-			'options'  => [],
+		$eligible = '' === $reason && $product->is_in_stock();
+		$row      = [
+			'id'               => $id,
+			'eligible'         => $eligible,
+			'cart_eligible'    => 'checkout' === $settings['cart_eligibility'] ? $eligible : 'true' === $settings['cart_eligibility'],
+			'options'          => [],
+			'item_group_id'    => '',
+			'item_group_title' => '',
 		];
+		if ( $settings['item_group'] && $product instanceof \WC_Product_Variation ) {
+			$parent = wc_get_product( $product->get_parent_id() );
+			if ( $parent instanceof \WC_Product ) {
+				$row['item_group_id']    = self::item_group_id( $parent );
+				$row['item_group_title'] = mb_substr( self::tsv( wp_strip_all_tags( $parent->get_name() ) ), 0, 150 );
+			}
+		}
 		// Variants of one group must share the same option names, so "any" variations get none.
 		if ( $settings['variant_options'] && $product instanceof \WC_Product_Variation && ! in_array( '', array_map( 'strval', $product->get_variation_attributes( false ) ), true ) ) {
 			foreach ( $product->get_variation_attributes( false ) as $taxonomy => $value ) {
@@ -282,10 +303,40 @@ class SupplementaryFeed {
 		/**
 		 * Filter a supplementary feed row.
 		 *
-		 * @param array       $row     id, eligible, options, (price, sale_price, availability).
+		 * @param array       $row     id, eligible, cart_eligible, options, item_group_id,
+		 *                             item_group_title, (price, sale_price, availability).
 		 * @param \WC_Product $product Product.
 		 */
-		return (array) apply_filters( 'cucp_feed_row', $row, $product );
+		$row = (array) apply_filters( 'cucp_feed_row', $row, $product );
+		// Both native_commerce flags are always sent (the group is replaced on each upload).
+		$row['eligible']      = ! empty( $row['eligible'] );
+		$row['cart_eligible'] = ! empty( $row['cart_eligible'] );
+		$row['options']       = isset( $row['options'] ) && is_array( $row['options'] ) ? $row['options'] : [];
+		foreach ( [ 'item_group_id', 'item_group_title' ] as $key ) {
+			$row[ $key ] = isset( $row[ $key ] ) ? (string) $row[ $key ] : '';
+		}
+		return $row;
+	}
+
+	/**
+	 * The item_group_id of a variable product: its id in the item-id format (so it matches what
+	 * feed plugins send, e.g. woocommerce_gpf_12, gla_12), else the product id. Google allows
+	 * 1-50 characters; letters, digits, underscores and dashes are recommended.
+	 *
+	 * @param \WC_Product $variable Variable product.
+	 * @return string
+	 */
+	public static function item_group_id( \WC_Product $variable ): string {
+		$id = ProductIds::external_id( $variable );
+		$id = '' === $id ? (string) $variable->get_id() : $id;
+		/**
+		 * Filter the item_group_id of a variable product (match your main feed's value).
+		 *
+		 * @param string      $id       Group id.
+		 * @param \WC_Product $variable Variable product.
+		 */
+		$id = (string) apply_filters( 'cucp_feed_item_group_id', $id, $variable );
+		return mb_substr( self::tsv( $id ), 0, 50 );
 	}
 
 	/**
@@ -301,9 +352,12 @@ class SupplementaryFeed {
 				. '<title>' . self::xml( get_bloginfo( 'name' ) . ' - Google UCP supplementary feed' ) . "</title>\n"
 				. '<link>' . self::xml( home_url( '/' ) ) . "</link>\n";
 		}
-		$columns = [ 'id', 'native_commerce(checkout_eligibility)' ];
+		$columns = [ 'id', 'native_commerce(checkout_eligibility:cart_eligibility)' ];
 		if ( $settings['variant_options'] ) {
 			$columns[] = 'variant_option';
+		}
+		if ( $settings['item_group'] ) {
+			array_push( $columns, 'item_group_id', 'item_group_title' );
 		}
 		if ( $settings['price'] ) {
 			array_push( $columns, 'price', 'sale_price', 'availability' );
@@ -319,13 +373,16 @@ class SupplementaryFeed {
 	 * @return string
 	 */
 	private static function tsv_line( array $row, array $settings ): string {
-		$cells = [ self::tsv( $row['id'] ), $row['eligible'] ? 'true' : 'false' ];
+		$cells = [ self::tsv( $row['id'] ), ( $row['eligible'] ? 'true' : 'false' ) . ':' . ( $row['cart_eligible'] ? 'true' : 'false' ) ];
 		if ( $settings['variant_options'] ) {
 			$pairs = [];
 			foreach ( $row['options'] as $name => $value ) {
 				$pairs[] = self::tsv_option( (string) $name ) . ':' . self::tsv_option( (string) $value );
 			}
 			$cells[] = implode( ',', $pairs );
+		}
+		if ( $settings['item_group'] ) {
+			array_push( $cells, self::tsv( $row['item_group_id'] ), self::tsv( $row['item_group_title'] ) );
 		}
 		if ( $settings['price'] ) {
 			array_push( $cells, self::tsv( (string) $row['price'] ), self::tsv( (string) $row['sale_price'] ), (string) $row['availability'] );
@@ -340,11 +397,14 @@ class SupplementaryFeed {
 	 * @return string
 	 */
 	private static function xml_item( array $row ): string {
-		$xml = '<item><g:id>' . self::xml( $row['id'] ) . '</g:id><g:native_commerce><g:checkout_eligibility>' . ( $row['eligible'] ? 'true' : 'false' ) . '</g:checkout_eligibility></g:native_commerce>';
+		$xml = '<item><g:id>' . self::xml( $row['id'] ) . '</g:id><g:native_commerce>'
+			. '<g:checkout_eligibility>' . ( $row['eligible'] ? 'true' : 'false' ) . '</g:checkout_eligibility>'
+			. '<g:cart_eligibility>' . ( $row['cart_eligible'] ? 'true' : 'false' ) . '</g:cart_eligibility>'
+			. '</g:native_commerce>';
 		foreach ( $row['options'] as $name => $value ) {
 			$xml .= '<g:variant_option><g:name>' . self::xml( (string) $name ) . '</g:name><g:value>' . self::xml( (string) $value ) . '</g:value></g:variant_option>';
 		}
-		foreach ( [ 'price', 'sale_price', 'availability' ] as $key ) {
+		foreach ( [ 'item_group_id', 'item_group_title', 'price', 'sale_price', 'availability' ] as $key ) {
 			if ( ! empty( $row[ $key ] ) ) {
 				$xml .= '<g:' . $key . '>' . self::xml( (string) $row[ $key ] ) . '</g:' . $key . '>';
 			}

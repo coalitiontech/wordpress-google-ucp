@@ -302,7 +302,7 @@ class Settings {
 					'label'    => __( 'Feed', 'coalition-google-ucp' ),
 					'type'     => 'checkbox',
 					'checkbox' => __( 'Generate the supplementary feed', 'coalition-google-ucp' ),
-					'help'     => __( 'Marks each product and variation as eligible or not for Google checkout with native_commerce(checkout_eligibility), keyed by the item ids of the Products tab. Without it no product is eligible.', 'coalition-google-ucp' ),
+					'help'     => __( 'Marks each product and variation as eligible or not for Google checkout with native_commerce(checkout_eligibility), keyed by the item ids of the Products tab. Without it no product is eligible. Google replaces the whole native_commerce group on every upload, so each row always carries both checkout_eligibility and cart_eligibility.', 'coalition-google-ucp' ),
 					'ref'      => $docs . 'guides/overview/merchant-center',
 				],
 				'feed_format'          => [
@@ -318,6 +318,24 @@ class Settings {
 					'type'     => 'checkbox',
 					'checkbox' => __( 'Send variant_option for variations (recommended with item_group_id from your main feed)', 'coalition-google-ucp' ),
 					'ref'      => 'https://support.google.com/merchants/answer/17251586',
+				],
+				'feed_item_group'      => [
+					'label'    => __( 'item_group_id / item_group_title', 'coalition-google-ucp' ),
+					'type'     => 'checkbox',
+					'checkbox' => __( 'Send item_group_id and item_group_title for variations', 'coalition-google-ucp' ),
+					'help'     => __( 'item_group_id is the variable product\'s id in the item-id format of the Products tab (e.g. woocommerce_gpf_12); item_group_title is its name. Values here override your main feed: if the main feed uses another group id, change it with the cucp_feed_item_group_id filter or switch this off.', 'coalition-google-ucp' ),
+					'ref'      => 'https://support.google.com/merchants/answer/17085146',
+				],
+				'feed_cart_eligibility' => [
+					'label'   => __( 'cart_eligibility', 'coalition-google-ucp' ),
+					'type'    => 'select',
+					'options' => [
+						'true'     => __( 'true for every item (Google\'s default)', 'coalition-google-ucp' ),
+						'checkout' => __( 'Same as checkout_eligibility', 'coalition-google-ucp' ),
+						'false'    => __( 'false for every item (opt out of cart transfer)', 'coalition-google-ucp' ),
+					],
+					'help'    => __( 'Cart transfer on Google surfaces. Sent on every row because the native_commerce group is replaced as a whole; a value set in your main feed would otherwise be erased.', 'coalition-google-ucp' ),
+					'ref'     => 'https://developers.google.com/merchant/ucp/guides/overview/merchant-center',
 				],
 				'feed_price'           => [
 					'label'    => __( 'Prices', 'coalition-google-ucp' ),

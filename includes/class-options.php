@@ -72,6 +72,8 @@ final class Options {
 			'feed_enabled'         => 'no',
 			'feed_format'          => 'tsv',
 			'feed_variant_options' => 'yes',
+			'feed_item_group'      => 'yes',
+			'feed_cart_eligibility' => 'true',
 			'feed_price'           => 'no',
 			'feed_interval_hours'  => 24,
 		],

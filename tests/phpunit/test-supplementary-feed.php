@@ -135,19 +135,22 @@ class Test_Supplementary_Feed extends Cucp_Test_Case {
 		$id   = static fn( WC_Product $product ): string => 'woocommerce_gpf_' . $product->get_id();
 
 		$header = strtok( (string) file_get_contents( SupplementaryFeed::path( 'tsv' ) ), "\n" );
-		$this->assertSame( "id\tnative_commerce(checkout_eligibility)\tvariant_option", $header );
-		$this->assertSame( 'true', $rows[ $id( $p['ok'] ) ][1] );
-		$this->assertSame( 'false', $rows[ $id( $p['oos'] ) ][1], 'Out of stock.' );
-		$this->assertSame( 'false', $rows[ $id( $p['excluded'] ) ][1] );
-		$this->assertSame( 'false', $rows[ $id( $p['grouped'] ) ][1] );
+		$this->assertSame( "id\tnative_commerce(checkout_eligibility:cart_eligibility)\tvariant_option\titem_group_id\titem_group_title", $header );
+		$this->assertSame( 'true:true', $rows[ $id( $p['ok'] ) ][1] );
+		$this->assertSame( 'false:true', $rows[ $id( $p['oos'] ) ][1], 'Out of stock.' );
+		$this->assertSame( 'false:true', $rows[ $id( $p['excluded'] ) ][1] );
+		$this->assertSame( 'false:true', $rows[ $id( $p['grouped'] ) ][1] );
+		$this->assertSame( [ '', '' ], array_slice( $rows[ $id( $p['ok'] ) ], 3, 2 ), 'Simple products have no item group.' );
 		$this->assertArrayNotHasKey( $id( $p['draft'] ), $rows, 'Unpublished products are not listed.' );
 		$this->assertArrayNotHasKey( $id( $p['parent'] ), $rows, 'Variable parents are not items.' );
 
-		$this->assertSame( 'true', $rows[ $id( $p['full'] ) ][1] );
+		$this->assertSame( 'true:true', $rows[ $id( $p['full'] ) ][1] );
 		$options = explode( ',', $rows[ $id( $p['full'] ) ][2] );
 		sort( $options );
 		$this->assertSame( [ 'Color:Navy Blue', 'Size:L' ], $options );
-		$this->assertSame( 'false', $rows[ $id( $p['any'] ) ][1] );
+		$this->assertSame( [ $id( $p['parent'] ), 'Shirt' ], array_slice( $rows[ $id( $p['full'] ) ], 3, 2 ) );
+		$this->assertSame( [ $id( $p['parent'] ), 'Shirt' ], array_slice( $rows[ $id( $p['any'] ) ], 3, 2 ), 'All variants share one group id and title.' );
+		$this->assertSame( 'false:true', $rows[ $id( $p['any'] ) ][1] );
 		$this->assertSame( '', $rows[ $id( $p['any'] ) ][2] ?? '', '"Any" variations carry no option names.' );
 
 		$state = SupplementaryFeed::state();
@@ -174,9 +177,50 @@ class Test_Supplementary_Feed extends Cucp_Test_Case {
 		}
 		$this->assertNotNull( $item );
 		$this->assertSame( 'true', (string) $item->native_commerce->checkout_eligibility );
+		$this->assertSame( 'true', (string) $item->native_commerce->cart_eligibility );
+		$this->assertSame( 'woocommerce_gpf_' . $p['parent']->get_id(), (string) $item->item_group_id );
+		$this->assertSame( 'Shirt', (string) $item->item_group_title );
 		$this->assertSame( '20.00 USD', (string) $item->price );
 		$this->assertSame( '15.00 USD', (string) $item->sale_price );
 		$this->assertSame( 'in_stock', (string) $item->availability );
+	}
+
+	public function test_every_row_carries_both_native_commerce_flags(): void {
+		$p = $this->catalog();
+		$this->set_settings( [ 'feed_enabled' => 'yes', 'item_id_format' => 'woocommerce_gpf_{id}', 'feed_cart_eligibility' => 'checkout' ] );
+		Plugin::instance()->feed->build_all();
+		$rows = $this->tsv_rows();
+		$this->assertSame( 'true:true', $rows[ 'woocommerce_gpf_' . $p['ok']->get_id() ][1] );
+		$this->assertSame( 'false:false', $rows[ 'woocommerce_gpf_' . $p['oos']->get_id() ][1] );
+
+		$this->set_settings( [ 'feed_enabled' => 'yes', 'item_id_format' => 'woocommerce_gpf_{id}', 'feed_cart_eligibility' => 'false', 'feed_format' => 'xml' ] );
+		// A filter that drops the flags cannot remove them from the group.
+		$drop = static function ( array $row ): array {
+			unset( $row['eligible'], $row['cart_eligible'] );
+			return $row;
+		};
+		add_filter( 'cucp_feed_row', $drop );
+		Plugin::instance()->feed->build_all();
+		remove_filter( 'cucp_feed_row', $drop );
+		$doc = simplexml_load_string( (string) file_get_contents( SupplementaryFeed::path( 'xml' ) ) );
+		foreach ( $doc->channel->item as $item ) {
+			$g = $item->children( 'http://base.google.com/ns/1.0' );
+			$this->assertSame( 'false', (string) $g->native_commerce->checkout_eligibility );
+			$this->assertSame( 'false', (string) $g->native_commerce->cart_eligibility );
+		}
+	}
+
+	public function test_item_group_can_be_switched_off_or_filtered(): void {
+		$p   = $this->catalog();
+		$row = SupplementaryFeed::row( $p['full'], array_merge( SupplementaryFeed::settings(), [ 'item_group' => false ] ) );
+		$this->assertSame( '', $row['item_group_id'] );
+
+		$filter = static fn(): string => "GROUP\tSHIRT-with-a-very-long-identifier-that-goes-past-fifty-characters";
+		add_filter( 'cucp_feed_item_group_id', $filter );
+		$row = SupplementaryFeed::row( $p['full'], SupplementaryFeed::settings() );
+		remove_filter( 'cucp_feed_item_group_id', $filter );
+		$this->assertSame( 50, mb_strlen( $row['item_group_id'] ) );
+		$this->assertStringNotContainsString( "\t", $row['item_group_id'] );
 	}
 
 	public function test_large_catalogs_are_built_in_batches_through_action_scheduler(): void {
