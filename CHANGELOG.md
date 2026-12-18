@@ -17,13 +17,14 @@ cart, identity linking, loyalty, MCP and A2A are not offered.
 - **Requirements:** WooCommerce 11.0 or later (was 9.0), because the
   WooCommerce Stripe Gateway used for Google Pay requires 11.x. PHP 8.2 and
   WordPress 6.5 minimums are unchanged.
-- **Database:** schema 1.1.3, applied automatically on the first request after
+- **Database:** schema 1.1.4, applied automatically on the first request after
   updating (no manual step): the table `wp_cucp_idempotency`; delivery state
   columns on `wp_cucp_webhook_logs` (existing rows are classified, and events
   still being retried are kept and re-queued); encrypted session payloads with
   an email hash column (existing rows are encrypted in batches of up to 1,000
   per run, continued by the 5-minute background job); and a `version` column
-  on `wp_cucp_sessions`.
+  on `wp_cucp_sessions`; and the table `wp_cucp_oauth_tokens` (OAuth access
+  tokens, stored as hashes).
 - **Environment:** there is no default any more. New installs must choose
   Sandbox or Production on the General tab; until then the UCP endpoints answer
   503. The choice must match the WooCommerce Stripe Gateway mode (Sandbox =
@@ -36,8 +37,17 @@ cart, identity linking, loyalty, MCP and A2A are not offered.
   (default `ucp.goog`, `google.com`, `googleapis.com` and their subdomains).
 - **Settings:** the single legacy option is split into one option per settings
   tab on first load; existing values are kept.
-- **Authentication:** UCP requests now need the `X-API-Key` header. Generate the
-  key on the Security tab or define `CUCP_API_KEY` in wp-config.php.
+- **Authentication:** UCP requests now need the `X-API-Key` header or an OAuth
+  2.0 access token (`Authorization: Bearer`). Generate the key on the Security
+  tab or define `CUCP_API_KEY` in wp-config.php. **`CUCP_API_KEY` must be at
+  least 32 characters**; a shorter constant is refused (requests get 401) and
+  flagged on the Security tab and in the health checks. The OAuth client is
+  created on the Security tab, or defined with `CUCP_OAUTH_CLIENT_ID` and
+  `CUCP_OAUTH_CLIENT_SECRET` (at least 32 characters). On Apache, check that
+  the `Authorization` header reaches PHP (some hosts strip it).
+- **Tax-inclusive stores:** order webhooks now follow Google's tax-inclusive
+  rules: the subtotal includes tax ("Subtotal (including taxes)") and there is
+  no separate tax line.
 - **Payments:** the mock-payment path is gone. Payments are charged through the
   WooCommerce Stripe Gateway (Google Pay). Simulated payments exist only in
   sandbox mode, and only with the Sandbox environment and Stripe in test mode.
@@ -64,6 +74,20 @@ cart, identity linking, loyalty, MCP and A2A are not offered.
   (PaymentIntents, handler id `gpay`). A Stripe Search check before every
   charge prevents a session from being charged twice. Refunds work from the
   Stripe plugin.
+- **OAuth 2.0 client credentials** (Google's recommended authentication):
+  token endpoint `POST /wp-json/ucp/v1/oauth/token` (RFC 6749 section 4.4,
+  client credentials in the Basic header or the body, form or JSON). Access
+  tokens are random, stored only as hashes, and expire after "Access token
+  lifetime (seconds)" on the Security tab (default 3600, 300 to 86400).
+  Rotating or removing the client revokes every token. `X-API-Key` keeps
+  working.
+- **Tracking:** the tracking URL comes from the WooCommerce Shipment Tracking
+  plugin's formatted provider link when it is installed, then from the new
+  setting "Tracking URL per carrier" on the Webhooks tab (`carrier |
+  https://...{tracking_number}`; UPS, USPS, FedEx and DHL by default). The
+  Overview tab warns about orders marked shipped without a tracking number or
+  URL (Google requires both), and the order action "Google UCP: send
+  'shipped' again with tracking" resends the shipment.
 - **Order webhooks:** order created, shipped, delivered, canceled, refund,
   return and dispute events go to Google. They are signed per RFC 9421 with
   Content-Digest (RFC 9530) and sent through Action Scheduler with retries and
@@ -181,6 +205,37 @@ cart, identity linking, loyalty, MCP and A2A are not offered.
   - **Upgrades** keep webhook events that were still retrying, and the session
     encryption migration runs in batches and never writes an empty payload.
   - **`cucp_session_cancelled`** fires only after the cancel is stored.
+- Third review round fixes:
+  - **Stripe PaymentIntents are created first, then confirmed.** The
+    PaymentIntent is created unconfirmed with the attempt's idempotency key,
+    its id is saved on the order, the claim is re-checked, and only then is it
+    confirmed. A lost response is reconciled by fetching that id; an
+    unconfirmed PaymentIntent is cancelled before anything is decided "not
+    paid". Stripe Search and List are only used for orders created before this
+    change. Each lookup is capped at 20 seconds in total (filter
+    `cucp_stripe_lookup_seconds`, 5 to 60) and is an unknown outcome when the
+    time runs out.
+  - **The claim is checked right before the confirm call**, after the
+    PaymentIntent is created; if it was lost, nothing is confirmed and the
+    response asks the platform to try again.
+  - **Charges after a release.** A charge that lands on a cancelled order is
+    recorded in the plugin's own meta (`_cucp_stripe_intent`,
+    `_cucp_charged_after_release`), never in the Stripe plugin's
+    `_stripe_intent_id`, so the Stripe plugin's auto-refund of cancelled
+    orders cannot refund it before it is linked. The Overview tab lists these
+    orders until the charge is linked to the paid order or the alert is
+    dismissed (order action "Google UCP: payment after release handled").
+  - **Linking checks the charge.** An earlier PaymentIntent is linked only if
+    its latest charge succeeded, is not refunded (fully or partly) and is not
+    disputed; otherwise the outcome is unknown and nothing is charged again.
+  - **Order totals add up.** Order webhooks add one `fee` line per WooCommerce
+    fee, so subtotal, discount, fulfillment, fees and tax add up to the total.
+  - Custom payment adapters: reconciliation reports "paid" only when the
+    `cucp_reconcile_charge_result` filter returns the charge (success and
+    transaction id); otherwise the outcome stays unknown.
+  - Session order lookups are no longer capped at a fixed number of orders.
+  - A "try again" response is not stored under its `Idempotency-Key`, so the
+    platform's retry with the same key runs.
 - Every bad line item is reported in one response as `messages[]` with paths,
   instead of failing on the first one.
 - Webhook and lock timestamps are in UTC. `Webhook-Timestamp` uses RFC 3339
@@ -192,6 +247,8 @@ cart, identity linking, loyalty, MCP and A2A are not offered.
 - Unknown or sold-out items now return UCP error messages (B19, B12).
 - A fatal error at shutdown from WooCommerce's cart session hooks after a
   checkout recalculation (found by the conformance suite).
+- Shipped events had no tracking URL unless one was stored in the plugin's
+  own order meta.
 - `esc_url_raw` stripped the `{partner_id}` placeholder from the webhook URL.
 - A shipping option other than the first was ignored when totals were
   calculated (found by the new order-totals tests).
@@ -203,8 +260,8 @@ cart, identity linking, loyalty, MCP and A2A are not offered.
 
 ### Not included yet
 
-- Inbound RFC 9421 request signature verification, OAuth 2.0 bearer tokens and
-  failed-auth rate limiting: deferred post-launch (Google lists request signing
+- Inbound RFC 9421 request signature verification and failed-auth rate
+  limiting: deferred post-launch (Google lists request signing
   as optional; launch authentication is the `X-API-Key` header).
 
 ### Verification
