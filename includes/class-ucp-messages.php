@@ -57,13 +57,8 @@ final class UcpMessages {
 	 * @return array
 	 */
 	public static function error_response( array $messages ): array {
-		$settings = get_option( 'cucp_settings', [] );
-
 		return [
-			'ucp'      => [
-				'version' => ! empty( $settings['ucp_version'] ) ? $settings['ucp_version'] : '2026-04-08',
-				'status'  => 'error',
-			],
+			'ucp'      => Checkout::envelope( 'error' ),
 			'messages' => array_values( $messages ),
 		];
 	}

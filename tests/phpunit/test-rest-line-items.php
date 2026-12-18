@@ -46,7 +46,7 @@ class Test_Rest_Line_Items extends Cucp_Test_Case {
 	public function test_single_unknown_item_is_item_unavailable_unrecoverable(): void {
 		$before = $this->count_sessions();
 
-		$messages = $this->assert_ucp_error_envelope( $this->create( [ [ 'item_id' => self::UNKNOWN_ID, 'quantity' => 1 ] ] ) );
+		$messages = $this->assert_ucp_error_envelope( $this->create( [ [ 'item' => [ 'id' => self::UNKNOWN_ID ], 'quantity' => 1 ] ] ) );
 
 		$this->assertCount( 1, $messages );
 		$this->assertSame( 'error', $messages[0]['type'] );
@@ -60,7 +60,7 @@ class Test_Rest_Line_Items extends Cucp_Test_Case {
 	public function test_single_out_of_stock_item_is_out_of_stock_unrecoverable(): void {
 		$product = $this->out_of_stock_product();
 
-		$messages = $this->assert_ucp_error_envelope( $this->create( [ [ 'item_id' => (string) $product->get_id(), 'quantity' => 1 ] ] ) );
+		$messages = $this->assert_ucp_error_envelope( $this->create( [ [ 'item' => [ 'id' => (string) $product->get_id() ], 'quantity' => 1 ] ] ) );
 
 		$this->assertCount( 1, $messages );
 		$this->assertSame( 'out_of_stock', $messages[0]['code'] );
@@ -77,9 +77,9 @@ class Test_Rest_Line_Items extends Cucp_Test_Case {
 		$messages = $this->assert_ucp_error_envelope(
 			$this->create(
 				[
-					[ 'item_id' => (string) $good->get_id(), 'quantity' => 1 ],
-					[ 'item_id' => self::UNKNOWN_ID, 'quantity' => 1 ],
-					[ 'item_id' => (string) $sold->get_id(), 'quantity' => 2 ],
+					[ 'item' => [ 'id' => (string) $good->get_id() ], 'quantity' => 1 ],
+					[ 'item' => [ 'id' => self::UNKNOWN_ID ], 'quantity' => 1 ],
+					[ 'item' => [ 'id' => (string) $sold->get_id() ], 'quantity' => 2 ],
 				]
 			)
 		);
@@ -103,8 +103,8 @@ class Test_Rest_Line_Items extends Cucp_Test_Case {
 		$messages = $this->assert_ucp_error_envelope(
 			$this->create(
 				[
-					[ 'item_id' => self::UNKNOWN_ID, 'quantity' => 1 ],
-					[ 'item_id' => (string) $sold->get_id(), 'quantity' => 1 ],
+					[ 'item' => [ 'id' => self::UNKNOWN_ID ], 'quantity' => 1 ],
+					[ 'item' => [ 'id' => (string) $sold->get_id() ], 'quantity' => 1 ],
 				]
 			)
 		);
@@ -117,7 +117,7 @@ class Test_Rest_Line_Items extends Cucp_Test_Case {
 	}
 
 	public function test_agent_supplied_id_is_not_echoed_back(): void {
-		$messages = $this->assert_ucp_error_envelope( $this->create( [ [ 'item_id' => '<script>alert(1)</script>', 'quantity' => 1 ] ] ) );
+		$messages = $this->assert_ucp_error_envelope( $this->create( [ [ 'item' => [ 'id' => '<script>alert(1)</script>' ], 'quantity' => 1 ] ] ) );
 
 		$this->assertSame( 'item_unavailable', $messages[0]['code'] );
 		$this->assertStringNotContainsString( 'script', wp_json_encode( $messages ) );
@@ -133,10 +133,23 @@ class Test_Rest_Line_Items extends Cucp_Test_Case {
 			'/ucp/v1/checkout-sessions/' . $session['id'],
 			[
 				'line_items'       => [
-					[ 'item_id' => (string) $good->get_id(), 'quantity' => 3 ],
-					[ 'item_id' => self::UNKNOWN_ID, 'quantity' => 1 ],
+					[ 'item' => [ 'id' => (string) $good->get_id() ], 'quantity' => 3 ],
+					[ 'item' => [ 'id' => self::UNKNOWN_ID ], 'quantity' => 1 ],
 				],
-				'shipping_address' => [ 'postal_code' => '90210', 'country' => 'US' ],
+				'fulfillment'      => [
+					'methods' => [
+						[
+							'type'         => 'shipping',
+							'destinations' => [
+								[
+									'id'              => 'd1',
+									'postal_code'     => '90210',
+									'address_country' => 'US',
+								],
+							],
+						],
+					],
+				],
 			]
 		);
 
@@ -147,14 +160,14 @@ class Test_Rest_Line_Items extends Cucp_Test_Case {
 
 		$after = Plugin::instance()->session_manager->get_session( $session['id'] );
 		$this->assertSame( $stored['line_items'], $after['line_items'], 'Line items unchanged.' );
-		$this->assertArrayNotHasKey( 'shipping_address', $after, 'The rest of a rejected update is not applied either.' );
+		$this->assertSame( $stored['destination'] ?? null, $after['destination'] ?? null, 'The rest of a rejected update is not applied either.' );
 		$this->assertSame( $stored['status'], $after['status'] );
 	}
 
 	public function test_valid_create_still_returns_201_with_a_session(): void {
 		$product = $this->create_virtual_product();
 
-		$response = $this->create( [ [ 'item_id' => (string) $product->get_id(), 'quantity' => 1 ] ] );
+		$response = $this->create( [ [ 'item' => [ 'id' => (string) $product->get_id() ], 'quantity' => 1 ] ] );
 
 		$this->assertSame( 201, $response->get_status() );
 		$this->assertNotEmpty( $response->get_data()['id'] );

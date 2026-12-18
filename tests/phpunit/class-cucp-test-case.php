@@ -112,34 +112,51 @@ abstract class Cucp_Test_Case extends WP_UnitTestCase {
 	}
 
 	/**
-	 * Create a real checkout session row for a virtual product, with a payment token.
+	 * Create a real checkout session row for a virtual product, ready for /complete.
 	 *
-	 * @param string $handler_id Payment handler id on the instrument.
-	 * @param string $token      Payment credential token.
-	 * @return array The session payload (has ['id']).
+	 * @return array The internal session (has ['id']).
 	 */
-	protected function create_ready_session( string $handler_id = 'stripe', string $token = 'tok_test' ): array {
+	protected function create_ready_session(): array {
 		$product = $this->create_virtual_product();
 		$session = Plugin::instance()->session_manager->create_session(
 			[
 				'line_items' => [
 					[
-						'item_id'  => (string) $product->get_id(),
+						'item'     => [ 'id' => (string) $product->get_id() ],
 						'quantity' => 1,
 					],
 				],
-				'payment'    => [
-					'instruments' => [
-						[
-							'handler_id' => $handler_id,
-							'credential' => [ 'token' => $token ],
-						],
-					],
-				],
+				'buyer'      => [ 'email' => 'buyer@example.org' ],
 			]
 		);
 		$this->assertIsArray( $session, 'Session should be created.' );
 		return $session;
+	}
+
+	/**
+	 * Body for POST /complete with one Google Pay instrument (UCP 2026-04-08 shape).
+	 *
+	 * @param string $handler_id Payment handler id on the instrument.
+	 * @param string $token      Payment credential token.
+	 * @return array
+	 */
+	protected function complete_body( string $handler_id = 'stripe', string $token = 'tok_test' ): array {
+		return [
+			'payment' => [
+				'instruments' => [
+					[
+						'id'         => 'pi_1',
+						'handler_id' => $handler_id,
+						'type'       => 'card',
+						'selected'   => true,
+						'credential' => [
+							'type'  => 'PAYMENT_GATEWAY',
+							'token' => $token,
+						],
+					],
+				],
+			],
+		];
 	}
 
 	/**

@@ -34,7 +34,7 @@ class Test_Rest_Complete extends Cucp_Test_Case {
 		$session = $this->create_ready_session();
 		$before  = $this->count_orders();
 
-		$response = $this->rest( 'POST', $this->complete_route( $session['id'] ) );
+		$response = $this->rest( 'POST', $this->complete_route( $session['id'] ), $this->complete_body() );
 		$data     = $response->get_data();
 
 		$this->assertSame( 200, $response->get_status(), 'Payment errors must be HTTP 200.' );
@@ -55,7 +55,7 @@ class Test_Rest_Complete extends Cucp_Test_Case {
 		$this->use_adapter( new Cucp_Fake_Declining_Adapter() );
 		$session = $this->create_ready_session();
 
-		$response = $this->rest( 'POST', $this->complete_route( $session['id'] ) );
+		$response = $this->rest( 'POST', $this->complete_route( $session['id'] ), $this->complete_body() );
 		$data     = $response->get_data();
 
 		$this->assertSame( 200, $response->get_status(), 'Declines must be HTTP 200.' );
@@ -71,7 +71,7 @@ class Test_Rest_Complete extends Cucp_Test_Case {
 		$this->use_adapter( new Cucp_Fake_Broken_Adapter() );
 		$session = $this->create_ready_session();
 
-		$response = $this->rest( 'POST', $this->complete_route( $session['id'] ) );
+		$response = $this->rest( 'POST', $this->complete_route( $session['id'] ), $this->complete_body() );
 
 		$this->assertSame( 200, $response->get_status() );
 		$this->assertSame( 'payment_failed', $response->get_data()['messages'][0]['code'] );
@@ -86,12 +86,12 @@ class Test_Rest_Complete extends Cucp_Test_Case {
 		);
 		$session = $this->create_ready_session();
 
-		$response = $this->rest( 'POST', $this->complete_route( $session['id'] ) );
+		$response = $this->rest( 'POST', $this->complete_route( $session['id'] ), $this->complete_body() );
 		$data     = $response->get_data();
 
 		$this->assertSame( 200, $response->get_status() );
 		$this->assertSame( SessionManager::STATUS_COMPLETED, $data['status'] );
-		$order = wc_get_order( (int) $data['order_id'] );
+		$order = wc_get_order( (int) $data['order']['id'] );
 		$this->assertSame( 'yes', $order->get_meta( '_cucp_simulated_payment' ) );
 		$this->assertSame( SessionManager::STATUS_COMPLETED, $this->session_status( $session['id'] ) );
 	}
@@ -108,7 +108,7 @@ class Test_Rest_Complete extends Cucp_Test_Case {
 		$session          = $this->create_ready_session();
 		$before           = $this->count_orders();
 
-		$response = $this->rest( 'POST', $this->complete_route( $session['id'] ) );
+		$response = $this->rest( 'POST', $this->complete_route( $session['id'] ), $this->complete_body() );
 		unset( $_SERVER['HTTPS'] );
 
 		$this->assertSame( 200, $response->get_status() );
@@ -120,19 +120,19 @@ class Test_Rest_Complete extends Cucp_Test_Case {
 		$this->use_adapter( new Cucp_Fake_Real_Adapter() );
 		$session = $this->create_ready_session();
 
-		$response = $this->rest( 'POST', $this->complete_route( $session['id'] ) );
+		$response = $this->rest( 'POST', $this->complete_route( $session['id'] ), $this->complete_body() );
 		$data     = $response->get_data();
 
 		$this->assertSame( 200, $response->get_status() );
 		$this->assertSame( SessionManager::STATUS_COMPLETED, $data['status'] );
 		$this->assertArrayNotHasKey( 'messages', $data );
-		$this->assertSame( 'ch_real_1', wc_get_order( (int) $data['order_id'] )->get_transaction_id() );
+		$this->assertSame( 'ch_real_1', wc_get_order( (int) $data['order']['id'] )->get_transaction_id() );
 	}
 
 	public function test_missing_api_key_is_a_protocol_error_401(): void {
 		$session = $this->create_ready_session();
 
-		$response = $this->rest( 'POST', $this->complete_route( $session['id'] ), [], null );
+		$response = $this->rest( 'POST', $this->complete_route( $session['id'] ), $this->complete_body(), null );
 
 		$this->assertSame( 401, $response->get_status(), 'Auth failures are protocol errors (4xx), not business errors.' );
 	}
@@ -140,7 +140,7 @@ class Test_Rest_Complete extends Cucp_Test_Case {
 	public function test_wrong_api_key_is_401(): void {
 		$session = $this->create_ready_session();
 
-		$response = $this->rest( 'POST', $this->complete_route( $session['id'] ), [], 'not-the-key' );
+		$response = $this->rest( 'POST', $this->complete_route( $session['id'] ), $this->complete_body(), 'not-the-key' );
 
 		$this->assertSame( 401, $response->get_status() );
 	}

@@ -387,26 +387,6 @@ class Auth {
 	}
 
 	/**
-	 * Attach legal links (Privacy Policy and Terms of Service) to session payload.
-	 *
-	 * @param array $payload
-	 * @return array
-	 */
-	public function attach_legal_links( array $payload ): array {
-		$settings = get_option( 'cucp_settings', [] );
-
-		$privacy_url = ! empty( $settings['privacy_policy_url'] ) ? $settings['privacy_policy_url'] : get_privacy_policy_url();
-		$terms_url   = ! empty( $settings['terms_of_service_url'] ) ? $settings['terms_of_service_url'] : wc_get_page_permalink( 'terms' );
-
-		$payload['legal'] = [
-			'privacy_policy_url'   => esc_url_raw( $privacy_url ),
-			'terms_of_service_url' => esc_url_raw( $terms_url ),
-		];
-
-		return $payload;
-	}
-
-	/**
 	 * Base64URL encoder without padding.
 	 *
 	 * @param string $data

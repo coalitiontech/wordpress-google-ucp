@@ -136,7 +136,7 @@ class Discovery {
 					'dev.ucp.shopping.discount'    => $capability( 'discount', 'dev.ucp.shopping.checkout' ),
 					'dev.ucp.shopping.order'       => $capability( 'order' ),
 				],
-				'payment_handlers' => $this->get_payment_handlers(),
+				'payment_handlers' => self::get_payment_handlers(),
 			],
 			'signing_keys' => $this->auth->get_public_jwks(),
 		];
@@ -157,7 +157,7 @@ class Discovery {
 	 *
 	 * @return array
 	 */
-	private function get_payment_handlers(): array {
+	public static function get_payment_handlers(): array {
 		$settings      = get_option( 'cucp_settings', [] );
 		$is_production = 'production' === ( $settings['environment'] ?? 'sandbox' );
 

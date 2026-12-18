@@ -23,7 +23,7 @@ class Test_Payment_Handler extends Cucp_Test_Case {
 			'id'         => 'sess-' . wp_generate_uuid4(),
 			'line_items' => [],
 			'currency'   => 'USD',
-			'totals'     => [ 'grand_total' => 50.00 ],
+			'amounts'    => [ 'total' => 5000 ],
 			'payment'    => [
 				'instruments' => [
 					[
@@ -41,7 +41,7 @@ class Test_Payment_Handler extends Cucp_Test_Case {
 		if ( $adapter ) {
 			$handler->register_adapter( $adapter );
 		}
-		return $handler->process_payment_and_create_order( $session, [] );
+		return $handler->process_payment_and_create_order( $session, [ 'payment' => $session['payment'] ] );
 	}
 
 	private function assert_payment_failed( array $result ): void {

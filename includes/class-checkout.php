@@ -1,0 +1,261 @@
+<?php
+/**
+ * Serializer: internal session state to the UCP 2026-04-08 checkout object.
+ *
+ * Specs: https://ucp.dev/2026-04-08/specification/checkout/
+ * https://ucp.dev/2026-04-08/specification/fulfillment/
+ * https://ucp.dev/2026-04-08/specification/discount/
+ * https://developers.google.com/merchant/ucp/implementation/2026-04-08/native-checkout-api
+ *
+ * @package Coalition\GoogleUCP
+ */
+
+namespace Coalition\GoogleUCP;
+
+defined( 'ABSPATH' ) || exit;
+
+final class Checkout {
+
+	/**
+	 * The `ucp` response envelope: version, status, capabilities used, payment handlers.
+	 *
+	 * @param string $status success | error.
+	 * @return array
+	 */
+	public static function envelope( string $status = 'success' ): array {
+		$version = Discovery::UCP_VERSION;
+		return [
+			'version'          => $version,
+			'status'           => $status,
+			'capabilities'     => [
+				'dev.ucp.shopping.checkout'    => [ [ 'version' => $version ] ],
+				'dev.ucp.shopping.fulfillment' => [
+					[
+						'version' => $version,
+						'extends' => 'dev.ucp.shopping.checkout',
+					],
+				],
+				'dev.ucp.shopping.discount'    => [
+					[
+						'version' => $version,
+						'extends' => 'dev.ucp.shopping.checkout',
+					],
+				],
+			],
+			'payment_handlers' => Discovery::get_payment_handlers(),
+		];
+	}
+
+	/**
+	 * Build the checkout response object.
+	 *
+	 * @param array $session Internal session (SessionManager).
+	 * @return array
+	 */
+	public static function to_response( array $session ): array {
+		$amounts = $session['amounts'] ?? [];
+
+		$response = [
+			'ucp'        => self::envelope(),
+			'id'         => (string) $session['id'],
+			'status'     => (string) $session['status'],
+			'currency'   => (string) ( $session['currency'] ?? get_woocommerce_currency() ),
+			'line_items' => array_map( [ self::class, 'line_item' ], $session['line_items'] ?? [] ),
+		];
+
+		if ( ! empty( $session['buyer'] ) ) {
+			$response['buyer'] = $session['buyer'];
+		}
+
+		if ( ! empty( $session['needs_shipping'] ) ) {
+			$response['fulfillment'] = self::fulfillment( $session );
+		}
+
+		if ( ! empty( $session['discount_codes'] ) ) {
+			$response['discounts'] = [
+				'codes'   => array_values( $session['discount_codes'] ),
+				'applied' => array_values( $session['discounts_applied'] ?? [] ),
+			];
+		}
+
+		$response['totals'] = self::totals( $amounts, ! empty( $session['needs_shipping'] ) );
+
+		if ( ! empty( $session['messages'] ) ) {
+			$response['messages'] = array_values( $session['messages'] );
+		}
+
+		$response['links'] = self::links();
+
+		if ( ! empty( $session['expires_at'] ) && ! in_array( $session['status'], [ SessionManager::STATUS_COMPLETED, SessionManager::STATUS_CANCELED ], true ) ) {
+			$response['expires_at'] = (string) $session['expires_at'];
+		}
+
+		if ( SessionManager::STATUS_COMPLETED === $session['status'] && ! empty( $session['order_id'] ) ) {
+			$order = wc_get_order( (int) $session['order_id'] );
+			if ( $order ) {
+				$response['order'] = [
+					'id'            => (string) $order->get_id(),
+					'label'         => (string) $order->get_order_number(),
+					'permalink_url' => $order->get_checkout_order_received_url(),
+				];
+			}
+		}
+
+		return $response;
+	}
+
+	/**
+	 * One line item.
+	 *
+	 * @param array $item Internal line item.
+	 * @return array
+	 */
+	private static function line_item( array $item ): array {
+		$entry = [
+			'id'       => (string) $item['id'],
+			'item'     => [
+				'id'    => (string) $item['item_id'],
+				'title' => (string) $item['title'],
+				'price' => (int) $item['unit_price'],
+			],
+			'quantity' => (int) $item['quantity'],
+			'totals'   => [],
+		];
+		if ( ! empty( $item['image_url'] ) ) {
+			$entry['item']['image_url'] = (string) $item['image_url'];
+		}
+
+		$line_total       = (int) $item['unit_price'] * (int) $item['quantity'];
+		$entry['totals']  = [
+			[
+				'type'   => 'subtotal',
+				'amount' => $line_total,
+			],
+			[
+				'type'   => 'total',
+				'amount' => $line_total,
+			],
+		];
+		return $entry;
+	}
+
+	/**
+	 * Fulfillment extension: one shipping method, one group (no multi-group support).
+	 *
+	 * @param array $session Internal session.
+	 * @return array
+	 */
+	private static function fulfillment( array $session ): array {
+		$ship_ids = [];
+		foreach ( $session['line_items'] ?? [] as $item ) {
+			if ( empty( $item['is_virtual'] ) ) {
+				$ship_ids[] = (string) $item['id'];
+			}
+		}
+
+		$method = [
+			'id'            => SessionManager::FULFILLMENT_METHOD_ID,
+			'type'          => 'shipping',
+			'line_item_ids' => $ship_ids,
+		];
+
+		if ( ! empty( $session['destination'] ) ) {
+			$method['destinations']            = [ $session['destination'] ];
+			$method['selected_destination_id'] = (string) $session['destination']['id'];
+		}
+
+		$options = [];
+		foreach ( $session['fulfillment_options'] ?? [] as $option ) {
+			$entry = [
+				'id'     => (string) $option['id'],
+				'title'  => (string) $option['title'],
+				'totals' => [
+					[
+						'type'   => 'total',
+						'amount' => (int) $option['amount'],
+					],
+				],
+			];
+			if ( '' !== (string) ( $option['description'] ?? '' ) ) {
+				$entry['description'] = (string) $option['description'];
+			}
+			$options[] = $entry;
+		}
+
+		$method['groups'] = [
+			[
+				'id'                 => SessionManager::FULFILLMENT_GROUP_ID,
+				'line_item_ids'      => $ship_ids,
+				'options'            => $options,
+				'selected_option_id' => $session['selected_fulfillment_option'] ?? null,
+			],
+		];
+
+		return [ 'methods' => [ $method ] ];
+	}
+
+	/**
+	 * Checkout totals[]: exactly one subtotal and one total; discounts are negative.
+	 *
+	 * @param array $amounts        Internal amounts (minor units).
+	 * @param bool  $needs_shipping Whether a fulfillment line applies.
+	 * @return array
+	 */
+	private static function totals( array $amounts, bool $needs_shipping ): array {
+		$totals = [
+			[
+				'type'   => 'subtotal',
+				'amount' => (int) ( $amounts['subtotal'] ?? 0 ),
+			],
+		];
+		if ( ! empty( $amounts['discount'] ) ) {
+			$totals[] = [
+				'type'   => 'discount',
+				'amount' => -1 * (int) $amounts['discount'],
+			];
+		}
+		if ( $needs_shipping ) {
+			$totals[] = [
+				'type'   => 'fulfillment',
+				'amount' => (int) ( $amounts['fulfillment'] ?? 0 ),
+			];
+		}
+		if ( wc_tax_enabled() ) {
+			$totals[] = [
+				'type'   => 'tax',
+				'amount' => (int) ( $amounts['tax'] ?? 0 ),
+			];
+		}
+		$totals[] = [
+			'type'   => 'total',
+			'amount' => (int) ( $amounts['total'] ?? 0 ),
+		];
+		return $totals;
+	}
+
+	/**
+	 * Links: privacy policy and terms of service (required by Google's checkout UI).
+	 *
+	 * @return array
+	 */
+	public static function links(): array {
+		$settings = get_option( 'cucp_settings', [] );
+		$privacy  = ! empty( $settings['privacy_policy_url'] ) ? $settings['privacy_policy_url'] : get_privacy_policy_url();
+		$terms    = ! empty( $settings['terms_of_service_url'] ) ? $settings['terms_of_service_url'] : wc_get_page_permalink( 'terms' );
+
+		$links = [];
+		foreach ( [
+			'privacy_policy'   => $privacy,
+			'terms_of_service' => $terms,
+		] as $type => $url ) {
+			$url = esc_url_raw( (string) $url );
+			if ( '' !== $url ) {
+				$links[] = [
+					'type' => $type,
+					'url'  => $url,
+				];
+			}
+		}
+		return $links;
+	}
+}

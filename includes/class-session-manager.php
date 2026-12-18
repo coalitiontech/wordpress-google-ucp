@@ -2,6 +2,10 @@
 /**
  * UCP Checkout Session Manager and State Machine.
  *
+ * The stored payload is this plugin's internal session state (amounts in integer minor units).
+ * Checkout::to_response() turns it into the UCP 2026-04-08 checkout object.
+ * https://ucp.dev/2026-04-08/specification/checkout/
+ *
  * @package Coalition\GoogleUCP
  */
 
@@ -12,20 +16,31 @@ defined( 'ABSPATH' ) || exit;
 class SessionManager {
 
 	/**
-	 * State Machine Statuses.
+	 * Checkout statuses (UCP 2026-04-08 enum).
 	 */
-	public const STATUS_INCOMPLETE        = 'incomplete';
-	public const STATUS_READY_FOR_PAYMENT = 'ready_for_payment';
-	public const STATUS_READY_FOR_COMPLETE= 'ready_for_complete';
+	public const STATUS_INCOMPLETE           = 'incomplete';
+	public const STATUS_REQUIRES_ESCALATION  = 'requires_escalation';
+	public const STATUS_READY_FOR_COMPLETE   = 'ready_for_complete';
 	public const STATUS_COMPLETE_IN_PROGRESS = 'complete_in_progress';
-	public const STATUS_COMPLETED         = 'completed';
-	public const STATUS_CANCELED          = 'canceled';
-	public const STATUS_ERROR             = 'error';
+	public const STATUS_COMPLETED            = 'completed';
+	public const STATUS_CANCELED             = 'canceled';
 
 	/**
-	 * Default session expiration in hours.
+	 * Default session lifetime in hours (UCP default TTL is 6 hours).
 	 */
-	public const SESSION_TTL_HOURS = 24;
+	public const SESSION_TTL_HOURS = 6;
+
+	/**
+	 * Fixed ids for the single shipping method / group this store offers.
+	 */
+	public const FULFILLMENT_METHOD_ID = 'fm_shipping';
+	public const FULFILLMENT_GROUP_ID  = 'fg_1';
+	public const DESTINATION_ID        = 'dest_1';
+
+	/**
+	 * Postal address fields accepted from the platform.
+	 */
+	private const ADDRESS_FIELDS = [ 'street_address', 'extended_address', 'address_locality', 'address_region', 'address_country', 'postal_code', 'first_name', 'last_name', 'phone_number' ];
 
 	/**
 	 * Logger.
@@ -37,7 +52,7 @@ class SessionManager {
 	/**
 	 * Constructor.
 	 *
-	 * @param Logger $logger
+	 * @param Logger $logger Logger.
 	 */
 	public function __construct( Logger $logger ) {
 		$this->logger = $logger;
@@ -49,28 +64,21 @@ class SessionManager {
 	 * @return string
 	 */
 	public static function generate_uuid(): string {
-		$data = random_bytes( 16 );
-		$data[6] = chr( ord( $data[6] ) & 0x0f | 0x40 ); // version 4
-		$data[8] = chr( ord( $data[8] ) & 0x3f | 0x80 ); // variant RFC 4122
+		$data    = random_bytes( 16 );
+		$data[6] = chr( ord( $data[6] ) & 0x0f | 0x40 ); // Version 4.
+		$data[8] = chr( ord( $data[8] ) & 0x3f | 0x80 ); // Variant RFC 4122.
 		return vsprintf( '%s%s-%s-%s-%s-%s%s%s', str_split( bin2hex( $data ), 4 ) );
 	}
 
 	/**
-	 * Create a new checkout session.
+	 * Create a new checkout session (POST /checkout-sessions).
 	 *
 	 * @param array $request_data Incoming UCP payload.
-	 * @return array|\WP_Error
+	 * @return array|\WP_Error Internal session, or an error.
 	 */
 	public function create_session( array $request_data ) {
 		global $wpdb;
 
-		$session_id = self::generate_uuid();
-		$now = current_time( 'mysql' );
-		$settings = get_option( 'cucp_settings', [] );
-		$ttl_hours = ! empty( $settings['session_ttl_hours'] ) ? absint( $settings['session_ttl_hours'] ) : self::SESSION_TTL_HOURS;
-		$expires_at = gmdate( 'Y-m-d H:i:s', time() + ( $ttl_hours * HOUR_IN_SECONDS ) );
-
-		// Validate & resolve line items.
 		$line_items = $request_data['line_items'] ?? [];
 		if ( empty( $line_items ) || ! is_array( $line_items ) ) {
 			return new \WP_Error( 'cucp_empty_line_items', __( 'Session must include at least one line item.', 'coalition-google-ucp' ), [ 'status' => 400 ] );
@@ -81,57 +89,64 @@ class SessionManager {
 			return $resolved_items;
 		}
 
-		$request_data['line_items'] = $resolved_items;
-		$request_data['id']         = $session_id;
+		$settings   = get_option( 'cucp_settings', [] );
+		$ttl_hours  = ! empty( $settings['session_ttl_hours'] ) ? absint( $settings['session_ttl_hours'] ) : self::SESSION_TTL_HOURS;
+		$expires_ts = time() + ( $ttl_hours * HOUR_IN_SECONDS );
+		$now_gmt    = current_time( 'mysql', true );
 
-		// Calculate initial totals & shipping.
-		$calculated_session = $this->recalculate_session( $request_data );
-
-		$table_name = $wpdb->prefix . 'cucp_sessions';
-		$inserted = $wpdb->insert(
-			$table_name,
+		$session = array_merge(
 			[
-				'session_id' => $session_id,
-				'status'     => $calculated_session['status'],
-				'payload'    => wp_json_encode( $calculated_session ),
-				'created_at' => $now,
-				'updated_at' => $now,
-				'expires_at' => $expires_at,
+				'id'         => self::generate_uuid(),
+				'line_items' => $resolved_items,
+				'expires_at' => gmdate( 'Y-m-d\\TH:i:s\\Z', $expires_ts ),
+			],
+			$this->parse_mutable_fields( $request_data, [] )
+		);
+
+		$session = $this->recalculate_session( $session );
+
+		$inserted = $wpdb->insert(
+			$wpdb->prefix . 'cucp_sessions',
+			[
+				'session_id' => $session['id'],
+				'status'     => $session['status'],
+				'payload'    => wp_json_encode( $session ),
+				'created_at' => $now_gmt,
+				'updated_at' => $now_gmt,
+				'expires_at' => gmdate( 'Y-m-d H:i:s', $expires_ts ),
 			],
 			[ '%s', '%s', '%s', '%s', '%s', '%s' ]
 		);
 
 		if ( false === $inserted ) {
-			$this->logger->error( 'Failed to persist session in DB', [ 'session_id' => $session_id, 'db_error' => $wpdb->last_error ] );
+			$this->logger->error( 'Failed to persist session in DB', [ 'session_id' => $session['id'] ] );
 			return new \WP_Error( 'cucp_db_error', __( 'Failed to create checkout session.', 'coalition-google-ucp' ), [ 'status' => 500 ] );
 		}
 
-		$this->logger->info( 'Checkout session created', [ 'session_id' => $session_id, 'status' => $calculated_session['status'] ] );
-		return $calculated_session;
+		$this->logger->info( 'Checkout session created', [ 'session_id' => $session['id'], 'status' => $session['status'] ] );
+		return $session;
 	}
 
 	/**
-	 * Retrieve session by UUID.
+	 * Retrieve a session by id. An expired session that was not completed is reported as
+	 * canceled (UCP: "session invalid/expired").
 	 *
-	 * @param string $session_id
+	 * Times are stored in UTC (B11).
+	 *
+	 * @param string $session_id Session id.
 	 * @return array|\WP_Error
 	 */
 	public function get_session( string $session_id ) {
 		global $wpdb;
 
 		$table_name = $wpdb->prefix . 'cucp_sessions';
-		$row = $wpdb->get_row(
+		$row        = $wpdb->get_row(
 			$wpdb->prepare( "SELECT * FROM {$table_name} WHERE session_id = %s", $session_id ), // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
 			ARRAY_A
 		);
 
 		if ( ! $row ) {
 			return new \WP_Error( 'cucp_session_not_found', __( 'Checkout session not found.', 'coalition-google-ucp' ), [ 'status' => 404 ] );
-		}
-
-		// Check expiration.
-		if ( strtotime( $row['expires_at'] ) < time() && self::STATUS_COMPLETED !== $row['status'] ) {
-			return new \WP_Error( 'cucp_session_expired', __( 'Checkout session has expired.', 'coalition-google-ucp' ), [ 'status' => 410 ] );
 		}
 
 		$payload = json_decode( $row['payload'], true );
@@ -144,14 +159,20 @@ class SessionManager {
 			$payload['order_id'] = (int) $row['wc_order_id'];
 		}
 
+		$expired = strtotime( $row['expires_at'] . ' UTC' ) < time();
+		if ( $expired && ! in_array( $row['status'], [ self::STATUS_COMPLETED, self::STATUS_CANCELED, self::STATUS_COMPLETE_IN_PROGRESS ], true ) ) {
+			$payload['status'] = self::STATUS_CANCELED;
+		}
+
 		return $payload;
 	}
 
 	/**
-	 * Update an existing session.
+	 * Update a session (PUT /checkout-sessions/{id}). Full replacement: fields the platform
+	 * leaves out are cleared, as the UCP REST binding requires.
 	 *
-	 * @param string $session_id
-	 * @param array  $update_data
+	 * @param string $session_id  Session id.
+	 * @param array  $update_data Request body.
 	 * @return array|\WP_Error
 	 */
 	public function update_session( string $session_id, array $update_data ) {
@@ -162,58 +183,138 @@ class SessionManager {
 			return $current;
 		}
 
-		// Immutable states.
 		if ( in_array( $current['status'], [ self::STATUS_COMPLETED, self::STATUS_CANCELED, self::STATUS_COMPLETE_IN_PROGRESS ], true ) ) {
 			return new \WP_Error(
 				'cucp_session_closed',
+				/* translators: %s: session status. */
 				sprintf( __( 'Session is already %s and cannot be modified.', 'coalition-google-ucp' ), $current['status'] ),
-				[ 'status' => 400 ]
+				[ 'status' => 409 ]
 			);
 		}
 
-		// Merge updates into current session.
-		if ( isset( $update_data['shipping_address'] ) ) {
-			$current['shipping_address'] = $update_data['shipping_address'];
-		}
-		if ( isset( $update_data['billing_address'] ) ) {
-			$current['billing_address'] = $update_data['billing_address'];
-		}
-		if ( isset( $update_data['selected_fulfillment_option_id'] ) ) {
-			$current['selected_fulfillment_option_id'] = sanitize_text_field( $update_data['selected_fulfillment_option_id'] );
-		}
-		if ( isset( $update_data['coupons'] ) && is_array( $update_data['coupons'] ) ) {
-			$current['coupons'] = array_map( 'sanitize_text_field', $update_data['coupons'] );
-		}
-		if ( isset( $update_data['payment'] ) && is_array( $update_data['payment'] ) ) {
-			$current['payment'] = $update_data['payment'];
-		}
-		if ( isset( $update_data['line_items'] ) && is_array( $update_data['line_items'] ) ) {
-			$resolved = $this->resolve_line_items( $update_data['line_items'] );
-			if ( is_wp_error( $resolved ) ) {
-				// Reject the whole update; the stored session is left unchanged.
-				return $resolved;
-			}
-			$current['line_items'] = $resolved;
+		$line_items = $update_data['line_items'] ?? null;
+		if ( empty( $line_items ) || ! is_array( $line_items ) ) {
+			return new \WP_Error( 'cucp_empty_line_items', __( 'Session must include at least one line item.', 'coalition-google-ucp' ), [ 'status' => 400 ] );
 		}
 
-		$recalculated = $this->recalculate_session( $current );
+		$resolved = $this->resolve_line_items( $line_items, array_column( $current['line_items'] ?? [], 'id' ) );
+		if ( is_wp_error( $resolved ) ) {
+			// Reject the whole update; the stored session is left unchanged.
+			return $resolved;
+		}
 
-		$now = current_time( 'mysql' );
-		$table_name = $wpdb->prefix . 'cucp_sessions';
-		$wpdb->update(
-			$table_name,
+		$session = array_merge(
 			[
-				'status'     => $recalculated['status'],
-				'payload'    => wp_json_encode( $recalculated ),
-				'updated_at' => $now,
+				'id'         => $current['id'],
+				'line_items' => $resolved,
+				'expires_at' => $current['expires_at'] ?? '',
+			],
+			$this->parse_mutable_fields( $update_data, $current )
+		);
+		$session = $this->recalculate_session( $session );
+
+		$wpdb->update(
+			$wpdb->prefix . 'cucp_sessions',
+			[
+				'status'     => $session['status'],
+				'payload'    => wp_json_encode( $session ),
+				'updated_at' => current_time( 'mysql', true ),
 			],
 			[ 'session_id' => $session_id ],
 			[ '%s', '%s', '%s' ],
 			[ '%s' ]
 		);
 
-		$this->logger->info( 'Checkout session updated', [ 'session_id' => $session_id, 'status' => $recalculated['status'] ] );
-		return $recalculated;
+		$this->logger->info( 'Checkout session updated', [ 'session_id' => $session_id, 'status' => $session['status'] ] );
+		return $session;
+	}
+
+	/**
+	 * Read the platform-editable fields of a create/update body into internal state.
+	 *
+	 * @param array $data    Request body.
+	 * @param array $current Current session (for the previously selected option).
+	 * @return array
+	 */
+	private function parse_mutable_fields( array $data, array $current ): array {
+		$buyer = [];
+		if ( isset( $data['buyer'] ) && is_array( $data['buyer'] ) ) {
+			foreach ( [ 'first_name', 'last_name', 'phone_number' ] as $field ) {
+				if ( isset( $data['buyer'][ $field ] ) && is_scalar( $data['buyer'][ $field ] ) ) {
+					$buyer[ $field ] = sanitize_text_field( (string) $data['buyer'][ $field ] );
+				}
+			}
+			if ( isset( $data['buyer']['email'] ) && is_string( $data['buyer']['email'] ) && is_email( $data['buyer']['email'] ) ) {
+				$buyer['email'] = sanitize_email( $data['buyer']['email'] );
+			}
+		}
+
+		$destination        = null;
+		$selected_option_id = null;
+		$method             = $data['fulfillment']['methods'][0] ?? null;
+		if ( is_array( $method ) ) {
+			$destinations = isset( $method['destinations'] ) && is_array( $method['destinations'] ) ? $method['destinations'] : [];
+			$chosen       = null;
+			foreach ( $destinations as $candidate ) {
+				if ( is_array( $candidate ) && ( empty( $method['selected_destination_id'] ) || ( $candidate['id'] ?? null ) === $method['selected_destination_id'] ) ) {
+					$chosen = $candidate;
+					break;
+				}
+			}
+			if ( is_array( $chosen ) ) {
+				$destination = self::sanitize_address( $chosen );
+				$destination = [ 'id' => isset( $chosen['id'] ) && is_string( $chosen['id'] ) ? sanitize_text_field( $chosen['id'] ) : self::DESTINATION_ID ] + $destination;
+			}
+			$group = $method['groups'][0] ?? null;
+			if ( is_array( $group ) && isset( $group['selected_option_id'] ) && is_string( $group['selected_option_id'] ) ) {
+				$selected_option_id = sanitize_text_field( $group['selected_option_id'] );
+			}
+		}
+
+		$codes = [];
+		if ( isset( $data['discounts']['codes'] ) && is_array( $data['discounts']['codes'] ) ) {
+			foreach ( $data['discounts']['codes'] as $code ) {
+				if ( is_string( $code ) && '' !== trim( $code ) ) {
+					$codes[] = sanitize_text_field( $code );
+				}
+			}
+		}
+
+		$context = [];
+		if ( isset( $data['context'] ) && is_array( $data['context'] ) ) {
+			foreach ( [ 'language', 'address_country' ] as $field ) {
+				if ( isset( $data['context'][ $field ] ) && is_string( $data['context'][ $field ] ) ) {
+					$context[ $field ] = sanitize_text_field( $data['context'][ $field ] );
+				}
+			}
+		}
+
+		return [
+			'buyer'                       => $buyer,
+			'context'                     => $context,
+			'destination'                 => $destination,
+			'selected_fulfillment_option' => $selected_option_id ?? ( $current['selected_fulfillment_option'] ?? null ),
+			'discount_codes'              => array_values( array_unique( $codes ) ),
+		];
+	}
+
+	/**
+	 * Keep only known postal address fields, sanitized.
+	 *
+	 * @param array $address Address from the platform.
+	 * @return array
+	 */
+	public static function sanitize_address( array $address ): array {
+		$clean = [];
+		foreach ( self::ADDRESS_FIELDS as $field ) {
+			if ( isset( $address[ $field ] ) && is_scalar( $address[ $field ] ) && '' !== (string) $address[ $field ] ) {
+				$clean[ $field ] = sanitize_text_field( (string) $address[ $field ] );
+			}
+		}
+		if ( isset( $clean['address_country'] ) ) {
+			$clean['address_country'] = strtoupper( $clean['address_country'] );
+		}
+		return $clean;
 	}
 
 	/**
@@ -273,8 +374,8 @@ class SessionManager {
 	/**
 	 * Mark session completed and record order ID.
 	 *
-	 * @param string $session_id
-	 * @param int    $order_id
+	 * @param string $session_id Session id.
+	 * @param int    $order_id   WooCommerce order id.
 	 * @return bool
 	 */
 	public function mark_completed( string $session_id, int $order_id ): bool {
@@ -287,16 +388,14 @@ class SessionManager {
 
 		$session['status']   = self::STATUS_COMPLETED;
 		$session['order_id'] = $order_id;
-		$now = current_time( 'mysql' );
 
-		$table_name = $wpdb->prefix . 'cucp_sessions';
 		$updated = $wpdb->update(
-			$table_name,
+			$wpdb->prefix . 'cucp_sessions',
 			[
 				'status'      => self::STATUS_COMPLETED,
 				'wc_order_id' => $order_id,
 				'payload'     => wp_json_encode( $session ),
-				'updated_at'  => $now,
+				'updated_at'  => current_time( 'mysql', true ),
 			],
 			[ 'session_id' => $session_id ],
 			[ '%s', '%d', '%s', '%s' ],
@@ -307,9 +406,9 @@ class SessionManager {
 	}
 
 	/**
-	 * Cancel checkout session and release any reserved stock.
+	 * Cancel a checkout session.
 	 *
-	 * @param string $session_id
+	 * @param string $session_id Session id.
 	 * @return array|\WP_Error
 	 */
 	public function cancel_session( string $session_id ) {
@@ -321,41 +420,25 @@ class SessionManager {
 		}
 
 		if ( in_array( $session['status'], [ self::STATUS_COMPLETED, self::STATUS_COMPLETE_IN_PROGRESS ], true ) ) {
-			return new \WP_Error( 'cucp_cannot_cancel', __( 'Completed sessions cannot be canceled.', 'coalition-google-ucp' ), [ 'status' => 400 ] );
+			return new \WP_Error( 'cucp_cannot_cancel', __( 'Completed sessions cannot be canceled.', 'coalition-google-ucp' ), [ 'status' => 409 ] );
 		}
 
-		// Release any stock if an order or stock hold was attached.
-		$order_id = ! empty( $session['order_id'] ) ? absint( $session['order_id'] ) : null;
-		if ( $order_id ) {
-			$order = wc_get_order( $order_id );
-			if ( $order ) {
-				if ( function_exists( 'wc_release_stock_for_order' ) ) {
-					wc_release_stock_for_order( $order );
-				}
-				$order->update_status( 'cancelled', __( 'Session cancelled via Google UCP.', 'coalition-google-ucp' ) );
-			}
-		}
-
-		// Trigger stock release and cancellation action.
 		do_action( 'cucp_session_cancelled', $session_id, $session );
 
 		$session['status'] = self::STATUS_CANCELED;
-		$now = current_time( 'mysql' );
-
-		$table_name = $wpdb->prefix . 'cucp_sessions';
 		$wpdb->update(
-			$table_name,
+			$wpdb->prefix . 'cucp_sessions',
 			[
 				'status'     => self::STATUS_CANCELED,
 				'payload'    => wp_json_encode( $session ),
-				'updated_at' => $now,
+				'updated_at' => current_time( 'mysql', true ),
 			],
 			[ 'session_id' => $session_id ],
 			[ '%s', '%s', '%s' ],
 			[ '%s' ]
 		);
 
-		$this->logger->info( 'Checkout session canceled and stock released', [ 'session_id' => $session_id ] );
+		$this->logger->info( 'Checkout session canceled', [ 'session_id' => $session_id ] );
 		return $session;
 	}
 
@@ -370,22 +453,28 @@ class SessionManager {
 	 *   valid item would remain after removing the bad ones, otherwise unrecoverable.
 	 * https://developers.google.com/merchant/ucp/guides/overview/error-codes
 	 *
-	 * @param array $line_items Line items from the request.
+	 * Request shape (UCP 2026-04-08): { "id"?: string, "item": { "id": string }, "quantity": int }.
+	 * The line item id is business-assigned: an id sent back by the platform is kept when it
+	 * belongs to this session, otherwise a new one is assigned.
+	 *
+	 * @param array $line_items   Line items from the request.
+	 * @param array $existing_ids Line item ids already assigned in this session.
 	 * @return array|\WP_Error Resolved items, or a WP_Error carrying UCP messages (see UcpMessages).
 	 */
-	private function resolve_line_items( array $line_items ): array|\WP_Error {
+	private function resolve_line_items( array $line_items, array $existing_ids = [] ): array|\WP_Error {
 		$settings = get_option( 'cucp_settings', [] );
 		$mapping_mode = $settings['product_id_mapping'] ?? 'id';
 		$custom_meta_key = $settings['custom_meta_field'] ?? '';
 
 		$resolved = [];
 		$problems = [];
+		$used_ids = [];
 		$position = -1;
 
 		foreach ( $line_items as $item ) {
 			++$position;
 			$item   = is_array( $item ) ? $item : [];
-			$raw_id = $item['item_id'] ?? $item['id'] ?? '';
+			$raw_id = isset( $item['item']['id'] ) && is_scalar( $item['item']['id'] ) ? (string) $item['item']['id'] : '';
 			$qty    = max( 1, (int) ( $item['quantity'] ?? 1 ) );
 
 			$product = null;
@@ -427,19 +516,21 @@ class SessionManager {
 				continue;
 			}
 
-			$unit_price = (float) wc_get_price_to_display( $product );
-			$total_price = $unit_price * $qty;
+			$line_id = isset( $item['id'] ) && is_string( $item['id'] ) && in_array( $item['id'], $existing_ids, true ) && ! in_array( $item['id'], $used_ids, true )
+				? $item['id']
+				: 'li_' . strtolower( wp_generate_password( 10, false ) );
+			$used_ids[] = $line_id;
 
 			$resolved[] = [
-				'item_id'    => (string) $raw_id,
+				'id'         => $line_id,
+				'item_id'    => $raw_id,
 				'product_id' => $product->get_id(),
-				'title'      => $product->get_name(),
+				'title'      => wp_strip_all_tags( $product->get_name() ),
 				'quantity'   => $qty,
-				'unit_price' => round( $unit_price, 2 ),
-				'total_price'=> round( $total_price, 2 ),
+				'unit_price' => Money::to_minor( (float) wc_get_price_to_display( $product ) ),
 				'is_virtual' => $product->is_virtual(),
 				'sku'        => $product->get_sku(),
-				'image_url'  => wp_get_attachment_image_url( $product->get_image_id(), 'medium' ) ?: '',
+				'image_url'  => (string) wp_get_attachment_image_url( (int) $product->get_image_id(), 'medium' ),
 			];
 		}
 
@@ -492,102 +583,115 @@ class SessionManager {
 	}
 
 	/**
-	 * Fast calculation of session totals, taxes, fulfillment options, and state machine transition.
+	 * Recalculate amounts, fulfillment options, discounts and status. Amounts in minor units.
 	 *
-	 * @param array $session
+	 * @param array $session Internal session.
 	 * @return array
 	 */
 	public function recalculate_session( array $session ): array {
-		$currency = get_woocommerce_currency();
-		$subtotal = 0.0;
+		$currency       = get_woocommerce_currency();
+		$subtotal       = 0;
 		$needs_shipping = false;
 
 		foreach ( $session['line_items'] as $item ) {
-			$subtotal += (float) $item['total_price'];
+			$subtotal += (int) $item['unit_price'] * (int) $item['quantity'];
 			if ( empty( $item['is_virtual'] ) ) {
 				$needs_shipping = true;
 			}
 		}
 
-		// Calculate coupon discounts.
-		$discount_total = 0.0;
-		if ( ! empty( $session['coupons'] ) && is_array( $session['coupons'] ) ) {
-			foreach ( $session['coupons'] as $code ) {
-				$coupon = new \WC_Coupon( $code );
-				if ( $coupon->is_valid() ) {
-					if ( 'percent' === $coupon->get_discount_type() ) {
-						$discount_total += ( $subtotal * ( $coupon->get_amount() / 100 ) );
-					} else {
-						$discount_total += (float) $coupon->get_amount();
+		// Discount codes.
+		$discount_total = 0;
+		$applied        = [];
+		$messages       = [];
+		foreach ( array_values( $session['discount_codes'] ?? [] ) as $index => $code ) {
+			$coupon = new \WC_Coupon( $code );
+			if ( ! $coupon->get_id() || ! $coupon->is_valid() ) {
+				$messages[] = [
+					'type'    => 'warning',
+					'code'    => 'discount_code_invalid',
+					'path'    => sprintf( '$.discounts.codes[%d]', $index ),
+					/* translators: %s: discount code. */
+					'content' => sprintf( __( "Code '%s' isn't valid.", 'coalition-google-ucp' ), $code ),
+				];
+				continue;
+			}
+			if ( 'percent' === $coupon->get_discount_type() ) {
+				$amount = (int) round( ( $subtotal - $discount_total ) * ( $coupon->get_amount() / 100 ) );
+			} else {
+				$amount = Money::to_minor( (float) $coupon->get_amount() );
+			}
+			$amount          = min( $amount, $subtotal - $discount_total );
+			$discount_total += $amount;
+			$applied[]       = [
+				'code'   => $code,
+				/* translators: %s: discount code. */
+				'title'  => sprintf( __( 'Discount (%s)', 'coalition-google-ucp' ), $code ),
+				'amount' => $amount,
+			];
+		}
+		$discounted_subtotal = max( 0, $subtotal - $discount_total );
+
+		// Fulfillment and tax.
+		$destination  = $session['destination'] ?? null;
+		$has_address  = is_array( $destination ) && ! empty( $destination['postal_code'] ) && ! empty( $destination['address_country'] );
+		$options      = [];
+		$selected     = $session['selected_fulfillment_option'] ?? null;
+		$shipping     = 0;
+		$tax          = 0;
+
+		if ( $has_address ) {
+			$legacy_address = [
+				'country'     => $destination['address_country'],
+				'state'       => $destination['address_region'] ?? '',
+				'postal_code' => $destination['postal_code'],
+			];
+			$rates          = $this->calculate_shipping_and_tax( $legacy_address, Money::from_minor( $discounted_subtotal ), $session['line_items'] );
+
+			if ( $needs_shipping ) {
+				foreach ( $rates['options'] as $option ) {
+					$options[] = [
+						'id'          => (string) $option['id'],
+						'title'       => (string) $option['title'],
+						'description' => (string) $option['description'],
+						'amount'      => Money::to_minor( (float) $option['price'] ),
+					];
+				}
+				$ids = array_column( $options, 'id' );
+				if ( ! in_array( $selected, $ids, true ) ) {
+					$selected = $ids[0] ?? null;
+				}
+				foreach ( $options as $option ) {
+					if ( $option['id'] === $selected ) {
+						$shipping = $option['amount'];
 					}
 				}
 			}
-		}
-		$discounted_subtotal = max( 0.0, $subtotal - $discount_total );
 
-		// Calculate Shipping & Tax based on address.
-		$shipping_address = $session['shipping_address'] ?? null;
-		$fulfillment_options = [];
-		$selected_fulfillment_id = $session['selected_fulfillment_option_id'] ?? null;
-		$shipping_total = 0.0;
-		$tax_total = 0.0;
-
-		$has_address = ! empty( $shipping_address['postal_code'] ) && ! empty( $shipping_address['country'] );
-
-		if ( $needs_shipping && $has_address ) {
-			$shipping_data = $this->calculate_shipping_and_tax(
-				$shipping_address,
-				$discounted_subtotal,
-				$session['line_items']
-			);
-
-			$fulfillment_options = $shipping_data['options'];
-			$tax_rate            = $shipping_data['tax_rate'];
-
-			// Pick selected or default to first shipping option.
-			if ( ! empty( $fulfillment_options ) ) {
-				if ( ! $selected_fulfillment_id || ! isset( $fulfillment_options[ $selected_fulfillment_id ] ) ) {
-					$first_key = array_key_first( $fulfillment_options );
-					$selected_fulfillment_id = $first_key;
-				}
-				$shipping_total = (float) $fulfillment_options[ $selected_fulfillment_id ]['price'];
-			}
-
-			// Estimated tax.
 			if ( wc_tax_enabled() ) {
-				$tax_total = round( ( $discounted_subtotal + $shipping_total ) * $tax_rate, 2 );
+				$tax = (int) round( ( $discounted_subtotal + $shipping ) * (float) $rates['tax_rate'] );
 			}
-		} elseif ( ! $needs_shipping && wc_tax_enabled() && $has_address ) {
-			$shipping_data = $this->calculate_shipping_and_tax( $shipping_address, $discounted_subtotal, $session['line_items'] );
-			$tax_total = round( $discounted_subtotal * $shipping_data['tax_rate'], 2 );
+		} elseif ( ! $needs_shipping ) {
+			$selected = null;
 		}
 
-		$grand_total = round( $discounted_subtotal + $shipping_total + $tax_total, 2 );
+		// Status: ready once everything needed to place the order is known.
+		$ready = ! empty( $session['buyer']['email'] )
+			&& ( ! $needs_shipping || ( $has_address && null !== $selected ) );
 
-		// Enforce State Machine.
-		$status = self::STATUS_INCOMPLETE;
-
-		if ( ( ! $needs_shipping || ( $has_address && ! empty( $selected_fulfillment_id ) ) ) ) {
-			$status = self::STATUS_READY_FOR_PAYMENT;
-
-			// If payment instrument is attached, advance to ready_for_complete.
-			if ( ! empty( $session['payment']['instruments'][0]['credential']['token'] ) ) {
-				$status = self::STATUS_READY_FOR_COMPLETE;
-			}
-		}
-
-		$session['status'] = $status;
-		$session['currency'] = $currency;
-		$session['selected_fulfillment_option_id'] = $selected_fulfillment_id;
-		$session['fulfillment_options'] = array_values( $fulfillment_options );
-
-		$session['totals'] = [
-			'currency'       => $currency,
-			'subtotal'       => round( $subtotal, 2 ),
-			'discount_total' => round( $discount_total, 2 ),
-			'shipping_total' => round( $shipping_total, 2 ),
-			'tax_total'      => round( $tax_total, 2 ),
-			'grand_total'    => round( $grand_total, 2 ),
+		$session['status']                      = $ready ? self::STATUS_READY_FOR_COMPLETE : self::STATUS_INCOMPLETE;
+		$session['currency']                    = $currency;
+		$session['needs_shipping']              = $needs_shipping;
+		$session['fulfillment_options']         = $options;
+		$session['selected_fulfillment_option'] = $needs_shipping ? $selected : null;
+		$session['discounts_applied']           = $applied;
+		$session['messages']                    = $messages;
+		$session['amounts']                     = [
+			'subtotal'    => $subtotal,
+			'discount'    => $discount_total,
+			'fulfillment' => $shipping,
+			'tax'         => $tax,
+			'total'       => $discounted_subtotal + $shipping + $tax,
 		];
 
 		return $session;

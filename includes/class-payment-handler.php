@@ -265,9 +265,8 @@ class PaymentHandler {
 	 * @return array|\WP_Error
 	 */
 	public function process_payment_and_create_order( array $session, array $complete_payload ) {
-		// Merge any payment data from /complete payload into session.
-		$payment_data = $complete_payload['payment'] ?? $session['payment'] ?? [];
-		$instruments  = $payment_data['instruments'] ?? [];
+		// Payment comes only from the /complete request; credentials are never stored in the session.
+		$instruments = $complete_payload['payment']['instruments'] ?? [];
 
 		if ( empty( $instruments ) || ! is_array( $instruments ) ) {
 			return new \WP_Error(
@@ -278,8 +277,18 @@ class PaymentHandler {
 		}
 
 		$primary_instrument = $instruments[0];
+		foreach ( $instruments as $instrument ) {
+			if ( is_array( $instrument ) && ! empty( $instrument['selected'] ) ) {
+				$primary_instrument = $instrument;
+				break;
+			}
+		}
+		$primary_instrument = is_array( $primary_instrument ) ? $primary_instrument : [];
 		$token              = $primary_instrument['credential']['token'] ?? '';
 		$handler_id         = $primary_instrument['handler_id'] ?? 'stripe';
+		$billing_address    = isset( $primary_instrument['billing_address'] ) && is_array( $primary_instrument['billing_address'] )
+			? SessionManager::sanitize_address( $primary_instrument['billing_address'] )
+			: [];
 
 		if ( empty( $token ) ) {
 			return new \WP_Error(
@@ -308,18 +317,18 @@ class PaymentHandler {
 		}
 
 		// 1. Create WooCommerce Order in 'pending' state.
-		$order = $this->create_wc_order_from_session( $session );
+		$order = $this->create_wc_order_from_session( $session, $billing_address );
 		if ( is_wp_error( $order ) ) {
 			return $order;
 		}
 
 		// 2. Execute Payment Charge.
-		$amount   = (float) $session['totals']['grand_total'];
-		$currency = $session['currency'];
+		$currency = (string) $session['currency'];
+		$amount   = Money::from_minor( (int) ( $session['amounts']['total'] ?? 0 ), $currency );
 
-		$charge_result = $adapter->charge( $token, $amount, $currency, $order, [
-			'billing_address' => $session['billing_address'] ?? [],
-			'buyer_email'     => $session['buyer_email'] ?? $order->get_billing_email(),
+		$charge_result = $adapter->charge( (string) $token, $amount, $currency, $order, [
+			'billing_address' => $billing_address,
+			'buyer_email'     => $order->get_billing_email(),
 		] );
 
 		// 3. Handle Payment Declines (Soft Decline per Section 4).
@@ -385,83 +394,67 @@ class PaymentHandler {
 	/**
 	 * Create WooCommerce Order from Session data (HPOS compatible).
 	 *
-	 * @param array $session
+	 * @param array $session         Internal session (amounts in minor units).
+	 * @param array $billing_address Billing address from the payment instrument (UCP postal fields).
 	 * @return \WC_Order|\WP_Error
 	 */
-	private function create_wc_order_from_session( array $session ) {
+	private function create_wc_order_from_session( array $session, array $billing_address ) {
 		try {
 			$order = wc_create_order();
 			if ( is_wp_error( $order ) ) {
 				return $order;
 			}
 
-			// Add Line items.
+			$currency = (string) $session['currency'];
+
 			foreach ( $session['line_items'] as $item ) {
 				$product = wc_get_product( $item['product_id'] );
 				if ( ! $product ) {
 					continue;
 				}
-				$order->add_product( $product, (int) $item['quantity'], [
-					'subtotal' => (float) $item['total_price'],
-					'total'    => (float) $item['total_price'],
-				] );
+				$line_total = Money::from_minor( (int) $item['unit_price'] * (int) $item['quantity'], $currency );
+				$order->add_product(
+					$product,
+					(int) $item['quantity'],
+					[
+						'subtotal' => $line_total,
+						'total'    => $line_total,
+					]
+				);
 			}
 
-			// Addresses.
-			$shipping_address = $session['shipping_address'] ?? [];
-			$billing_address  = $session['billing_address'] ?? $shipping_address;
+			$buyer       = $session['buyer'] ?? [];
+			$destination = $session['destination'] ?? [];
+			$billing     = ! empty( $billing_address ) ? $billing_address : $destination;
 
-			$formatted_shipping = [
-				'first_name' => sanitize_text_field( $shipping_address['first_name'] ?? $shipping_address['name'] ?? '' ),
-				'last_name'  => sanitize_text_field( $shipping_address['last_name'] ?? '' ),
-				'address_1'  => sanitize_text_field( $shipping_address['address_line_1'] ?? $shipping_address['street_address'] ?? '' ),
-				'address_2'  => sanitize_text_field( $shipping_address['address_line_2'] ?? '' ),
-				'city'       => sanitize_text_field( $shipping_address['locality'] ?? $shipping_address['city'] ?? '' ),
-				'state'      => sanitize_text_field( $shipping_address['region'] ?? $shipping_address['state'] ?? '' ),
-				'postcode'   => sanitize_text_field( $shipping_address['postal_code'] ?? '' ),
-				'country'    => sanitize_text_field( $shipping_address['country'] ?? 'US' ),
-			];
+			$order->set_address( self::to_wc_address( $destination, $buyer ), 'shipping' );
+			$order->set_address(
+				self::to_wc_address( $billing, $buyer ) + [
+					'email' => (string) ( $buyer['email'] ?? '' ),
+					'phone' => (string) ( $billing['phone_number'] ?? $buyer['phone_number'] ?? '' ),
+				],
+				'billing'
+			);
 
-			$formatted_billing = [
-				'first_name' => sanitize_text_field( $billing_address['first_name'] ?? $billing_address['name'] ?? '' ),
-				'last_name'  => sanitize_text_field( $billing_address['last_name'] ?? '' ),
-				'address_1'  => sanitize_text_field( $billing_address['address_line_1'] ?? $billing_address['street_address'] ?? '' ),
-				'address_2'  => sanitize_text_field( $billing_address['address_line_2'] ?? '' ),
-				'city'       => sanitize_text_field( $billing_address['locality'] ?? $billing_address['city'] ?? '' ),
-				'state'      => sanitize_text_field( $billing_address['region'] ?? $billing_address['state'] ?? '' ),
-				'postcode'   => sanitize_text_field( $billing_address['postal_code'] ?? '' ),
-				'country'    => sanitize_text_field( $billing_address['country'] ?? 'US' ),
-				'email'      => sanitize_email( $session['buyer_email'] ?? $billing_address['email'] ?? 'guest@ucp.google.com' ),
-				'phone'      => sanitize_text_field( $billing_address['phone'] ?? '' ),
-			];
-
-			$order->set_address( $formatted_shipping, 'shipping' );
-			$order->set_address( $formatted_billing, 'billing' );
-
-			// Add Shipping item.
-			$selected_option_id = $session['selected_fulfillment_option_id'] ?? '';
-			if ( ! empty( $selected_option_id ) && ! empty( $session['fulfillment_options'] ) ) {
-				foreach ( $session['fulfillment_options'] as $opt ) {
-					if ( $opt['id'] === $selected_option_id ) {
-						$shipping_item = new \WC_Order_Item_Shipping();
-						$shipping_item->set_method_title( $opt['title'] );
-						$shipping_item->set_method_id( 'cucp_shipping' );
-						$shipping_item->set_total( (float) $opt['price'] );
-						$order->add_item( $shipping_item );
-						break;
-					}
+			$selected_option_id = $session['selected_fulfillment_option'] ?? '';
+			foreach ( $session['fulfillment_options'] ?? [] as $opt ) {
+				if ( $opt['id'] === $selected_option_id ) {
+					$shipping_item = new \WC_Order_Item_Shipping();
+					$shipping_item->set_method_title( $opt['title'] );
+					$shipping_item->set_method_id( 'cucp_shipping' );
+					$shipping_item->set_total( (string) Money::from_minor( (int) $opt['amount'], $currency ) );
+					$order->add_item( $shipping_item );
+					break;
 				}
 			}
 
-			// Add coupons if applied.
-			if ( ! empty( $session['coupons'] ) && is_array( $session['coupons'] ) ) {
-				foreach ( $session['coupons'] as $coupon_code ) {
-					$order->apply_coupon( sanitize_text_field( $coupon_code ) );
+			foreach ( $session['discounts_applied'] ?? [] as $discount ) {
+				if ( ! empty( $discount['code'] ) ) {
+					$order->apply_coupon( sanitize_text_field( $discount['code'] ) );
 				}
 			}
 
-			// Set totals and save.
-			$order->set_currency( $session['currency'] );
+			$order->set_currency( $currency );
 			$order->calculate_totals();
 			$order->set_payment_method( 'cucp_google_pay' );
 			$order->set_payment_method_title( 'Google Pay (UCP)' );
@@ -471,7 +464,27 @@ class PaymentHandler {
 			return $order;
 		} catch ( \Exception $e ) {
 			$this->logger->error( 'Exception creating WC Order', [ 'error' => $e->getMessage() ] );
-			return new \WP_Error( 'cucp_order_creation_failed', $e->getMessage(), [ 'status' => 500 ] );
+			return new \WP_Error( 'cucp_order_creation_failed', __( 'The order could not be created.', 'coalition-google-ucp' ), [ 'status' => 500 ] );
 		}
+	}
+
+	/**
+	 * UCP postal address to WooCommerce address fields.
+	 *
+	 * @param array $address UCP postal address.
+	 * @param array $buyer   Buyer (fallback for names).
+	 * @return array
+	 */
+	private static function to_wc_address( array $address, array $buyer ): array {
+		return [
+			'first_name' => (string) ( $address['first_name'] ?? $buyer['first_name'] ?? '' ),
+			'last_name'  => (string) ( $address['last_name'] ?? $buyer['last_name'] ?? '' ),
+			'address_1'  => (string) ( $address['street_address'] ?? '' ),
+			'address_2'  => (string) ( $address['extended_address'] ?? '' ),
+			'city'       => (string) ( $address['address_locality'] ?? '' ),
+			'state'      => (string) ( $address['address_region'] ?? '' ),
+			'postcode'   => (string) ( $address['postal_code'] ?? '' ),
+			'country'    => (string) ( $address['address_country'] ?? '' ),
+		];
 	}
 }

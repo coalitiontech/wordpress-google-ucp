@@ -66,6 +66,25 @@ tests_add_filter(
 	static function (): void {
 		WC_Install::install();
 		\Coalition\GoogleUCP\Activator::create_tables();
+
+		// Test isolation: tables that are not InnoDB ignore the per-test transaction rollback, so
+		// rows (order items, shipping zones) leaked between tests and runs. Convert them and start
+		// empty. Only ever runs on the *_test database (see wp-tests-config.php).
+		global $wpdb;
+		if ( str_ends_with( DB_NAME, '_test' ) ) {
+			$tables = $wpdb->get_col(
+				$wpdb->prepare(
+					'SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = %s AND ENGINE <> %s AND TABLE_NAME LIKE %s',
+					DB_NAME,
+					'InnoDB',
+					$wpdb->esc_like( $wpdb->prefix ) . '%'
+				)
+			);
+			foreach ( $tables as $table ) {
+				$wpdb->query( "ALTER TABLE `{$table}` ENGINE=InnoDB" ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+				$wpdb->query( "DELETE FROM `{$table}`" ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+			}
+		}
 	}
 );
 

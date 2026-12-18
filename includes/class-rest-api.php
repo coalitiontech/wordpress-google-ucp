@@ -44,6 +44,7 @@ class RestApi {
 		$this->logger          = $logger;
 
 		add_action( 'rest_api_init', [ $this, 'register_routes' ] );
+		add_filter( 'rest_post_dispatch', [ $this, 'format_protocol_error' ], 10, 3 );
 	}
 
 	/**
@@ -72,12 +73,12 @@ class RestApi {
 			]
 		);
 
-		// 3. Update checkout session.
+		// 3. Update checkout session (PUT, full replacement).
 		register_rest_route(
 			self::REST_NAMESPACE,
 			'/checkout-sessions/(?P<id>[a-zA-Z0-9_\-]+)',
 			[
-				'methods'             => \WP_REST_Server::EDITABLE,
+				'methods'             => 'PUT',
 				'callback'            => [ $this, 'update_session' ],
 				'permission_callback' => [ $this->auth, 'validate_rest_request' ],
 			]
@@ -119,14 +120,53 @@ class RestApi {
 	}
 
 	/**
+	 * Protocol errors on UCP routes use the UCP body { code, content } instead of WordPress's
+	 * { code, message, data }. https://ucp.dev/2026-04-08/specification/checkout-rest/
+	 *
+	 * @param \WP_HTTP_Response $response Response.
+	 * @param \WP_REST_Server   $server   Server.
+	 * @param \WP_REST_Request  $request  Request.
+	 * @return \WP_HTTP_Response
+	 */
+	public function format_protocol_error( $response, $server, $request ) {
+		if ( $response->get_status() < 400 ) {
+			return $response;
+		}
+		if ( ! str_starts_with( (string) $request->get_route(), '/' . self::REST_NAMESPACE . '/' ) ) {
+			return $response;
+		}
+		$data = $response->get_data();
+		if ( is_array( $data ) && isset( $data['code'], $data['message'] ) ) {
+			$response->set_data(
+				[
+					'code'    => (string) $data['code'],
+					'content' => (string) $data['message'],
+				]
+			);
+		}
+		return $response;
+	}
+
+	/**
+	 * Request body as an array (JSON).
+	 *
+	 * @param \WP_REST_Request $request Request.
+	 * @return array|null Null when the body is not a JSON object.
+	 */
+	private function json_body( \WP_REST_Request $request ): ?array {
+		$body = $request->get_json_params();
+		return is_array( $body ) ? $body : null;
+	}
+
+	/**
 	 * POST /checkout-sessions handler.
 	 *
-	 * @param \WP_REST_Request $request
+	 * @param \WP_REST_Request $request Request.
 	 * @return \WP_REST_Response|\WP_Error
 	 */
 	public function create_session( \WP_REST_Request $request ) {
-		$body = $request->get_json_params();
-		if ( empty( $body ) || ! is_array( $body ) ) {
+		$body = $this->json_body( $request );
+		if ( empty( $body ) ) {
 			return new \WP_Error( 'cucp_invalid_json', __( 'Invalid or empty JSON body.', 'coalition-google-ucp' ), [ 'status' => 400 ] );
 		}
 
@@ -135,72 +175,70 @@ class RestApi {
 			return $this->error_response( $result );
 		}
 
-		$response_payload = $this->auth->attach_legal_links( $result );
-		return new \WP_REST_Response( $response_payload, 201 );
+		return new \WP_REST_Response( Checkout::to_response( $result ), 201 );
 	}
 
 	/**
 	 * GET /checkout-sessions/{id} handler.
 	 *
-	 * @param \WP_REST_Request $request
+	 * @param \WP_REST_Request $request Request.
 	 * @return \WP_REST_Response|\WP_Error
 	 */
 	public function get_session( \WP_REST_Request $request ) {
-		$session_id = sanitize_text_field( $request->get_param( 'id' ) );
-		$session = $this->session_manager->get_session( $session_id );
-
+		$session = $this->session_manager->get_session( sanitize_text_field( $request->get_param( 'id' ) ) );
 		if ( is_wp_error( $session ) ) {
 			return $session;
 		}
 
-		$response_payload = $this->auth->attach_legal_links( $session );
-		return new \WP_REST_Response( $response_payload, 200 );
+		return new \WP_REST_Response( Checkout::to_response( $session ), 200 );
 	}
 
 	/**
-	 * PUT /checkout-sessions/{id} handler.
+	 * PUT /checkout-sessions/{id} handler (full replacement).
 	 *
-	 * @param \WP_REST_Request $request
+	 * @param \WP_REST_Request $request Request.
 	 * @return \WP_REST_Response|\WP_Error
 	 */
 	public function update_session( \WP_REST_Request $request ) {
-		$session_id = sanitize_text_field( $request->get_param( 'id' ) );
-		$body = $request->get_json_params();
-
-		if ( empty( $body ) || ! is_array( $body ) ) {
+		$body = $this->json_body( $request );
+		if ( empty( $body ) ) {
 			return new \WP_Error( 'cucp_invalid_json', __( 'Invalid or empty JSON body.', 'coalition-google-ucp' ), [ 'status' => 400 ] );
 		}
 
-		$updated = $this->session_manager->update_session( $session_id, $body );
+		$updated = $this->session_manager->update_session( sanitize_text_field( $request->get_param( 'id' ) ), $body );
 		if ( is_wp_error( $updated ) ) {
 			return $this->error_response( $updated );
 		}
 
-		$response_payload = $this->auth->attach_legal_links( $updated );
-		return new \WP_REST_Response( $response_payload, 200 );
+		return new \WP_REST_Response( Checkout::to_response( $updated ), 200 );
 	}
 
 	/**
 	 * POST /checkout-sessions/{id}/complete handler.
 	 *
-	 * @param \WP_REST_Request $request
+	 * @param \WP_REST_Request $request Request.
 	 * @return \WP_REST_Response|\WP_Error
 	 * @throws \Throwable Re-thrown after logging; the session claim is kept.
 	 */
 	public function complete_session( \WP_REST_Request $request ) {
 		$session_id = sanitize_text_field( $request->get_param( 'id' ) );
-		$body = $request->get_json_params() ?: [];
+		$body       = $this->json_body( $request ) ?? [];
 
 		$session = $this->session_manager->get_session( $session_id );
 		if ( is_wp_error( $session ) ) {
 			return $session;
 		}
 
+		// Already completed: return the completed checkout again (safe retry, no second charge).
 		if ( SessionManager::STATUS_COMPLETED === $session['status'] ) {
-			return new \WP_Error( 'cucp_already_completed', __( 'This session has already been completed.', 'coalition-google-ucp' ), [ 'status' => 400 ] );
+			return new \WP_REST_Response( Checkout::to_response( $session ), 200 );
 		}
 		if ( SessionManager::STATUS_CANCELED === $session['status'] ) {
-			return new \WP_Error( 'cucp_session_closed', __( 'This session has been canceled.', 'coalition-google-ucp' ), [ 'status' => 400 ] );
+			return new \WP_Error( 'cucp_session_closed', __( 'This session has been canceled or has expired.', 'coalition-google-ucp' ), [ 'status' => 409 ] );
+		}
+		// Not ready (e.g. missing address or buyer email): return the checkout as it is.
+		if ( SessionManager::STATUS_READY_FOR_COMPLETE !== $session['status'] && SessionManager::STATUS_COMPLETE_IN_PROGRESS !== $session['status'] ) {
+			return new \WP_REST_Response( Checkout::to_response( $session ), 200 );
 		}
 
 		// Atomic claim: only one request may run payment + order creation for a session.
@@ -211,7 +249,6 @@ class RestApi {
 			return new \WP_Error( 'cucp_complete_in_progress', __( 'This session is already being completed.', 'coalition-google-ucp' ), [ 'status' => 409 ] );
 		}
 
-		// Delegate payment processing and order creation to PaymentHandler.
 		try {
 			$completion_result = $this->payment_handler->process_payment_and_create_order( $session, $body );
 		} catch ( \Throwable $e ) {
@@ -231,38 +268,27 @@ class RestApi {
 			return new \WP_REST_Response( $completion_result['payload'], 200 );
 		}
 
-		// Mark session completed in DB.
-		$order_id = $completion_result['order_id'];
-		$this->session_manager->mark_completed( $session_id, $order_id );
+		$this->session_manager->mark_completed( $session_id, (int) $completion_result['order_id'] );
 
-		$response_payload = [
-			'status'     => SessionManager::STATUS_COMPLETED,
-			'session_id' => $session_id,
-			'order_id'   => (string) $order_id,
-			'order_number'=> (string) $completion_result['order_number'],
-			'order_url'  => $completion_result['order_url'],
-			'totals'     => $session['totals'],
-		];
-
-		$response_payload = $this->auth->attach_legal_links( $response_payload );
-		return new \WP_REST_Response( $response_payload, 200 );
+		$completed = $this->session_manager->get_session( $session_id );
+		if ( is_wp_error( $completed ) ) {
+			return $completed;
+		}
+		return new \WP_REST_Response( Checkout::to_response( $completed ), 200 );
 	}
 
 	/**
 	 * POST /checkout-sessions/{id}/cancel handler.
 	 *
-	 * @param \WP_REST_Request $request
+	 * @param \WP_REST_Request $request Request.
 	 * @return \WP_REST_Response|\WP_Error
 	 */
 	public function cancel_session( \WP_REST_Request $request ) {
-		$session_id = sanitize_text_field( $request->get_param( 'id' ) );
-		$cancelled = $this->session_manager->cancel_session( $session_id );
-
+		$cancelled = $this->session_manager->cancel_session( sanitize_text_field( $request->get_param( 'id' ) ) );
 		if ( is_wp_error( $cancelled ) ) {
 			return $cancelled;
 		}
 
-		$response_payload = $this->auth->attach_legal_links( $cancelled );
-		return new \WP_REST_Response( $response_payload, 200 );
+		return new \WP_REST_Response( Checkout::to_response( $cancelled ), 200 );
 	}
 }

@@ -10,36 +10,39 @@ use Coalition\GoogleUCP\SessionManager;
 
 class Test_Session_Manager extends Cucp_Test_Case {
 
-	public function test_state_machine_incomplete_to_ready_for_payment_to_ready_for_complete(): void {
+	public function test_state_machine_incomplete_until_address_and_email_then_ready_for_complete(): void {
 		$manager = new SessionManager( new Cucp_Recording_Logger() );
 
 		$session = [
-			'line_items'       => [
+			'id'         => 'sess-test',
+			'line_items' => [
 				[
-					'item_id'     => '101',
-					'product_id'  => 101,
-					'title'       => 'T-Shirt',
-					'quantity'    => 2,
-					'total_price' => 50.00,
-					'is_virtual'  => false,
+					'id'         => 'li_1',
+					'item_id'    => '101',
+					'product_id' => 101,
+					'title'      => 'T-Shirt',
+					'quantity'   => 2,
+					'unit_price' => 2500,
+					'is_virtual' => false,
 				],
 			],
-			'shipping_address' => null,
 		];
 
 		$step1 = $manager->recalculate_session( $session );
 		$this->assertSame( SessionManager::STATUS_INCOMPLETE, $step1['status'] );
+		$this->assertSame( 5000, $step1['amounts']['subtotal'] );
 
-		$step1['shipping_address'] = [
-			'postal_code' => '90210',
-			'country'     => 'US',
-			'state'       => 'CA',
+		$step1['destination'] = [
+			'id'              => 'dest_1',
+			'postal_code'     => '90210',
+			'address_country' => 'US',
+			'address_region'  => 'CA',
 		];
-		$step2                     = $manager->recalculate_session( $step1 );
-		$this->assertSame( SessionManager::STATUS_READY_FOR_PAYMENT, $step2['status'] );
+		$step2                = $manager->recalculate_session( $step1 );
+		$this->assertSame( SessionManager::STATUS_INCOMPLETE, $step2['status'], 'Buyer email still missing.' );
 
-		$step2['payment'] = [ 'instruments' => [ [ 'credential' => [ 'token' => 'tok_test_sample_token' ] ] ] ];
-		$step3            = $manager->recalculate_session( $step2 );
+		$step2['buyer'] = [ 'email' => 'buyer@example.org' ];
+		$step3          = $manager->recalculate_session( $step2 );
 		$this->assertSame( SessionManager::STATUS_READY_FOR_COMPLETE, $step3['status'] );
 	}
 
@@ -50,17 +53,18 @@ class Test_Session_Manager extends Cucp_Test_Case {
 			[
 				'line_items' => [
 					[
-						'item_id'  => (string) $product->get_id(),
+						'item'     => [ 'id' => (string) $product->get_id() ],
 						'quantity' => 2,
 					],
 				],
+				'buyer'      => [ 'email' => 'buyer@example.org' ],
 			]
 		);
 
 		$this->assertIsArray( $session );
 		$this->assertNotEmpty( $session['id'] );
-		$this->assertSame( SessionManager::STATUS_READY_FOR_PAYMENT, $session['status'] );
-		$this->assertSame( 50.0, $session['totals']['grand_total'] );
+		$this->assertSame( SessionManager::STATUS_READY_FOR_COMPLETE, $session['status'] );
+		$this->assertSame( 5000, $session['amounts']['total'] );
 
 		$stored = Plugin::instance()->session_manager->get_session( $session['id'] );
 		$this->assertSame( $session['id'], $stored['id'] );
@@ -70,7 +74,7 @@ class Test_Session_Manager extends Cucp_Test_Case {
 	 * B19 (fixed): an unknown item used to be a fatal TypeError; now it is a UCP business error.
 	 */
 	public function test_unknown_product_is_rejected(): void {
-		$result = Plugin::instance()->session_manager->create_session( [ 'line_items' => [ [ 'item_id' => '99999999', 'quantity' => 1 ] ] ] );
+		$result = Plugin::instance()->session_manager->create_session( [ 'line_items' => [ [ 'item' => [ 'id' => '99999999' ], 'quantity' => 1 ] ] ] );
 
 		$this->assertInstanceOf( WP_Error::class, $result );
 		$this->assertSame( \Coalition\GoogleUCP\UcpMessages::WP_ERROR_CODE, $result->get_error_code() );
