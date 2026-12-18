@@ -90,7 +90,7 @@ final class Retention {
 		$days   = null === $days ? self::days() : max( self::MIN_DAYS, $days );
 		$cutoff = gmdate( 'Y-m-d H:i:s', time() - $days * DAY_IN_SECONDS );
 
-		$logs = (int) $wpdb->query( $wpdb->prepare( "DELETE FROM {$wpdb->prefix}cucp_webhook_logs WHERE updated_at < %s", $cutoff ) ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.DirectDatabaseQuery
+		$logs = (int) $wpdb->query( $wpdb->prepare( "DELETE FROM {$wpdb->prefix}cucp_webhook_logs WHERE updated_at < %s AND state <> %s", $cutoff, OrderWebhooks::STATE_PENDING ) ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.DirectDatabaseQuery
 		$sess = (int) $wpdb->query( $wpdb->prepare( "DELETE FROM {$wpdb->prefix}cucp_sessions WHERE expires_at < %s AND status <> %s", $cutoff, SessionManager::STATUS_COMPLETE_IN_PROGRESS ) ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.DirectDatabaseQuery
 
 		// Idempotency keys follow their own, shorter retention (Idempotency::retention_hours()).

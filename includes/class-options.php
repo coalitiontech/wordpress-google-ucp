@@ -66,7 +66,7 @@ final class Options {
 		],
 		'cucp_webhooks' => [
 			'webhook_url'          => '',
-			'webhook_max_attempts' => 5,
+			'webhook_retry_hours'  => 24,
 			'webhook_events'       => [ 'cancellation', 'refund', 'return', 'dispute' ],
 		],
 		'cucp_feed'     => [

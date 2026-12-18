@@ -14,7 +14,7 @@ class Activator {
 	/**
 	 * Database schema version (1.1.0: Idempotency-Key table).
 	 */
-	public const DB_VERSION = '1.1.0';
+	public const DB_VERSION = '1.1.1';
 
 	/**
 	 * Run plugin activation routines.
@@ -41,6 +41,7 @@ class Activator {
 
 		require_once ABSPATH . 'wp-admin/includes/upgrade.php';
 
+		$previous        = (string) get_option( 'cucp_db_version', '0' );
 		$charset_collate = $wpdb->get_charset_collate();
 
 		// 1. Sessions table.
@@ -74,13 +75,16 @@ class Activator {
 			request_payload longtext DEFAULT NULL,
 			response_body longtext DEFAULT NULL,
 			error_message text DEFAULT NULL,
+			state varchar(20) NOT NULL DEFAULT 'pending',
+			next_attempt_at datetime DEFAULT NULL,
 			created_at datetime NOT NULL,
 			updated_at datetime NOT NULL,
 			PRIMARY KEY (id),
 			KEY event_id (event_id),
 			KEY idempotency_key (idempotency_key),
 			KEY wc_order_id (wc_order_id),
-			KEY event_type (event_type)
+			KEY event_type (event_type),
+			KEY state (state, next_attempt_at)
 		) {$charset_collate};";
 
 		// 3. Idempotency-Key results (since 1.1.0). lookup = sha256(method, route, key).
@@ -100,6 +104,15 @@ class Activator {
 		dbDelta( $sql_sessions );
 		dbDelta( $sql_logs );
 		dbDelta( $sql_idem );
+
+		// 1.1.1: delivery state per webhook event. Older rows: 2xx delivered; rows that were tried
+		// and gave up are failed; never-tried rows stay pending and are picked up by the sweep.
+		if ( '0' !== $previous && version_compare( $previous, '1.1.1', '<' ) ) {
+			// phpcs:disable WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.DirectDatabaseQuery
+			$wpdb->query( "UPDATE {$table_logs} SET state = 'delivered' WHERE http_status BETWEEN 200 AND 299" );
+			$wpdb->query( "UPDATE {$table_logs} SET state = 'failed' WHERE state = 'pending' AND attempts > 0" );
+			// phpcs:enable WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.DirectDatabaseQuery
+		}
 
 		update_option( 'cucp_db_version', self::DB_VERSION );
 	}

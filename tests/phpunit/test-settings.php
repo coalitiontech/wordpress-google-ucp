@@ -73,7 +73,7 @@ class Test_Settings extends Cucp_Test_Case {
 			'excluded_categories' => [ 5 ],
 			'privacy_policy_url'  => 'https://shop.example/privacy',
 			'sandbox_mode'        => 'no',
-			'webhook_max_attempts' => 7,
+			'webhook_retry_hours' => 7,
 			'feed_enabled'        => 'yes',
 			'debug_logging'       => 'no',
 			'unknown_key'         => 'dropped',
@@ -87,7 +87,7 @@ class Test_Settings extends Cucp_Test_Case {
 		$this->assertSame( '{sku}', ProductIds::format(), 'Legacy "sku" mapping keeps SKU ids.' );
 		$this->assertSame( [ 5 ], Options::get( 'excluded_categories' ) );
 		$this->assertSame( 'https://shop.example/privacy', get_option( 'cucp_checkout' )['privacy_policy_url'] );
-		$this->assertSame( 7, get_option( 'cucp_webhooks' )['webhook_max_attempts'] );
+		$this->assertSame( 7, get_option( 'cucp_webhooks' )['webhook_retry_hours'] );
 		$this->assertSame( 'yes', get_option( 'cucp_feed' )['feed_enabled'] );
 		$this->assertSame( 'no', get_option( 'cucp_logs' )['debug_logging'] );
 		$this->assertArrayNotHasKey( 'unknown_key', Options::all() );
@@ -100,7 +100,7 @@ class Test_Settings extends Cucp_Test_Case {
 	}
 
 	public function test_saving_one_tab_never_touches_another(): void {
-		$this->set_settings( [ 'partner_id' => 'P1', 'privacy_policy_url' => 'https://example.org/p', 'webhook_max_attempts' => 3, 'feed_enabled' => 'yes' ] );
+		$this->set_settings( [ 'partner_id' => 'P1', 'privacy_policy_url' => 'https://example.org/p', 'webhook_retry_hours' => 3, 'feed_enabled' => 'yes' ] );
 		$before = [];
 		foreach ( array_keys( Options::GROUPS ) as $group ) {
 			$before[ $group ] = get_option( $group );
@@ -135,9 +135,9 @@ class Test_Settings extends Cucp_Test_Case {
 	}
 
 	public function test_webhook_url_keeps_the_partner_placeholder_and_requires_https(): void {
-		$this->save_tab( 'cucp_webhooks', [ 'webhook_url' => 'https://example.test/hook/{partner_id}/events', 'webhook_max_attempts' => '99' ] );
+		$this->save_tab( 'cucp_webhooks', [ 'webhook_url' => 'https://example.test/hook/{partner_id}/events', 'webhook_retry_hours' => '99' ] );
 		$this->assertSame( 'https://example.test/hook/{partner_id}/events', Options::get( 'webhook_url' ) );
-		$this->assertSame( 10, Options::get( 'webhook_max_attempts' ) );
+		$this->assertSame( 72, Options::get( 'webhook_retry_hours' ) );
 
 		$this->save_tab( 'cucp_webhooks', [ 'webhook_url' => 'http://insecure.test/hook' ] );
 		$this->assertSame( '', Options::get( 'webhook_url' ) );

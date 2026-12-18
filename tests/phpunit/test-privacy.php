@@ -234,6 +234,7 @@ class Test_Privacy extends Cucp_Test_Case {
 					'event_id'        => $event,
 					'idempotency_key' => 'cucp-' . $event,
 					'event_type'      => 'order_created',
+					'state'           => 'delivered',
 					'created_at'      => $when,
 					'updated_at'      => $when,
 				]

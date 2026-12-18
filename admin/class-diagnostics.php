@@ -49,10 +49,8 @@ class Diagnostics {
 		if ( isset( $_GET['cucp_retry_event'] ) ) {
 			$event_id = sanitize_text_field( wp_unslash( $_GET['cucp_retry_event'] ) );
 			check_admin_referer( 'cucp_retry_' . $event_id );
-			global $wpdb;
-			$attempts = (int) $wpdb->get_var( $wpdb->prepare( "SELECT attempts FROM {$wpdb->prefix}cucp_webhook_logs WHERE event_id = %s ORDER BY id DESC LIMIT 1", $event_id ) ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
-			if ( function_exists( 'as_schedule_single_action' ) ) {
-				as_schedule_single_action( time(), OrderWebhooks::ACTION_HOOK, [ 'event_id' => $event_id, 'attempt' => $attempts + 1 ], 'cucp' );
+			$webhooks = \Coalition\GoogleUCP\Plugin::instance()->order_webhooks;
+			if ( null !== $webhooks && $webhooks->retry_now( $event_id ) ) {
 				/* translators: %s: event id. */
 				add_settings_error( 'cucp_messages', 'cucp_retried', sprintf( __( 'Webhook event %s queued for sending.', 'coalition-google-ucp' ), esc_html( $event_id ) ), 'updated' );
 			}
@@ -232,7 +230,16 @@ class Diagnostics {
 		$checks[]      = [
 			'label'   => __( 'Order webhooks', 'coalition-google-ucp' ),
 			'status'  => $webhook_ready ? 'ok' : ( $is_production ? 'fail' : 'warning' ),
-			'message' => $webhook_ready ? __( 'Endpoint and Google API key configured; events are signed with the ES256 key.', 'coalition-google-ucp' ) : __( 'Set the Merchant Center account ID (General tab) and the Google webhook API key (Webhooks tab). Until then events are logged but not sent.', 'coalition-google-ucp' ),
+			'message' => $webhook_ready ? __( 'Endpoint and Google API key configured; events are signed with the ES256 key.', 'coalition-google-ucp' ) : __( 'Set the Merchant Center account ID (General tab) and the Google webhook API key (Webhooks tab). Until then events are kept and retried, not sent.', 'coalition-google-ucp' ),
+		];
+		$problems = OrderWebhooks::delivery_problems();
+		$checks[] = [
+			'label'   => __( 'Order webhook delivery', 'coalition-google-ucp' ),
+			'status'  => $problems['failed'] > 0 ? 'fail' : ( $problems['retrying'] > 0 ? 'warning' : 'ok' ),
+			'message' => 0 === $problems['failed'] + $problems['retrying']
+				? __( 'No failing events.', 'coalition-google-ucp' )
+				/* translators: 1: failed events, 2: days, 3: events being retried. */
+				: sprintf( __( '%1$d event(s) failed in the last %2$d days and %3$d are being retried. See Logs & debugging; "Retry now" sends a failed event again.', 'coalition-google-ucp' ), $problems['failed'], OrderWebhooks::ALERT_DAYS, $problems['retrying'] ),
 		];
 		$feed_settings = \Coalition\GoogleUCP\SupplementaryFeed::settings();
 		$feed_state    = \Coalition\GoogleUCP\SupplementaryFeed::state();
@@ -472,7 +479,10 @@ class Diagnostics {
 								<?php if ( $is_success ) : ?>
 									<span style="color: #46b450; font-weight: bold;"><?php echo esc_html( $log['http_status'] ); ?></span>
 								<?php else : ?>
-									<span style="color: #dc3232; font-weight: bold;"><?php echo esc_html( (string) ( $log['http_status'] ?: ( $log['attempts'] ? 'FAILED' : 'QUEUED' ) ) ); ?></span>
+									<span style="color: #dc3232; font-weight: bold;"><?php echo esc_html( strtoupper( (string) ( $log['state'] ?? '' ) ) . ( (int) $log['http_status'] ? ' ' . $log['http_status'] : '' ) ); ?></span>
+									<?php if ( OrderWebhooks::STATE_PENDING === ( $log['state'] ?? '' ) && ! empty( $log['next_attempt_at'] ) ) : ?>
+										<br /><small><?php /* translators: %s: UTC time. */ echo esc_html( sprintf( __( 'Next attempt %s', 'coalition-google-ucp' ), $log['next_attempt_at'] ) ); ?></small>
+									<?php endif; ?>
 									<?php if ( ! empty( $log['error_message'] ) ) : ?>
 										<br /><small><?php echo esc_html( (string) $log['error_message'] ); ?></small>
 									<?php endif; ?>

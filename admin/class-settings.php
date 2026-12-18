@@ -291,12 +291,12 @@ class Settings {
 					'help'        => __( 'Leave empty for Google\'s endpoint. {partner_id} is replaced with the Merchant Center account ID (General tab). HTTPS only.', 'coalition-google-ucp' ),
 					'ref'         => $docs . 'implementation/2026-04-08/order-lifecycle',
 				],
-				'webhook_max_attempts' => [
-					'label' => __( 'Delivery attempts', 'coalition-google-ucp' ),
+				'webhook_retry_hours'  => [
+					'label' => __( 'Retry for (hours)', 'coalition-google-ucp' ),
 					'type'  => 'number',
 					'min'   => 1,
-					'max'   => 10,
-					'help'  => __( 'Timeouts, 429 and 5xx are retried with exponential backoff (30 s, 60 s, 120 s, ...). Other 4xx are not retried. Default 5.', 'coalition-google-ucp' ),
+					'max'   => 72,
+					'help'  => __( 'Undelivered events are kept and retried until this long after they were queued: timeouts, 408, 429 and 5xx, and also while the partner ID or API key is missing. The delay doubles from 30 s up to one hour. Other 4xx are not retried. Events of one order are sent in order. Failures are shown on the Overview tab. Default 24.', 'coalition-google-ucp' ),
 				],
 				'webhook_events'       => [
 					'label' => __( 'Events', 'coalition-google-ucp' ),
@@ -890,6 +890,21 @@ class Settings {
 		<p>
 			<a href="<?php echo esc_url( home_url( '/.well-known/ucp' ) ); ?>" target="_blank" rel="noopener noreferrer" class="button"><?php esc_html_e( 'Open /.well-known/ucp', 'coalition-google-ucp' ); ?></a>
 		</p>
+		<?php
+		$problems = OrderWebhooks::delivery_problems();
+		if ( $problems['failed'] > 0 || $problems['retrying'] > 0 ) :
+			?>
+			<div class="notice <?php echo $problems['failed'] > 0 ? 'notice-error' : 'notice-warning'; ?> inline">
+				<p>
+					<strong><?php esc_html_e( 'Order webhooks to Google are failing.', 'coalition-google-ucp' ); ?></strong>
+					<?php
+					/* translators: 1: failed events, 2: days, 3: events being retried. */
+					echo esc_html( sprintf( __( '%1$d event(s) failed in the last %2$d days; %3$d are being retried.', 'coalition-google-ucp' ), $problems['failed'], OrderWebhooks::ALERT_DAYS, $problems['retrying'] ) );
+					?>
+					<a href="<?php echo esc_url( self::tab_url( 'logs' ) ); ?>"><?php esc_html_e( 'View webhook logs', 'coalition-google-ucp' ); ?></a>
+				</p>
+			</div>
+		<?php endif; ?>
 		<h2><?php esc_html_e( 'Health checks', 'coalition-google-ucp' ); ?></h2>
 		<?php
 		MerchantCenterChecklist::render();

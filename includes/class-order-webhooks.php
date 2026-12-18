@@ -23,9 +23,21 @@ class OrderWebhooks {
 
 	public const ACTION_HOOK          = 'cucp_dispatch_order_webhook';
 	public const DEFAULT_URL          = 'https://shoppingdataintegration.googleapis.com/v1/webhooks/partners/{partner_id}/events/order';
-	public const DEFAULT_MAX_ATTEMPTS = 5;
+	public const DEFAULT_RETRY_HOURS  = 24;
+	public const MAX_BACKOFF          = HOUR_IN_SECONDS;
+	public const HOLD_SECONDS         = 60;
+	public const LOST_AFTER           = 600;
+	public const ALERT_DAYS           = 7;
 	public const TIMEOUT_SECONDS      = 10;
 	public const CREATED_SENT_META    = '_cucp_webhook_created_sent';
+
+	/**
+	 * Delivery states (column state, since DB 1.1.1).
+	 */
+	public const STATE_PENDING    = 'pending';
+	public const STATE_DELIVERED  = 'delivered';
+	public const STATE_FAILED     = 'failed';
+	public const STATE_SUPERSEDED = 'superseded';
 
 	/**
 	 * Events Google requires (order created, shipped, delivered): always sent while the order
@@ -78,6 +90,7 @@ class OrderWebhooks {
 		add_action( 'woocommerce_order_action_cucp_mark_delivered', [ $this, 'order_action_mark_delivered' ] );
 
 		add_action( self::ACTION_HOOK, [ $this, 'execute_webhook_dispatch' ], 10, 2 );
+		add_action( SessionManager::SWEEP_HOOK, [ $this, 'run_sweep' ] );
 	}
 
 	/**
@@ -381,12 +394,14 @@ class OrderWebhooks {
 				'wc_order_id'     => $order->get_id(),
 				'http_status'     => 0,
 				'attempts'        => 0,
+				'state'           => self::STATE_PENDING,
+				'next_attempt_at' => $now,
 				// Encrypted at rest until delivered (it carries buyer PII); retries send the exact bytes.
 				'request_payload' => Secrets::encrypt( (string) wp_json_encode( OrderEntity::build( $order ), JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE ) ),
 				'created_at'      => $now,
 				'updated_at'      => $now,
 			],
-			[ '%s', '%s', '%s', '%d', '%d', '%d', '%s', '%s', '%s' ]
+			[ '%s', '%s', '%s', '%d', '%d', '%d', '%s', '%s', '%s', '%s', '%s' ]
 		);
 
 		if ( function_exists( 'as_schedule_single_action' ) ) {
@@ -434,21 +449,37 @@ class OrderWebhooks {
 	}
 
 	/**
-	 * Maximum delivery attempts (setting webhook_max_attempts, 1..10).
+	 * How long an undelivered event is retried, in hours (setting webhook_retry_hours, 1..72).
 	 *
 	 * @return int
 	 */
-	public static function max_attempts(): int {
+	public static function retry_hours(): int {
 		$settings = Options::all();
-		$value    = (int) ( $settings['webhook_max_attempts'] ?? self::DEFAULT_MAX_ATTEMPTS );
-		return max( 1, min( 10, $value ) );
+		$value    = (int) ( $settings['webhook_retry_hours'] ?? self::DEFAULT_RETRY_HOURS );
+		return max( 1, min( 72, $value ) );
+	}
+
+	/**
+	 * Delay before the next attempt: 30 s doubling per attempt, at most one hour.
+	 *
+	 * @param int $attempt Attempt that just failed (1-based).
+	 * @return int Seconds.
+	 */
+	public static function backoff( int $attempt ): int {
+		return (int) min( self::MAX_BACKOFF, 30 * ( 2 ** min( 20, max( 0, $attempt - 1 ) ) ) );
 	}
 
 	/**
 	 * Deliver one queued event (Action Scheduler callback; also the admin "Retry now").
 	 *
+	 * Events of one order go out in the order they were queued: an event waits while an older
+	 * event of the same order is still pending, and an event older than one already delivered
+	 * is dropped as superseded (each body is a full order snapshot). Undelivered events are
+	 * retried with backoff until retry_hours() after they were queued, including while the
+	 * endpoint or API key is missing or the event cannot be signed.
+	 *
 	 * @param string $event_id Webhook-Id.
-	 * @param int    $attempt  Attempt number.
+	 * @param int    $attempt  Attempt number requested by the scheduler (the stored count wins).
 	 */
 	public function execute_webhook_dispatch( string $event_id, int $attempt = 1 ): void {
 		global $wpdb;
@@ -459,22 +490,47 @@ class OrderWebhooks {
 			$this->logger->error( 'Webhook log entry not found', [ 'event_id' => $event_id ] );
 			return;
 		}
-		if ( (int) $row['http_status'] >= 200 && (int) $row['http_status'] < 300 ) {
-			return; // Already delivered.
+		if ( self::STATE_PENDING !== (string) $row['state'] ) {
+			return; // Delivered, failed (only the admin "Retry now" reopens it) or superseded.
+		}
+		$row_id   = (int) $row['id'];
+		$order_id = (int) $row['wc_order_id'];
+
+		// Drop a stale snapshot: a newer event of this order already reached Google.
+		$newer_sent = (int) $wpdb->get_var( $wpdb->prepare( "SELECT COUNT(*) FROM {$table} WHERE wc_order_id = %d AND id > %d AND state = %s", $order_id, $row_id, self::STATE_DELIVERED ) ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		if ( $newer_sent > 0 ) {
+			$wpdb->update( $table, [ 'state' => self::STATE_SUPERSEDED, 'error_message' => 'superseded: a newer snapshot of this order was delivered', 'updated_at' => current_time( 'mysql', true ) ], [ 'id' => $row_id ], [ '%s', '%s', '%s' ], [ '%d' ] );
+			$this->logger->info( 'Order webhook dropped: superseded by a newer snapshot', [ 'event_id' => $event_id, 'order_id' => $order_id ] );
+			return;
+		}
+
+		// Keep the order of events: wait for older pending events of the same order.
+		$older = $wpdb->get_row( $wpdb->prepare( "SELECT id, next_attempt_at FROM {$table} WHERE wc_order_id = %d AND id < %d AND state = %s ORDER BY id LIMIT 1", $order_id, $row_id, self::STATE_PENDING ), ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		if ( is_array( $older ) ) {
+			$wait = max( time() + self::HOLD_SECONDS, (int) strtotime( (string) $older['next_attempt_at'] . ' UTC' ) + self::HOLD_SECONDS );
+			$this->schedule( $row_id, $event_id, (int) $row['attempts'] + 1, $wait );
+			return;
+		}
+
+		// Claim this attempt (two runs of the same event cannot both send).
+		$attempt = (int) $row['attempts'] + 1;
+		$claimed = $wpdb->query( $wpdb->prepare( "UPDATE {$table} SET attempts = %d, updated_at = %s WHERE id = %d AND state = %s AND attempts = %d", $attempt, current_time( 'mysql', true ), $row_id, self::STATE_PENDING, $attempt - 1 ) ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.DirectDatabaseQuery
+		if ( 1 !== $claimed ) {
+			return;
 		}
 
 		$url     = self::endpoint();
 		$api_key = self::api_key();
 		if ( '' === $url || '' === $api_key ) {
-			$this->save_result( (int) $row['id'], $attempt, 0, '', 'not_configured: set the Merchant Center partner ID and the Google webhook API key' );
 			$this->logger->warning( 'Order webhook not sent: endpoint or API key not configured', [ 'event_id' => $event_id ] );
+			$this->retry_or_fail( $row, $attempt, 0, '', 'not_configured: set the Merchant Center partner ID and the Google webhook API key' );
 			return;
 		}
 
 		$body = self::payload_body( (string) $row['request_payload'] );
 		if ( null === $body ) {
-			$this->save_result( (int) $row['id'], $attempt, 0, '', 'payload_unreadable: the encryption key changed' );
 			$this->logger->error( 'Order webhook not sent: stored payload cannot be decrypted', [ 'event_id' => $event_id ] );
+			$this->retry_or_fail( $row, $attempt, 0, '', 'payload_unreadable: the encryption key changed' );
 			return;
 		}
 		$headers = [
@@ -486,8 +542,8 @@ class OrderWebhooks {
 		];
 		$signed  = MessageSigner::sign( $this->auth, 'POST', $url, $headers, $body );
 		if ( is_wp_error( $signed ) ) {
-			$this->save_result( (int) $row['id'], $attempt, 0, '', 'signing_failed' );
 			$this->logger->error( 'Order webhook not sent: signing failed', [ 'event_id' => $event_id ] );
+			$this->retry_or_fail( $row, $attempt, 0, '', 'signing_failed' );
 			return;
 		}
 		// The API key is sent as a header (not in the URL) so it never lands in logs; it is not signed.
@@ -502,24 +558,136 @@ class OrderWebhooks {
 			]
 		);
 
-		$code  = is_wp_error( $response ) ? 0 : (int) wp_remote_retrieve_response_code( $response );
-		$error = is_wp_error( $response ) ? $response->get_error_code() : '';
-		$this->save_result( (int) $row['id'], $attempt, $code, is_wp_error( $response ) ? '' : PiiMasker::mask_string( substr( (string) wp_remote_retrieve_body( $response ), 0, 2000 ) ), $error );
+		$code     = is_wp_error( $response ) ? 0 : (int) wp_remote_retrieve_response_code( $response );
+		$error    = is_wp_error( $response ) ? $response->get_error_code() : '';
+		$response = is_wp_error( $response ) ? '' : PiiMasker::mask_string( substr( (string) wp_remote_retrieve_body( $response ), 0, 2000 ) );
 
 		if ( $code >= 200 && $code < 300 ) {
 			// Delivered: the exact bytes are no longer needed, keep only a masked copy for support.
-			$wpdb->update( $table, [ 'request_payload' => PiiMasker::mask_json( $body ) ], [ 'id' => (int) $row['id'] ], [ '%s' ], [ '%d' ] );
+			$this->save_result( $row_id, $attempt, $code, $response, '', self::STATE_DELIVERED, [ 'request_payload' => PiiMasker::mask_json( $body ) ] );
 			$this->logger->info( 'Order webhook delivered', [ 'event_id' => $event_id, 'attempt' => $attempt ] );
+			$this->release_next( $order_id, $row_id );
 			return;
 		}
 
-		// Retry timeouts, 429 and 5xx with exponential backoff; never retry other 4xx unchanged.
-		$retryable = 0 === $code || 429 === $code || $code >= 500;
-		if ( $retryable && $attempt < self::max_attempts() && function_exists( 'as_schedule_single_action' ) ) {
-			$delay = 30 * ( 2 ** ( $attempt - 1 ) );
-			as_schedule_single_action( time() + $delay, self::ACTION_HOOK, [ 'event_id' => $event_id, 'attempt' => $attempt + 1 ], 'cucp' );
+		// Retry timeouts, 408, 429 and 5xx with backoff; other 4xx would fail again unchanged.
+		if ( 0 === $code || 408 === $code || 429 === $code || $code >= 500 ) {
+			$this->retry_or_fail( $row, $attempt, $code, $response, $error );
+		} else {
+			$this->save_result( $row_id, $attempt, $code, $response, $error, self::STATE_FAILED );
+			$this->release_next( $order_id, $row_id );
 		}
-		$this->logger->warning( 'Order webhook failed', [ 'event_id' => $event_id, 'attempt' => $attempt, 'http_status' => $code, 'will_retry' => $retryable && $attempt < self::max_attempts() ] );
+		$this->logger->warning( 'Order webhook failed', [ 'event_id' => $event_id, 'attempt' => $attempt, 'http_status' => $code ] );
+	}
+
+	/**
+	 * After a failed attempt: schedule the next one, or give up once the retry window is over.
+	 *
+	 * @param array  $row      Log row.
+	 * @param int    $attempt  Attempt that failed.
+	 * @param int    $code     HTTP status (0 = no response or not sent).
+	 * @param string $response Masked response body.
+	 * @param string $error    Error code or message.
+	 */
+	private function retry_or_fail( array $row, int $attempt, int $code, string $response, string $error ): void {
+		$deadline = (int) strtotime( (string) $row['created_at'] . ' UTC' ) + self::retry_hours() * HOUR_IN_SECONDS;
+		if ( time() >= $deadline ) {
+			$this->save_result( (int) $row['id'], $attempt, $code, $response, $error, self::STATE_FAILED );
+			$this->logger->error( 'Order webhook given up after the retry window', [ 'event_id' => $row['event_id'], 'attempts' => $attempt, 'hours' => self::retry_hours() ] );
+			$this->release_next( (int) $row['wc_order_id'], (int) $row['id'] );
+			return;
+		}
+		$this->save_result( (int) $row['id'], $attempt, $code, $response, $error, self::STATE_PENDING );
+		$this->schedule( (int) $row['id'], (string) $row['event_id'], $attempt + 1, min( time() + self::backoff( $attempt ), $deadline ) );
+	}
+
+	/**
+	 * Schedule an attempt and record when it is due (the sweep re-queues lost actions).
+	 *
+	 * @param int    $row_id   Log row id.
+	 * @param string $event_id Webhook-Id.
+	 * @param int    $attempt  Attempt number.
+	 * @param int    $when     Unix time.
+	 */
+	private function schedule( int $row_id, string $event_id, int $attempt, int $when ): void {
+		global $wpdb;
+		$wpdb->update( $wpdb->prefix . 'cucp_webhook_logs', [ 'next_attempt_at' => gmdate( 'Y-m-d H:i:s', $when ) ], [ 'id' => $row_id ], [ '%s' ], [ '%d' ] );
+		$args = [ 'event_id' => $event_id, 'attempt' => $attempt ];
+		if ( function_exists( 'as_schedule_single_action' ) && ! as_has_scheduled_action( self::ACTION_HOOK, $args, 'cucp' ) ) {
+			as_schedule_single_action( $when, self::ACTION_HOOK, $args, 'cucp' );
+		}
+	}
+
+	/**
+	 * Send the next pending event of an order now (it was waiting for the one that just finished).
+	 *
+	 * @param int $order_id Order id.
+	 * @param int $after_id Log row that just finished.
+	 */
+	private function release_next( int $order_id, int $after_id ): void {
+		global $wpdb;
+		$table = $wpdb->prefix . 'cucp_webhook_logs';
+		$next  = $wpdb->get_row( $wpdb->prepare( "SELECT id, event_id, attempts FROM {$table} WHERE wc_order_id = %d AND id > %d AND state = %s ORDER BY id LIMIT 1", $order_id, $after_id, self::STATE_PENDING ), ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		if ( is_array( $next ) ) {
+			$this->schedule( (int) $next['id'], (string) $next['event_id'], (int) $next['attempts'] + 1, time() );
+		}
+	}
+
+	/**
+	 * Reopen a failed event for one more attempt (admin "Retry now").
+	 *
+	 * @param string $event_id Webhook-Id.
+	 * @return bool False when the event is unknown or already delivered.
+	 */
+	public function retry_now( string $event_id ): bool {
+		global $wpdb;
+		$table = $wpdb->prefix . 'cucp_webhook_logs';
+		$row   = $wpdb->get_row( $wpdb->prepare( "SELECT id, state, attempts, wc_order_id FROM {$table} WHERE event_id = %s ORDER BY id DESC LIMIT 1", $event_id ), ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		if ( ! is_array( $row ) || self::STATE_DELIVERED === (string) $row['state'] ) {
+			return false;
+		}
+		$wpdb->update( $table, [ 'state' => self::STATE_PENDING ], [ 'id' => (int) $row['id'] ], [ '%s' ], [ '%d' ] );
+		$this->schedule( (int) $row['id'], $event_id, (int) $row['attempts'] + 1, time() );
+		return true;
+	}
+
+	/**
+	 * Re-queue pending events whose scheduled action was lost (runs with the 5-minute sweep).
+	 *
+	 * @return int Events re-queued.
+	 */
+	public function sweep(): int {
+		global $wpdb;
+		$table = $wpdb->prefix . 'cucp_webhook_logs';
+		$due   = gmdate( 'Y-m-d H:i:s', time() - self::LOST_AFTER );
+		$rows  = $wpdb->get_results( $wpdb->prepare( "SELECT id, event_id, attempts FROM {$table} WHERE state = %s AND ( next_attempt_at IS NULL OR next_attempt_at < %s ) ORDER BY id LIMIT 100", self::STATE_PENDING, $due ), ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		foreach ( $rows as $row ) {
+			$this->schedule( (int) $row['id'], (string) $row['event_id'], (int) $row['attempts'] + 1, time() );
+		}
+		return count( $rows );
+	}
+
+	/**
+	 * Action callback for the sweep (actions return nothing).
+	 */
+	public function run_sweep(): void {
+		$this->sweep();
+	}
+
+	/**
+	 * Events that need attention: failed in the last ALERT_DAYS days, and pending events that
+	 * have already failed at least once.
+	 *
+	 * @return array{failed: int, retrying: int}
+	 */
+	public static function delivery_problems(): array {
+		global $wpdb;
+		$table = $wpdb->prefix . 'cucp_webhook_logs';
+		$since = gmdate( 'Y-m-d H:i:s', time() - self::ALERT_DAYS * DAY_IN_SECONDS );
+		return [
+			'failed'   => (int) $wpdb->get_var( $wpdb->prepare( "SELECT COUNT(*) FROM {$table} WHERE state = %s AND updated_at >= %s", self::STATE_FAILED, $since ) ), // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+			'retrying' => (int) $wpdb->get_var( $wpdb->prepare( "SELECT COUNT(*) FROM {$table} WHERE state = %s AND attempts > 0", self::STATE_PENDING ) ), // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		];
 	}
 
 	/**
@@ -554,20 +722,24 @@ class OrderWebhooks {
 	 * @param int    $code     HTTP status (0 = no response).
 	 * @param string $response Response body (truncated).
 	 * @param string $error    Error code.
+	 * @param string $state    New delivery state.
+	 * @param array  $extra    Other string columns to set.
 	 */
-	private function save_result( int $row_id, int $attempt, int $code, string $response, string $error ): void {
+	private function save_result( int $row_id, int $attempt, int $code, string $response, string $error, string $state, array $extra = [] ): void {
 		global $wpdb;
+		$data = [
+			'http_status'   => $code,
+			'attempts'      => $attempt,
+			'response_body' => $response,
+			'error_message' => $error,
+			'state'         => $state,
+			'updated_at'    => current_time( 'mysql', true ),
+		] + $extra;
 		$wpdb->update(
 			$wpdb->prefix . 'cucp_webhook_logs',
-			[
-				'http_status'   => $code,
-				'attempts'      => $attempt,
-				'response_body' => $response,
-				'error_message' => $error,
-				'updated_at'    => current_time( 'mysql', true ),
-			],
+			$data,
 			[ 'id' => $row_id ],
-			[ '%d', '%d', '%s', '%s', '%s' ],
+			array_merge( [ '%d', '%d' ], array_fill( 0, count( $data ) - 2, '%s' ) ),
 			[ '%d' ]
 		);
 	}

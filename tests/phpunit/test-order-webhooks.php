@@ -148,6 +148,14 @@ class Test_Order_Webhooks extends Cucp_Test_Case {
 		$this->assertCount( 1, $rows );
 		$this->assertStringStartsWith( 'not_configured', (string) $rows[0]['error_message'] );
 		$this->assertCount( 0, $this->sent );
+		$this->assertSame( OrderWebhooks::STATE_PENDING, $rows[0]['state'], 'Kept, not dropped.' );
+		$this->assertIsInt( as_next_scheduled_action( OrderWebhooks::ACTION_HOOK, [ 'event_id' => 'order_created_' . $order_id, 'attempt' => 2 ], 'cucp' ), 'Re-queued.' );
+
+		// Once the key is set, the next attempt delivers it.
+		Secrets::update( [ 'webhook_api_key' => Secrets::encrypt( self::API_KEY_GOOGLE ) ] );
+		Plugin::instance()->order_webhooks->execute_webhook_dispatch( 'order_created_' . $order_id, 2 );
+		$this->assertCount( 1, $this->sent );
+		$this->assertSame( OrderWebhooks::STATE_DELIVERED, $this->rows( $order_id )[0]['state'] );
 	}
 
 	public function test_order_created_goes_to_google_signed_with_the_api_key_in_a_header(): void {
@@ -309,20 +317,185 @@ class Test_Order_Webhooks extends Cucp_Test_Case {
 		$this->assertSame( $this->sent[0]['args']['body'], $this->sent[1]['args']['body'] );
 		$this->assertSame( 400, (int) $this->rows( $order_id )[0]['http_status'] );
 		$this->assertSame( 2, (int) $this->rows( $order_id )[0]['attempts'] );
+		$this->assertSame( OrderWebhooks::STATE_FAILED, $this->rows( $order_id )[0]['state'] );
 	}
 
-	public function test_no_retry_after_the_last_attempt(): void {
-		$this->set_settings( [ 'partner_id' => '12345', 'webhook_max_attempts' => 2 ] );
+	public function test_retries_continue_for_the_retry_window_then_give_up(): void {
+		global $wpdb;
 		$order_id    = $this->paid_ucp_order();
 		$event_id    = 'order_created_' . $order_id;
 		$this->reply = 500;
-		Plugin::instance()->order_webhooks->execute_webhook_dispatch( $event_id, 2 );
-		$this->assertFalse( as_next_scheduled_action( OrderWebhooks::ACTION_HOOK, [ 'event_id' => $event_id, 'attempt' => 3 ], 'cucp' ) );
+
+		// Attempt 10 an hour in: still retried, the delay is capped at one hour.
+		$wpdb->update( $wpdb->prefix . 'cucp_webhook_logs', [ 'attempts' => 9, 'created_at' => gmdate( 'Y-m-d H:i:s', time() - HOUR_IN_SECONDS ) ], [ 'event_id' => $event_id ] );
+		Plugin::instance()->order_webhooks->execute_webhook_dispatch( $event_id, 10 );
+		$next = as_next_scheduled_action( OrderWebhooks::ACTION_HOOK, [ 'event_id' => $event_id, 'attempt' => 11 ], 'cucp' );
+		$this->assertIsInt( $next );
+		$this->assertEqualsWithDelta( time() + HOUR_IN_SECONDS, $next, 5 );
+		$this->assertSame( OrderWebhooks::STATE_PENDING, $this->rows( $order_id )[0]['state'] );
+
+		// 24 hours after it was queued: failed, no more attempts.
+		$wpdb->update( $wpdb->prefix . 'cucp_webhook_logs', [ 'created_at' => gmdate( 'Y-m-d H:i:s', time() - DAY_IN_SECONDS - 60 ) ], [ 'event_id' => $event_id ] );
+		Plugin::instance()->order_webhooks->execute_webhook_dispatch( $event_id, 11 );
+		$this->assertFalse( as_next_scheduled_action( OrderWebhooks::ACTION_HOOK, [ 'event_id' => $event_id, 'attempt' => 12 ], 'cucp' ) );
+		$this->assertSame( OrderWebhooks::STATE_FAILED, $this->rows( $order_id )[0]['state'] );
+		$this->assertSame( 2, count( $this->sent ) );
 	}
 
-	public function test_max_attempts_and_endpoint_settings(): void {
-		$this->set_settings( [ 'partner_id' => '12345', 'webhook_max_attempts' => 99 ] );
-		$this->assertSame( 10, OrderWebhooks::max_attempts() );
+	public function test_backoff_doubles_up_to_one_hour(): void {
+		$this->assertSame( [ 30, 60, 120, 240, 1920, 3600, 3600 ], array_map( [ OrderWebhooks::class, 'backoff' ], [ 1, 2, 3, 4, 7, 8, 40 ] ) );
+	}
+
+	public function test_an_unreadable_payload_is_kept_and_retried(): void {
+		global $wpdb;
+		$order_id = $this->paid_ucp_order();
+		$wpdb->update( $wpdb->prefix . 'cucp_webhook_logs', [ 'request_payload' => 'not-decryptable' ], [ 'wc_order_id' => $order_id ] );
+		$this->dispatch_queued();
+		$row = $this->rows( $order_id )[0];
+		$this->assertCount( 0, $this->sent );
+		$this->assertSame( OrderWebhooks::STATE_PENDING, $row['state'] );
+		$this->assertStringStartsWith( 'payload_unreadable', (string) $row['error_message'] );
+		$this->assertIsInt( as_next_scheduled_action( OrderWebhooks::ACTION_HOOK, [ 'event_id' => 'order_created_' . $order_id, 'attempt' => 2 ], 'cucp' ) );
+	}
+
+	public function test_events_of_one_order_are_sent_in_order(): void {
+		$order_id = $this->paid_ucp_order();
+		$webhooks = Plugin::instance()->order_webhooks;
+		$webhooks->enqueue( wc_get_order( $order_id ), 'evt_second_' . $order_id, 'shipped' );
+
+		// The first event fails: the second waits instead of overtaking it.
+		$this->reply = 503;
+		$webhooks->execute_webhook_dispatch( 'order_created_' . $order_id, 1 );
+		$webhooks->execute_webhook_dispatch( 'evt_second_' . $order_id, 1 );
+		$this->assertCount( 1, $this->sent );
+		$rows = $this->rows( $order_id );
+		$this->assertSame( 0, (int) $rows[1]['attempts'], 'Held, no attempt used.' );
+		$this->assertIsInt( as_next_scheduled_action( OrderWebhooks::ACTION_HOOK, [ 'event_id' => 'evt_second_' . $order_id, 'attempt' => 1 ], 'cucp' ) );
+
+		// The first is delivered: then the second goes.
+		$this->reply = 200;
+		$webhooks->execute_webhook_dispatch( 'order_created_' . $order_id, 2 );
+		$webhooks->execute_webhook_dispatch( 'evt_second_' . $order_id, 1 );
+		$this->assertCount( 3, $this->sent );
+		$this->assertSame( 'order_created_' . $order_id, $this->sent[1]['args']['headers']['Webhook-Id'] );
+		$this->assertSame( 'evt_second_' . $order_id, $this->sent[2]['args']['headers']['Webhook-Id'] );
+		$this->assertSame( [ OrderWebhooks::STATE_DELIVERED, OrderWebhooks::STATE_DELIVERED ], array_column( $this->rows( $order_id ), 'state' ) );
+	}
+
+	public function test_an_older_snapshot_is_never_sent_after_a_newer_one(): void {
+		$order_id = $this->paid_ucp_order();
+		$webhooks = Plugin::instance()->order_webhooks;
+		$webhooks->enqueue( wc_get_order( $order_id ), 'evt_newer_' . $order_id, 'shipped' );
+
+		// The first event fails for good (4xx); the newer one is then delivered.
+		$this->reply = 400;
+		$webhooks->execute_webhook_dispatch( 'order_created_' . $order_id, 1 );
+		$this->reply = 200;
+		$webhooks->execute_webhook_dispatch( 'evt_newer_' . $order_id, 1 );
+		$this->assertCount( 2, $this->sent );
+
+		// "Retry now" on the old one: dropped as superseded, not sent.
+		$this->assertTrue( $webhooks->retry_now( 'order_created_' . $order_id ) );
+		$webhooks->execute_webhook_dispatch( 'order_created_' . $order_id, 2 );
+		$this->assertCount( 2, $this->sent );
+		$this->assertSame( OrderWebhooks::STATE_SUPERSEDED, $this->rows( $order_id )[0]['state'] );
+	}
+
+	public function test_failed_event_can_be_retried_from_the_admin(): void {
+		$order_id    = $this->paid_ucp_order();
+		$event_id    = 'order_created_' . $order_id;
+		$this->reply = 400;
+		$this->dispatch_queued();
+		$this->assertSame( OrderWebhooks::STATE_FAILED, $this->rows( $order_id )[0]['state'] );
+
+		$this->reply = 200;
+		$this->assertTrue( Plugin::instance()->order_webhooks->retry_now( $event_id ) );
+		$this->assertIsInt( as_next_scheduled_action( OrderWebhooks::ACTION_HOOK, [ 'event_id' => $event_id, 'attempt' => 2 ], 'cucp' ) );
+		Plugin::instance()->order_webhooks->execute_webhook_dispatch( $event_id, 2 );
+		$this->assertSame( OrderWebhooks::STATE_DELIVERED, $this->rows( $order_id )[0]['state'] );
+		$this->assertFalse( Plugin::instance()->order_webhooks->retry_now( $event_id ), 'Delivered events are not resent.' );
+	}
+
+	public function test_a_duplicate_run_of_the_same_attempt_does_not_send_twice(): void {
+		global $wpdb;
+		$order_id = $this->paid_ucp_order();
+		$event_id = 'order_created_' . $order_id;
+		$this->reply = 503;
+		// Another worker claimed attempt 1 between our read and our claim.
+		$claim = static function ( $query ) use ( $wpdb ) {
+			if ( str_starts_with( $query, "UPDATE {$wpdb->prefix}cucp_webhook_logs SET attempts = 1," ) ) {
+				$wpdb->query( "UPDATE {$wpdb->prefix}cucp_webhook_logs SET attempts = 1" ); // phpcs:ignore
+			}
+			return $query;
+		};
+		add_filter( 'query', $claim );
+		Plugin::instance()->order_webhooks->execute_webhook_dispatch( $event_id, 1 );
+		remove_filter( 'query', $claim );
+		$this->assertCount( 0, $this->sent );
+	}
+
+	public function test_sweep_requeues_pending_events_whose_action_was_lost(): void {
+		global $wpdb;
+		$order_id = $this->paid_ucp_order();
+		$event_id = 'order_created_' . $order_id;
+		as_unschedule_all_actions( OrderWebhooks::ACTION_HOOK, [ 'event_id' => $event_id, 'attempt' => 1 ], 'cucp' );
+		$wpdb->update( $wpdb->prefix . 'cucp_webhook_logs', [ 'next_attempt_at' => gmdate( 'Y-m-d H:i:s', time() - HOUR_IN_SECONDS ) ], [ 'event_id' => $event_id ] );
+
+		$this->assertSame( 1, Plugin::instance()->order_webhooks->sweep() );
+		$this->assertIsInt( as_next_scheduled_action( OrderWebhooks::ACTION_HOOK, [ 'event_id' => $event_id, 'attempt' => 1 ], 'cucp' ) );
+		$this->assertSame( 0, Plugin::instance()->order_webhooks->sweep(), 'Not due again until LOST_AFTER passes.' );
+		$this->assertNotFalse( has_action( \Coalition\GoogleUCP\SessionManager::SWEEP_HOOK, [ Plugin::instance()->order_webhooks, 'run_sweep' ] ) );
+	}
+
+	public function test_failing_events_are_reported_on_the_overview(): void {
+		$this->assertSame( [ 'failed' => 0, 'retrying' => 0 ], OrderWebhooks::delivery_problems() );
+		$order_id    = $this->paid_ucp_order();
+		$this->reply = 503;
+		$this->dispatch_queued();
+		$this->assertSame( [ 'failed' => 0, 'retrying' => 1 ], OrderWebhooks::delivery_problems() );
+
+		$this->reply = 400;
+		Plugin::instance()->order_webhooks->execute_webhook_dispatch( 'order_created_' . $order_id, 2 );
+		$this->assertSame( [ 'failed' => 1, 'retrying' => 0 ], OrderWebhooks::delivery_problems() );
+
+		wp_set_current_user( self::factory()->user->create( [ 'role' => 'administrator' ] ) );
+		$_GET['tab'] = 'overview';
+		ob_start();
+		( new \Coalition\GoogleUCP\Admin\Settings() )->render_page();
+		$html = (string) ob_get_clean();
+		unset( $_GET['tab'] );
+		$this->assertStringContainsString( 'Order webhooks to Google are failing.', $html );
+	}
+
+	public function test_retention_keeps_undelivered_events(): void {
+		global $wpdb;
+		$order_id = $this->paid_ucp_order();
+		$wpdb->update( $wpdb->prefix . 'cucp_webhook_logs', [ 'updated_at' => '2000-01-01 00:00:00' ], [ 'wc_order_id' => $order_id ] );
+		( new \Coalition\GoogleUCP\Retention( Plugin::instance()->logger ) )->cleanup();
+		$this->assertCount( 1, $this->rows( $order_id ) );
+	}
+
+	public function test_upgrade_sets_the_state_of_existing_rows(): void {
+		global $wpdb;
+		$table = $wpdb->prefix . 'cucp_webhook_logs';
+		$now   = current_time( 'mysql', true );
+		foreach ( [ [ 'old_ok', 200, 1 ], [ 'old_fail', 500, 5 ], [ 'old_new', 0, 0 ] ] as [ $id, $code, $attempts ] ) {
+			$wpdb->insert( $table, [ 'event_id' => $id, 'idempotency_key' => 'cucp-' . $id, 'event_type' => 'order_created', 'wc_order_id' => 1, 'http_status' => $code, 'attempts' => $attempts, 'state' => 'pending', 'created_at' => $now, 'updated_at' => $now ] );
+		}
+		update_option( 'cucp_db_version', '1.1.0' );
+		\Coalition\GoogleUCP\Activator::maybe_upgrade();
+		$states = $wpdb->get_results( "SELECT event_id, state FROM {$table} WHERE event_id LIKE 'old_%'", OBJECT_K ); // phpcs:ignore
+		$this->assertSame( 'delivered', $states['old_ok']->state );
+		$this->assertSame( 'failed', $states['old_fail']->state );
+		$this->assertSame( 'pending', $states['old_new']->state );
+		$this->assertSame( \Coalition\GoogleUCP\Activator::DB_VERSION, get_option( 'cucp_db_version' ) );
+	}
+
+	public function test_retry_window_and_endpoint_settings(): void {
+		$this->set_settings( [ 'partner_id' => '12345', 'webhook_retry_hours' => 99 ] );
+		$this->assertSame( 72, OrderWebhooks::retry_hours() );
+		$this->set_settings( [ 'partner_id' => '12345' ] );
+		$this->assertSame( 24, OrderWebhooks::retry_hours() );
 		$this->set_settings( [ 'partner_id' => '' ] );
 		$this->assertSame( '', OrderWebhooks::endpoint(), 'No partner id: not configured.' );
 		$this->set_settings( [ 'partner_id' => 'p 1', 'webhook_url' => 'https://example.test/hook/{partner_id}' ] );
