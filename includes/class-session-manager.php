@@ -149,6 +149,8 @@ class SessionManager {
 	 * @return string
 	 */
 	public static function encode_payload( array $session ): string {
+		// The row version lives in its own column (see get_session()), never in the payload.
+		unset( $session['row_version'] );
 		// Encrypted at rest (AES-256-GCM, Secrets): the payload holds the buyer's name, email,
 		// phone and addresses.
 		return Secrets::encrypt( (string) wp_json_encode( $session ) );
@@ -190,18 +192,6 @@ class SessionManager {
 	}
 
 	/**
-	 * Current stored status of a session ('' if not found).
-	 *
-	 * @param string $session_id Session UUID.
-	 * @return string
-	 */
-	private static function stored_status( string $session_id ): string {
-		global $wpdb;
-		$table = $wpdb->prefix . 'cucp_sessions';
-		return (string) $wpdb->get_var( $wpdb->prepare( "SELECT status FROM {$table} WHERE session_id = %s", $session_id ) ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
-	}
-
-	/**
 	 * Write status and payload only if the stored status is still one of $expected, so a
 	 * concurrent /complete claim is never overwritten (check-then-write race).
 	 *
@@ -210,12 +200,12 @@ class SessionManager {
 	 * @param array    $session    Payload.
 	 * @param string[] $expected   Allowed current statuses.
 	 * @param int|null $order_id   WooCommerce order id to record.
-	 * @return bool True if the row now holds the write (also when nothing changed).
+	 * @return bool True if the row now holds the write.
 	 */
 	private function guarded_write( string $session_id, string $status, array $session, array $expected, ?int $order_id = null ): bool {
 		global $wpdb;
 		$table  = $wpdb->prefix . 'cucp_sessions';
-		$set    = 'status = %s, payload = %s, email_hash = %s, updated_at = %s' . ( null !== $order_id ? ', wc_order_id = %d' : '' );
+		$set    = 'status = %s, payload = %s, email_hash = %s, updated_at = %s, version = version + 1' . ( null !== $order_id ? ', wc_order_id = %d' : '' );
 		$values = [ $status, self::encode_payload( $session ), self::email_hash( $session ), current_time( 'mysql', true ) ];
 		if ( null !== $order_id ) {
 			$values[] = $order_id;
@@ -223,11 +213,8 @@ class SessionManager {
 		$values[] = $session_id;
 		$in       = implode( ', ', array_fill( 0, count( $expected ), '%s' ) );
 		$updated  = $wpdb->query( $wpdb->prepare( "UPDATE {$table} SET {$set} WHERE session_id = %s AND status IN ({$in})", array_merge( $values, $expected ) ) ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare
-		if ( 1 === $updated ) {
-			return true;
-		}
-		// 0 rows: either nothing changed (same values) or the status moved on meanwhile.
-		return 0 === $updated && self::stored_status( $session_id ) === $status && in_array( $status, $expected, true );
+		// The version always changes, so 0 rows means the status moved on meanwhile.
+		return 1 === $updated;
 	}
 
 	/**
@@ -332,6 +319,8 @@ class SessionManager {
 		}
 
 		$payload['status'] = $row['status'];
+		// Row version at read time: /complete claims only this version (finding B).
+		$payload['row_version'] = (int) ( $row['version'] ?? 0 );
 		if ( ! empty( $row['wc_order_id'] ) ) {
 			$payload['order_id'] = (int) $row['wc_order_id'];
 		}
@@ -501,28 +490,49 @@ class SessionManager {
 	 * canceled or in progress. MySQL row locking makes exactly one concurrent caller win, so a
 	 * repeated or parallel POST /complete can never charge twice (security finding S3).
 	 *
-	 * @param string $session_id Session UUID.
-	 * @param string $from_status The status read by the caller (restored on release).
-	 * @return bool True if this caller owns the completion.
+	 * With $expected_version (the row_version the caller read), the claim also fails when the
+	 * session was changed after it was read (e.g. a PUT between the read and the claim), so the
+	 * caller never charges for a cart that is no longer the stored one (review round 2, B).
+	 *
+	 * @param string   $session_id       Session UUID.
+	 * @param string   $from_status      The status read by the caller (restored on release).
+	 * @param int|null $expected_version Row version read by the caller; null = any version.
+	 * @return bool True if this caller owns the completion (its row version is then
+	 *              $expected_version + 1).
 	 */
-	public function claim_for_completion( string $session_id, string $from_status ): bool {
+	public function claim_for_completion( string $session_id, string $from_status, ?int $expected_version = null ): bool {
 		global $wpdb;
 
 		$table_name = $wpdb->prefix . 'cucp_sessions';
-		$updated    = $wpdb->query(
-			$wpdb->prepare(
-				"UPDATE {$table_name} SET status = %s, updated_at = %s WHERE session_id = %s AND status = %s AND status NOT IN (%s, %s, %s)", // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
-				self::STATUS_COMPLETE_IN_PROGRESS,
-				current_time( 'mysql', true ),
-				$session_id,
-				$from_status,
-				self::STATUS_COMPLETED,
-				self::STATUS_CANCELED,
-				self::STATUS_COMPLETE_IN_PROGRESS
-			)
-		);
+		$sql        = "UPDATE {$table_name} SET status = %s, updated_at = %s, version = version + 1 WHERE session_id = %s AND status = %s AND status NOT IN (%s, %s, %s)";
+		$args       = [
+			self::STATUS_COMPLETE_IN_PROGRESS,
+			current_time( 'mysql', true ),
+			$session_id,
+			$from_status,
+			self::STATUS_COMPLETED,
+			self::STATUS_CANCELED,
+			self::STATUS_COMPLETE_IN_PROGRESS,
+		];
+		if ( null !== $expected_version ) {
+			$sql   .= ' AND version = %d';
+			$args[] = $expected_version;
+		}
+		$updated = $wpdb->query( $wpdb->prepare( $sql, $args ) ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared
 
 		return 1 === $updated;
+	}
+
+	/**
+	 * Current row version of a session (0 when not found).
+	 *
+	 * @param string $session_id Session UUID.
+	 * @return int
+	 */
+	public static function row_version( string $session_id ): int {
+		global $wpdb;
+		$table = $wpdb->prefix . 'cucp_sessions';
+		return (int) $wpdb->get_var( $wpdb->prepare( "SELECT version FROM {$table} WHERE session_id = %s", $session_id ) ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
 	}
 
 	/**
@@ -539,7 +549,7 @@ class SessionManager {
 		$table_name = $wpdb->prefix . 'cucp_sessions';
 		$wpdb->query(
 			$wpdb->prepare(
-				"UPDATE {$table_name} SET status = %s, updated_at = %s WHERE session_id = %s AND status = %s", // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+				"UPDATE {$table_name} SET status = %s, updated_at = %s, version = version + 1 WHERE session_id = %s AND status = %s", // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
 				$to_status,
 				current_time( 'mysql', true ),
 				$session_id,
@@ -577,7 +587,7 @@ class SessionManager {
 			return 0;
 		}
 		$data['payment_attempt'] = max( 1, (int) ( $data['payment_attempt'] ?? 1 ) ) + 1;
-		$wpdb->query( $wpdb->prepare( "UPDATE {$table} SET payload = %s WHERE session_id = %s AND status = %s", self::encode_payload( $data ), $session_id, self::STATUS_COMPLETE_IN_PROGRESS ) ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		$wpdb->query( $wpdb->prepare( "UPDATE {$table} SET payload = %s, version = version + 1 WHERE session_id = %s AND status = %s", self::encode_payload( $data ), $session_id, self::STATUS_COMPLETE_IN_PROGRESS ) ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
 		return (int) $data['payment_attempt'];
 	}
 
@@ -635,7 +645,7 @@ class SessionManager {
 		$now     = $now === (string) $row['updated_at'] ? gmdate( 'Y-m-d H:i:s', time() + 1 ) : $now;
 		$claimed = $wpdb->query(
 			$wpdb->prepare(
-				"UPDATE {$table_name} SET updated_at = %s WHERE session_id = %s AND status = %s AND updated_at = %s", // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+				"UPDATE {$table_name} SET updated_at = %s, version = version + 1 WHERE session_id = %s AND status = %s AND updated_at = %s", // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
 				$now,
 				$session_id,
 				self::STATUS_COMPLETE_IN_PROGRESS,
@@ -669,7 +679,7 @@ class SessionManager {
 		$this->advance_payment_attempt( $session_id );
 		$updated = $wpdb->query(
 			$wpdb->prepare(
-				"UPDATE {$table_name} SET status = %s, updated_at = %s WHERE session_id = %s AND status = %s AND updated_at = %s", // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+				"UPDATE {$table_name} SET status = %s, updated_at = %s, version = version + 1 WHERE session_id = %s AND status = %s AND updated_at = %s", // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
 				self::STATUS_READY_FOR_COMPLETE,
 				current_time( 'mysql', true ),
 				$session_id,

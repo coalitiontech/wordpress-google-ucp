@@ -12,9 +12,9 @@ defined( 'ABSPATH' ) || exit;
 class Activator {
 
 	/**
-	 * Database schema version (1.1.0: Idempotency-Key table).
+	 * Database schema version (1.1.0: Idempotency-Key table; 1.1.3: session row version).
 	 */
-	public const DB_VERSION = '1.1.2';
+	public const DB_VERSION = '1.1.3';
 
 	/**
 	 * Run plugin activation routines.
@@ -52,6 +52,7 @@ class Activator {
 			status varchar(32) NOT NULL DEFAULT 'incomplete',
 			payload longtext NOT NULL,
 			email_hash char(64) NOT NULL DEFAULT '',
+			version bigint(20) unsigned NOT NULL DEFAULT 0,
 			wc_order_id bigint(20) unsigned DEFAULT NULL,
 			created_at datetime NOT NULL,
 			updated_at datetime NOT NULL,

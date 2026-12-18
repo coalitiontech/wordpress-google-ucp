@@ -289,13 +289,19 @@ class RestApi {
 			}
 		}
 
-		// Atomic claim: only one request may run payment + order creation for a session.
+		// Atomic claim: only one request may run payment + order creation for a session, and only
+		// for the session version read above (a PUT in between makes the claim fail).
 		$previous_status = (string) $session['status'];
-		if ( SessionManager::STATUS_COMPLETE_IN_PROGRESS === $previous_status
-			|| ! $this->session_manager->claim_for_completion( $session_id, $previous_status ) ) {
+		if ( SessionManager::STATUS_COMPLETE_IN_PROGRESS === $previous_status ) {
 			$this->logger->warning( 'Concurrent or repeated /complete rejected', [ 'session_id' => $session_id ] );
 			return new \WP_Error( 'cucp_complete_in_progress', __( 'This session is already being completed.', 'coalition-google-ucp' ), [ 'status' => 409 ] );
 		}
+		$read_version = (int) ( $session['row_version'] ?? 0 );
+		if ( ! $this->session_manager->claim_for_completion( $session_id, $previous_status, $read_version ) ) {
+			return $this->claim_lost_response( $session_id );
+		}
+		// The claim moved the row to the next version: that is the claim this request holds.
+		$session['row_version'] = $read_version + 1;
 
 		try {
 			$completion_result = $this->payment_handler->process_payment_and_create_order( $session, $body );
@@ -334,6 +340,38 @@ class RestApi {
 			return $completed;
 		}
 		return new \WP_REST_Response( Checkout::to_response( $completed ), 200 );
+	}
+
+	/**
+	 * Answer for a /complete whose claim failed after the session was read: another /complete
+	 * got there first (409), the session was canceled (409), or it was changed (e.g. a PUT) and
+	 * the current checkout is returned for review. Nothing was charged.
+	 *
+	 * @param string $session_id Session id.
+	 * @return \WP_REST_Response|\WP_Error
+	 */
+	private function claim_lost_response( string $session_id ) {
+		$current = $this->session_manager->get_session( $session_id );
+		if ( is_wp_error( $current ) ) {
+			return $current;
+		}
+		if ( SessionManager::STATUS_COMPLETE_IN_PROGRESS === $current['status'] ) {
+			$this->logger->warning( 'Concurrent or repeated /complete rejected', [ 'session_id' => $session_id ] );
+			return new \WP_Error( 'cucp_complete_in_progress', __( 'This session is already being completed.', 'coalition-google-ucp' ), [ 'status' => 409 ] );
+		}
+		if ( SessionManager::STATUS_CANCELED === $current['status'] ) {
+			return new \WP_Error( 'cucp_session_closed', __( 'This session has been canceled or has expired.', 'coalition-google-ucp' ), [ 'status' => 409 ] );
+		}
+		if ( SessionManager::STATUS_COMPLETED !== $current['status'] ) {
+			$this->logger->info( 'Checkout changed during /complete; not charged', [ 'session_id' => $session_id ] );
+			$current['messages']   = (array) ( $current['messages'] ?? [] );
+			$current['messages'][] = [
+				'type'    => 'warning',
+				'code'    => 'checkout_changed',
+				'content' => __( 'The checkout changed while it was being completed. Review it and complete again.', 'coalition-google-ucp' ),
+			];
+		}
+		return new \WP_REST_Response( Checkout::to_response( $current ), 200 );
 	}
 
 	/**

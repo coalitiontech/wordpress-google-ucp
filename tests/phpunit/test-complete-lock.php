@@ -140,4 +140,96 @@ class Test_Complete_Lock extends Cucp_Test_Case {
 		$this->admin_release( $session['id'], 'administrator' );
 		$this->assertSame( SessionManager::STATUS_READY_FOR_COMPLETE, $manager->get_session( $session['id'] )['status'] );
 	}
+
+	/**
+	 * Review round 2, finding B: the claim names the row version that was read. A write after
+	 * the read (any status-preserving change) makes it fail; every write moves the version.
+	 */
+	public function test_claim_fails_for_a_stale_version_and_every_write_moves_the_version(): void {
+		$session = $this->create_ready_session();
+		$manager = Plugin::instance()->session_manager;
+		$read    = $manager->get_session( $session['id'] );
+		$v0      = (int) $read['row_version'];
+
+		$updated = $manager->update_session( $session['id'], $this->same_cart_body( $session, 1 ) );
+		$this->assertIsArray( $updated );
+		$this->assertSame( $v0 + 1, SessionManager::row_version( $session['id'] ), 'A PUT moves the version.' );
+
+		$this->assertFalse( $manager->claim_for_completion( $session['id'], SessionManager::STATUS_READY_FOR_COMPLETE, $v0 ), 'Stale version: no claim.' );
+		$this->assertTrue( $manager->claim_for_completion( $session['id'], SessionManager::STATUS_READY_FOR_COMPLETE, $v0 + 1 ) );
+		$this->assertSame( $v0 + 2, SessionManager::row_version( $session['id'] ), 'The claim moves the version.' );
+		$this->assertArrayNotHasKey( 'row_version', SessionManager::decode_payload( $this->stored_payload( $session['id'] ) ), 'Never stored in the payload.' );
+	}
+
+	/**
+	 * Finding B: a PUT that lands after /complete read the session but before it claimed it
+	 * makes the claim fail. Nothing is charged, no order is created, and the response is the
+	 * current (changed) checkout for review.
+	 */
+	public function test_a_put_between_read_and_claim_is_never_charged_with_the_old_cart(): void {
+		$adapter = new Cucp_Fake_Real_Adapter();
+		$this->use_adapter( $adapter );
+		$session = $this->create_ready_session();
+		$manager = Plugin::instance()->session_manager;
+		$before  = $this->count_orders();
+
+		$fired = false;
+		$put   = function ( $query ) use ( &$fired, $manager, $session ) {
+			if ( ! $fired && str_contains( (string) $query, "SET status = 'complete_in_progress'" ) ) {
+				$fired = true; // Before the claim runs: the platform's PUT changes the quantity.
+				$manager->update_session( $session['id'], $this->same_cart_body( $session, 2 ) );
+			}
+			return $query;
+		};
+		add_filter( 'query', $put );
+		$response = $this->complete( $session['id'] );
+		remove_filter( 'query', $put );
+
+		$this->assertTrue( $fired, 'The PUT ran between the read and the claim.' );
+		$this->assertSame( 200, $response->get_status() );
+		$data = $response->get_data();
+		$this->assertSame( SessionManager::STATUS_READY_FOR_COMPLETE, $data['status'], 'Not completed.' );
+		$this->assertSame( 2, (int) $data['line_items'][0]['quantity'], 'The current checkout is returned.' );
+		$this->assertContains( 'checkout_changed', array_column( (array) $data['messages'], 'code' ) );
+		$this->assertSame( 0, $adapter->charges, 'Nothing charged.' );
+		$this->assertSame( $before, $this->count_orders(), 'No order created.' );
+
+		// Completing again charges the current cart once.
+		$data = $this->complete( $session['id'] )->get_data();
+		$this->assertSame( 'completed', $data['status'] );
+		$this->assertSame( 1, $adapter->charges );
+		$this->assertSame( 2, (int) wc_get_order( (int) $data['order']['id'] )->get_item_count() );
+	}
+
+	/**
+	 * PUT body keeping the session's single line with a new quantity.
+	 *
+	 * @param array $session  Internal session.
+	 * @param int   $quantity Quantity.
+	 * @return array
+	 */
+	private function same_cart_body( array $session, int $quantity ): array {
+		$line = $session['line_items'][0];
+		return [
+			'line_items' => [
+				[
+					'id'       => $line['id'],
+					'item'     => [ 'id' => (string) $line['item_id'] ],
+					'quantity' => $quantity,
+				],
+			],
+			'buyer'      => [ 'email' => 'buyer@example.org' ],
+		];
+	}
+
+	/**
+	 * Raw stored payload of a session.
+	 *
+	 * @param string $session_id Session id.
+	 * @return string
+	 */
+	private function stored_payload( string $session_id ): string {
+		global $wpdb;
+		return (string) $wpdb->get_var( $wpdb->prepare( "SELECT payload FROM {$wpdb->prefix}cucp_sessions WHERE session_id = %s", $session_id ) );
+	}
 }
