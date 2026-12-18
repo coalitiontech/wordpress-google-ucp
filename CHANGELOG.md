@@ -208,13 +208,11 @@ cart, identity linking, loyalty, MCP and A2A are not offered.
   lost before or during the charge. PHPStan: no new findings. PHPCS: 0 errors.
 - Stripe test mode, on demand (`composer test:stripe-live`): 9 of 9 pass on
   WooCommerce 11.4.1 with Stripe Gateway 11.3.0 (re-run twice after the review fixes).
-  After the second review round: 5 runs; 2 pass 9 of 9. In the other 3, one
-  test (crash after charge) failed only on its own Stripe Search checks:
-  twice the final "no second PaymentIntent" count after every payment
-  assertion had passed (same order, same transaction, no new order), once
-  because Search had not indexed the first PaymentIntent within the test's
-  120 s wait. The test's Search-based checks are sensitive to Stripe Search
-  indexing lag.
+  After the second review round, the suite's own checks use Stripe's List API
+  (by session metadata, like the plugin) instead of Search, which is
+  eventually consistent and had made one test flaky; the crash-recovery test
+  no longer waits for Search indexing, so the plugin must find the earlier
+  PaymentIntent through the List API. 3 runs in a row: 9 of 9 each.
 - UCP conformance suite on localhost: 131 tests, 11 failures, 0 errors. After
   the review fixes: 12 failures, 0 errors. The extra one is version negotiation,
   which can't pass with "Platform version check" off; it is off on the local

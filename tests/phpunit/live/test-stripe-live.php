@@ -19,11 +19,15 @@ use Coalition\GoogleUCP\StripePaymentAdapter;
  */
 class Test_Stripe_Live extends Cucp_Test_Case {
 
+	/** Unix time the test started (start of the List API window). */
+	private int $started = 0;
+
 	public function set_up(): void {
 		parent::set_up();
 		if ( '1' !== getenv( 'CUCP_STRIPE_LIVE' ) || property_exists( 'WC_Stripe_API', 'calls' ) ) {
 			$this->markTestSkipped( 'Real Stripe test mode only: composer test:stripe-live with CUCP_STRIPE_TEST_SK / CUCP_STRIPE_TEST_PK.' );
 		}
+		$this->started = time();
 		remove_all_filters( 'pre_http_request' );
 		add_filter(
 			'pre_http_request',
@@ -59,15 +63,33 @@ class Test_Stripe_Live extends Cucp_Test_Case {
 	}
 
 	/**
-	 * PaymentIntents of a session (Stripe Search; eventually consistent).
+	 * PaymentIntents of a session, from Stripe's List API (strongly consistent), the way the
+	 * plugin confirms "not paid": every PaymentIntent created since the test started (minus
+	 * StripePaymentAdapter::LIST_MARGIN for clock skew), matched on the session metadata.
+	 * Stripe Search is not used: it is eventually consistent and made these checks flaky.
 	 *
 	 * @param string $session_id Session id.
 	 * @return array
 	 */
 	private function intents_for( string $session_id ): array {
-		$query  = "metadata['cucp_session_id']:'" . $session_id . "'";
-		$result = WC_Stripe_API::retrieve( 'payment_intents/search?query=' . rawurlencode( $query ) );
-		return is_object( $result ) && isset( $result->data ) ? (array) $result->data : [];
+		$since   = $this->started - StripePaymentAdapter::LIST_MARGIN;
+		$matches = [];
+		$after   = '';
+		for ( $page = 0; $page < 20; $page++ ) {
+			$result = WC_Stripe_API::retrieve( 'payment_intents?limit=100&created[gte]=' . $since . ( '' !== $after ? '&starting_after=' . rawurlencode( $after ) : '' ) );
+			$this->assertTrue( is_object( $result ) && empty( $result->error ) && isset( $result->data ) && is_array( $result->data ), 'Stripe List API call failed.' );
+			foreach ( $result->data as $intent ) {
+				if ( (string) ( $intent->metadata->cucp_session_id ?? '' ) === $session_id ) {
+					$matches[] = $intent;
+				}
+			}
+			$last = end( $result->data );
+			if ( empty( $result->has_more ) || ! is_object( $last ) || empty( $last->id ) ) {
+				return $matches;
+			}
+			$after = (string) $last->id;
+		}
+		$this->fail( 'Too many PaymentIntents in the window to list them all.' );
 	}
 
 	public function test_runs_in_stripe_test_mode_only(): void {
@@ -129,7 +151,6 @@ class Test_Stripe_Live extends Cucp_Test_Case {
 		$session = $this->create_ready_session();
 		$data    = $this->complete( $session['id'], 'tok_visa', 'stripe' );
 		$this->assertSame( 'payment_ineligible', $data['messages'][0]['code'] ?? '' );
-		sleep( 5 );
 		$this->assertCount( 0, $this->intents_for( $session['id'] ) );
 	}
 
@@ -145,15 +166,9 @@ class Test_Stripe_Live extends Cucp_Test_Case {
 		Plugin::instance()->session_manager->claim_for_completion( $session['id'], SessionManager::STATUS_READY_FOR_COMPLETE );
 		$wpdb->update( $wpdb->prefix . 'cucp_sessions', [ 'updated_at' => gmdate( 'Y-m-d H:i:s', time() - 300 ) ], [ 'session_id' => $session['id'] ] );
 
-		// Stripe Search is eventually consistent (usually under a minute).
-		$waited = 0;
-		$found  = $this->intents_for( $session['id'] );
-		while ( $waited < 120 && empty( $found ) ) {
-			sleep( 5 );
-			$waited += 5;
-			$found   = $this->intents_for( $session['id'] );
-		}
-		$this->assertCount( 1, $this->intents_for( $session['id'] ), 'Search sees the earlier PaymentIntent.' );
+		// No wait for Stripe Search indexing: the plugin finds the earlier PaymentIntent with the
+		// List API when Search has not indexed it yet.
+		$this->assertCount( 1, $this->intents_for( $session['id'] ), 'The List API sees the earlier PaymentIntent.' );
 
 		// Reconciliation finds the succeeded PaymentIntent and completes the session on the kept
 		// order (review finding 1): no new order, no second charge.
