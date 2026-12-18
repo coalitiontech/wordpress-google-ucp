@@ -158,26 +158,38 @@ class Diagnostics {
 		$checks = [];
 		$settings = \Coalition\GoogleUCP\Options::all();
 
-		// 1. SSL / HTTPS.
-		$is_production = ( $settings['environment'] ?? 'sandbox' ) === 'production';
-		$is_ssl = is_ssl();
-		if ( $is_ssl ) {
+		// 0. Environment: chosen, and matching the Stripe mode.
+		$is_production = \Coalition\GoogleUCP\Environment::is_production();
+		$environment   = \Coalition\GoogleUCP\Environment::current();
+		$checks[]      = [
+			'label'   => __( 'Environment', 'coalition-google-ucp' ),
+			'status'  => '' !== $environment && ! \Coalition\GoogleUCP\Environment::mismatch() ? 'ok' : 'fail',
+			'message' => '' === $environment
+				? __( 'Not chosen: the UCP endpoints answer 503 until you choose Sandbox or Production (General tab).', 'coalition-google-ucp' )
+				: ( \Coalition\GoogleUCP\Environment::mismatch()
+					? \Coalition\GoogleUCP\Environment::mismatch_message( $environment ) . ' ' . __( 'The UCP endpoints answer 503.', 'coalition-google-ucp' )
+					/* translators: 1: environment, 2: Stripe mode. */
+					: sprintf( __( '%1$s, Stripe in %2$s mode.', 'coalition-google-ucp' ), ucfirst( $environment ), '' !== \Coalition\GoogleUCP\Environment::stripe_mode() ? \Coalition\GoogleUCP\Environment::stripe_mode() : __( 'no', 'coalition-google-ucp' ) ) ),
+		];
+
+		// 1. SSL / HTTPS (required everywhere except localhost).
+		if ( is_ssl() ) {
 			$checks[] = [
 				'label'   => __( 'SSL / HTTPS', 'coalition-google-ucp' ),
 				'status'  => 'ok',
 				'message' => __( 'Site is loaded over secure HTTPS.', 'coalition-google-ucp' ),
 			];
-		} elseif ( $is_production ) {
+		} elseif ( \Coalition\GoogleUCP\Environment::is_local_host() ) {
 			$checks[] = [
 				'label'   => __( 'SSL / HTTPS', 'coalition-google-ucp' ),
-				'status'  => 'fail',
-				'message' => __( 'HTTPS is required in Production mode. Endpoint requests will be rejected.', 'coalition-google-ucp' ),
+				'status'  => 'warning',
+				'message' => __( 'HTTP on localhost: allowed for local testing only.', 'coalition-google-ucp' ),
 			];
 		} else {
 			$checks[] = [
 				'label'   => __( 'SSL / HTTPS', 'coalition-google-ucp' ),
-				'status'  => 'warning',
-				'message' => __( 'HTTP detected in Sandbox mode. Allowed for local testing, but HTTPS is mandatory for live production.', 'coalition-google-ucp' ),
+				'status'  => 'fail',
+				'message' => __( 'HTTPS is required. UCP requests are rejected.', 'coalition-google-ucp' ),
 			];
 		}
 
@@ -263,11 +275,11 @@ class Diagnostics {
 
 		// 6. Sandbox mode (simulated payments).
 		$sandbox_flag = ( $settings['sandbox_mode'] ?? 'no' ) === 'yes';
-		if ( $sandbox_flag && $is_production ) {
+		if ( $sandbox_flag && ! PaymentHandler::is_sandbox_mode_active() ) {
 			$checks[] = [
 				'label'   => __( 'Sandbox mode', 'coalition-google-ucp' ),
 				'status'  => 'fail',
-				'message' => __( 'Sandbox mode is on but the environment is Production; simulated payments are blocked. Turn it off.', 'coalition-google-ucp' ),
+				'message' => __( 'Sandbox mode is on but simulated payments are blocked: they need the Sandbox environment and Stripe in test mode. Turn it off.', 'coalition-google-ucp' ),
 			];
 		} elseif ( PaymentHandler::is_sandbox_mode_active() ) {
 			$checks[] = [

@@ -418,15 +418,16 @@ class PaymentHandler {
 	}
 
 	/**
-	 * Whether simulated (fake) payments are allowed: "sandbox mode" is on and the environment
-	 * is not production. Production always blocks it.
+	 * Whether simulated (fake) payments are allowed: "sandbox mode" is on, the environment is
+	 * explicitly sandbox, and the WooCommerce Stripe Gateway is installed and in test mode. A
+	 * store whose Stripe is live, missing, or whose environment is not chosen never simulates.
 	 *
 	 * @return bool
 	 */
 	public static function is_sandbox_mode_active(): bool {
-		$settings = Options::all();
-		return isset( $settings['sandbox_mode'] ) && 'yes' === $settings['sandbox_mode']
-			&& 'production' !== ( $settings['environment'] ?? 'sandbox' );
+		return 'yes' === Options::value( 'sandbox_mode' )
+			&& Environment::is_sandbox()
+			&& 'test' === Environment::stripe_mode();
 	}
 
 	/**

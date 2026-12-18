@@ -150,7 +150,7 @@ just additions.
 | S6 | High | **API key issued at activation and compared as the only secret; no rate limit** on failed attempts. Brute force is only bounded by network. **Partly fixed 2026-12-18:** no key at activation; rate limit deferred. | class-auth.php:72; class-activator.php:104 |
 | S7 | Medium | **Static CSRF-like exposure in retry link**: `check_admin_referer( 'cucp_retry_' . $_GET[..] )` uses unsanitized input in the nonce action (diagnostics.php:44). Low impact, but it should be sanitized first. | class-diagnostics.php:44 |
 | S8 | Medium · fixed in step 11 (Settings API, `manage_woocommerce` per group, `environment` whitelisted, secrets never re-posted) | **Settings page saves on any `admin_init` request carrying the POST field** and re-posts secrets as hidden inputs; no whitelist validation of `environment` (any string) which also decides whether HTTPS is enforced. | settings.php:50-71 |
-| S9 | Medium | **HTTPS is enforced only when `environment` = production, and only for REST.** Discovery and sandbox accept HTTP; default environment is sandbox (activator:101), so a fresh install accepts HTTP bearer tokens. | class-auth.php:24-33 |
+| S9 | Medium · fixed (review finding 8: HTTPS in every environment except localhost; no default environment) | **HTTPS is enforced only when `environment` = production, and only for REST.** Discovery and sandbox accept HTTP; default environment is sandbox (activator:101), so a fresh install accepts HTTP bearer tokens. | class-auth.php:24-33 |
 | S10 | Fixed (step 12) | **Session IDs/PII.** Full payload (addresses, email) stored in `payload` with 24 h TTL; no purge cron for expired sessions; webhook logs hold full payloads and responses forever. | class-activator.php:42; webhooks.php:276 |
 | S11 | Medium | **Webhook target host is filterable** (`cucp_order_webhook_url`) while the request carries a signed body; acceptable if filtered by trusted code, but there is no allow-list. | class-order-webhooks.php:328 |
 | S12 | Low | **`Access-Control-Allow-Origin: *` and public cache on discovery** is fine for a public profile, but the profile also exposes `partner_id` and the Google Pay merchant ID. | class-discovery.php:89,149 |
@@ -248,6 +248,14 @@ Proposed final structure (option names keep the `cucp_` prefix): the AGENTS.md t
 Google MVP steps 1–12 and the local part of step 13 are done on `feat/google-mvp` (conformance: 11 failures left, all needing staging or refused by design; ucp-schema: all responses valid). Next, needs a public HTTPS staging site and Google access: order-webhook conformance tests against Google's sandbox, SLO/latency run, Merchant Center UCP integration hub validation. Before launch: set the item-id format (and item_group_id) to match the store's Merchant Center feed plugin, tick the Overview checklist, and confirm the open questions in section 6.
 
 ## 10. Change log
+
+### 2026-12-18: review finding 8: environment, HTTPS and simulated payments (branch `feat/google-mvp`)
+
+- No default environment (`environment` defaults to `''`). Until the merchant chooses Sandbox or Production on the General tab, every UCP endpoint answers `503 cucp_environment_not_set`, a red notice shows on every admin screen, and the header badge reads "Environment not set". Existing installs keep their stored value. The Google Pay environment in the profile is `TEST` unless Production is chosen.
+- The environment must match the WooCommerce Stripe Gateway mode: Sandbox = Stripe test, Production = Stripe live (new `Environment` class). Saving a mismatch is refused and the stored value kept (`cucp_environment_mismatch` notice). If Stripe's mode is changed later in its own settings, the endpoints answer `503 cucp_environment_mismatch` and the Environment health check fails, instead of only a Diagnostics warning.
+- HTTPS is required in every environment (`403 cucp_ssl_required`), except when the site runs on localhost, `*.localhost` or a loopback address (filter `cucp_is_local_host`).
+- Simulated payments only when `sandbox_mode` is on, the environment is explicitly Sandbox and the Stripe gateway is installed and in test mode. The switch cannot be saved on otherwise.
+- Tests: tests/phpunit/test-environment.php (7). The test base now runs requests over HTTPS and the Stripe stub's mode can be switched (`WC_Stripe_Mode::$test`).
 
 ### 2026-12-18: review finding 7: order webhooks are not lost (branch `feat/google-mvp`, schema 1.1.1)
 

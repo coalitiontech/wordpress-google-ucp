@@ -100,10 +100,9 @@ class Test_Agent_Profile extends Cucp_Test_Case {
 		$this->profiles['http://localhost:8285/profiles/agent.json'] = [ 200, self::profile( '2026-04-08' ) ];
 		$this->assertSame( 201, $this->create( 'profile="http://localhost:8285/profiles/agent.json"' )->get_status() );
 
+		WC_Stripe_Mode::$test = false;
 		$this->set_settings( [ 'environment' => 'production' ] );
-		$_SERVER['HTTPS'] = 'on'; // The store itself is on HTTPS; only the profile URL is not.
-		$response         = $this->create( 'profile="http://localhost:8285/profiles/agent.json"' );
-		unset( $_SERVER['HTTPS'] );
+		$response = $this->create( 'profile="http://localhost:8285/profiles/agent.json"' );
 		$this->assertSame( 'invalid_profile_url', $response->get_data()['code'] );
 	}
 

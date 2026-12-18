@@ -97,6 +97,7 @@ class Test_Rest_Complete extends Cucp_Test_Case {
 	}
 
 	public function test_sandbox_mode_does_not_work_in_production(): void {
+		WC_Stripe_Mode::$test = false; // Production needs Stripe live (here: live but not connected).
 		$this->set_settings(
 			[
 				'environment'  => 'production',

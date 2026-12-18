@@ -33,7 +33,7 @@ final class Options {
 	 */
 	public const GROUPS = [
 		'cucp_general'  => [
-			'environment'           => 'sandbox',
+			'environment'           => '',
 			'partner_id'            => '',
 			'ucp_version'           => '2026-04-08',
 			'profile_cache_seconds' => 3600,

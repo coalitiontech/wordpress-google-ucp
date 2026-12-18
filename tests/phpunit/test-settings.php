@@ -66,6 +66,7 @@ class Test_Settings extends Cucp_Test_Case {
 			delete_option( $group );
 		}
 		delete_option( Options::VERSION_OPTION );
+		WC_Stripe_Mode::$test = false; // Production needs Stripe live.
 		$legacy = [
 			'environment'         => 'production',
 			'partner_id'          => 'P-42',
@@ -145,13 +146,16 @@ class Test_Settings extends Cucp_Test_Case {
 	}
 
 	public function test_sandbox_mode_is_refused_in_production_and_production_turns_it_off(): void {
+		WC_Stripe_Mode::$test = false;
 		$this->set_settings( [ 'environment' => 'production', 'sandbox_mode' => 'no' ] );
 		$this->save_tab( 'cucp_payments', [ 'sandbox_mode' => 'yes', 'gpay_merchant_id' => 'BCR2' ] );
 		$this->assertSame( 'no', Options::get( 'sandbox_mode' ) );
 		$this->assertSame( 'BCR2', Options::get( 'gpay_merchant_id' ) );
 		$this->assertContains( 'cucp_sandbox_blocked', $this->notice_codes() );
 
+		WC_Stripe_Mode::$test = true;
 		$this->set_settings( [ 'environment' => 'sandbox', 'sandbox_mode' => 'yes' ] );
+		WC_Stripe_Mode::$test = false;
 		$this->save_tab( 'cucp_general', [ 'environment' => 'production', 'partner_id' => 'P1' ] );
 		$this->assertSame( 'production', Options::get( 'environment' ) );
 		$this->assertSame( 'no', Options::get( 'sandbox_mode' ) );

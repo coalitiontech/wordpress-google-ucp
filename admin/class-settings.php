@@ -19,6 +19,7 @@ namespace Coalition\GoogleUCP\Admin;
 use Coalition\GoogleUCP\Auth;
 use Coalition\GoogleUCP\Discovery;
 use Coalition\GoogleUCP\Eligibility;
+use Coalition\GoogleUCP\Environment;
 use Coalition\GoogleUCP\Options;
 use Coalition\GoogleUCP\OrderWebhooks;
 use Coalition\GoogleUCP\PaymentHandler;
@@ -77,6 +78,7 @@ class Settings {
 		add_action( 'admin_init', [ $this, 'register_settings' ] );
 		add_action( 'admin_init', [ $this, 'handle_form_actions' ] );
 		add_action( 'admin_notices', [ $this, 'render_sandbox_notice' ] );
+		add_action( 'admin_notices', [ $this, 'render_environment_notice' ] );
 	}
 
 	/**
@@ -123,10 +125,11 @@ class Settings {
 					'label'   => __( 'Environment', 'coalition-google-ucp' ),
 					'type'    => 'select',
 					'options' => [
-						'sandbox'    => __( 'Sandbox (testing; HTTP allowed; Google Pay TEST)', 'coalition-google-ucp' ),
-						'production' => __( 'Production (HTTPS required; Google Pay PRODUCTION)', 'coalition-google-ucp' ),
+						''           => __( '— Choose an environment —', 'coalition-google-ucp' ),
+						'sandbox'    => __( 'Sandbox (Google Pay TEST, Stripe test mode)', 'coalition-google-ucp' ),
+						'production' => __( 'Production (Google Pay PRODUCTION, Stripe live mode)', 'coalition-google-ucp' ),
 					],
-					'help'    => __( 'Production requires HTTPS on every endpoint, sets the Google Pay environment to PRODUCTION and blocks simulated payments.', 'coalition-google-ucp' ),
+					'help'    => __( 'Required: the UCP endpoints answer 503 until you choose. It must match the WooCommerce Stripe Gateway mode (sandbox = test, production = live); a mismatch is refused. HTTPS is required in both, except on localhost. Simulated payments are only possible in sandbox with Stripe in test mode.', 'coalition-google-ucp' ),
 					'ref'     => $docs . 'guides/overview/native-checkout',
 				],
 				'partner_id'  => [
@@ -503,7 +506,7 @@ class Settings {
 
 		switch ( $group ) {
 			case 'cucp_general':
-				$clean = $this->sanitize_general( $clean );
+				$clean = $this->sanitize_general( $clean, $current );
 				break;
 			case 'cucp_products':
 				$clean = $this->sanitize_products( $clean, $current );
@@ -514,9 +517,9 @@ class Settings {
 				}
 				break;
 			case 'cucp_payments':
-				if ( 'yes' === $clean['sandbox_mode'] && 'production' === Options::get( 'environment', 'sandbox' ) ) {
+				if ( 'yes' === $clean['sandbox_mode'] && ( ! Environment::is_sandbox() || 'test' !== Environment::stripe_mode() ) ) {
 					$clean['sandbox_mode'] = 'no';
-					self::notice( $group, 'cucp_sandbox_blocked', __( 'Sandbox mode (simulated payments) cannot be enabled in Production. It was turned off.', 'coalition-google-ucp' ), 'error' );
+					self::notice( $group, 'cucp_sandbox_blocked', __( 'Simulated payments need the Sandbox environment and the WooCommerce Stripe Gateway in test mode. Sandbox mode was turned off.', 'coalition-google-ucp' ), 'error' );
 				}
 				break;
 			case 'cucp_webhooks':
@@ -540,12 +543,24 @@ class Settings {
 	}
 
 	/**
-	 * General tab rules: Production pre-flight checks; Production turns sandbox mode off.
+	 * General tab rules: an environment must be chosen and match the Stripe mode (else the stored
+	 * one is kept); Production turns sandbox mode off and runs pre-flight checks.
 	 *
-	 * @param array $clean Sanitized values.
+	 * @param array $clean   Sanitized values.
+	 * @param array $current Stored values.
 	 * @return array
 	 */
-	private function sanitize_general( array $clean ): array {
+	private function sanitize_general( array $clean, array $current ): array {
+		$previous = (string) ( $current['environment'] ?? '' );
+		if ( '' === $clean['environment'] ) {
+			self::notice( 'cucp_general', 'cucp_environment_required', __( 'Choose an environment (Sandbox or Production). The UCP endpoints stay off until you do.', 'coalition-google-ucp' ), 'error' );
+		} elseif ( Environment::mismatch( $clean['environment'] ) ) {
+			self::notice( 'cucp_general', 'cucp_environment_mismatch', Environment::mismatch_message( $clean['environment'] ) . ' ' . __( 'The environment was not changed.', 'coalition-google-ucp' ), 'error' );
+			$clean['environment'] = $previous;
+		}
+		if ( ! Environment::https_ok() ) {
+			self::notice( 'cucp_general', 'cucp_no_ssl', __( 'The site is not using HTTPS. UCP requests are rejected except on localhost.', 'coalition-google-ucp' ), 'error' );
+		}
 		if ( 'production' !== $clean['environment'] ) {
 			return $clean;
 		}
@@ -555,9 +570,6 @@ class Settings {
 		}
 		if ( '' === $clean['partner_id'] ) {
 			self::notice( 'cucp_general', 'cucp_missing_partner', __( 'The Merchant Center account ID is missing; order webhooks cannot be sent.', 'coalition-google-ucp' ), 'warning' );
-		}
-		if ( ! is_ssl() ) {
-			self::notice( 'cucp_general', 'cucp_no_ssl', __( 'Production mode is on but the site is not using HTTPS. UCP requests will be rejected.', 'coalition-google-ucp' ), 'error' );
 		}
 		return $clean;
 	}
@@ -698,6 +710,30 @@ class Settings {
 	}
 
 	/**
+	 * Error on every admin screen while no environment is chosen or it conflicts with Stripe.
+	 */
+	public function render_environment_notice(): void {
+		if ( ! current_user_can( 'manage_woocommerce' ) ) {
+			return;
+		}
+		$environment = Environment::current();
+		if ( '' === $environment ) {
+			$text = __( 'Choose Sandbox or Production on the General tab. Until then the UCP endpoints answer 503.', 'coalition-google-ucp' );
+		} elseif ( Environment::mismatch() ) {
+			$text = Environment::mismatch_message( $environment ) . ' ' . __( 'Until then the UCP endpoints answer 503.', 'coalition-google-ucp' );
+		} else {
+			return;
+		}
+		?>
+		<div class="notice notice-error">
+			<p><strong><?php esc_html_e( 'Google UCP is not ready.', 'coalition-google-ucp' ); ?></strong>
+			<?php echo esc_html( $text ); ?>
+			<a href="<?php echo esc_url( self::tab_url( 'general' ) ); ?>"><?php esc_html_e( 'General settings', 'coalition-google-ucp' ); ?></a></p>
+		</div>
+		<?php
+	}
+
+	/**
 	 * Persistent warning on every admin screen while simulated payments are on.
 	 */
 	public function render_sandbox_notice(): void {
@@ -705,11 +741,11 @@ class Settings {
 			return;
 		}
 
-		if ( 'production' === Options::get( 'environment', 'sandbox' ) ) {
+		if ( ! PaymentHandler::is_sandbox_mode_active() ) {
 			?>
 			<div class="notice notice-error">
 				<p><strong><?php esc_html_e( 'Google UCP: simulated payments are blocked.', 'coalition-google-ucp' ); ?></strong>
-				<?php esc_html_e( 'Sandbox mode is switched on but the environment is Production, so it is ignored. Turn sandbox mode off (Payments tab).', 'coalition-google-ucp' ); ?></p>
+				<?php esc_html_e( 'Sandbox mode is switched on, but it only works in the Sandbox environment with the WooCommerce Stripe Gateway in test mode, so it is ignored. Turn sandbox mode off (Payments tab).', 'coalition-google-ucp' ); ?></p>
 			</div>
 			<?php
 			return;
@@ -821,13 +857,14 @@ class Settings {
 	 */
 	public function render_page(): void {
 		$active_tab = self::active_tab();
-		$is_prod    = 'production' === Options::get( 'environment', 'sandbox' );
+		$is_prod    = Environment::is_production();
+		$env_label  = '' === Environment::current() ? __( 'Environment not set', 'coalition-google-ucp' ) : ( $is_prod ? __( 'Production', 'coalition-google-ucp' ) : __( 'Sandbox', 'coalition-google-ucp' ) );
 		?>
 		<div class="wrap cucp-admin-wrap">
 			<h1 style="display: flex; align-items: center; gap: 10px;">
 				<?php esc_html_e( 'Google Universal Commerce Protocol (UCP)', 'coalition-google-ucp' ); ?>
-				<span style="background: <?php echo esc_attr( $is_prod ? '#46b450' : '#dba617' ); ?>; color: #fff; padding: 3px 10px; border-radius: 4px; font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.5px;">
-					<?php echo $is_prod ? esc_html__( 'Production', 'coalition-google-ucp' ) : esc_html__( 'Sandbox', 'coalition-google-ucp' ); ?>
+				<span style="background: <?php echo esc_attr( '' === Environment::current() ? '#dc3232' : ( $is_prod ? '#46b450' : '#dba617' ) ); ?>; color: #fff; padding: 3px 10px; border-radius: 4px; font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.5px;">
+					<?php echo esc_html( $env_label ); ?>
 				</span>
 			</h1>
 

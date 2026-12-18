@@ -14,8 +14,10 @@
 class WC_Stripe_Exception extends Exception {}
 
 class WC_Stripe_Mode {
+	public static bool $test = true;
+
 	public static function is_test() {
-		return true;
+		return self::$test;
 	}
 }
 
@@ -57,6 +59,7 @@ class WC_Stripe_API {
 		self::$search_fail = false;
 		self::$searches    = 0;
 		WC_Stripe_Helper::$connected = false;
+		WC_Stripe_Mode::$test        = true;
 	}
 
 	public static function retrieve( $api ) {

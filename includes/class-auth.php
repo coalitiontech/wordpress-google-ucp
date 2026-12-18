@@ -27,19 +27,12 @@ class Auth {
 	public const ROTATION_OVERLAP_DAYS = 7;
 
 	/**
-	 * Verify if HTTPS is enforced according to environment.
+	 * HTTPS in every environment; only a site on localhost may use HTTP.
 	 *
 	 * @return bool
 	 */
 	public function is_https_compliant(): bool {
-		$settings = Options::all();
-		$is_production = isset( $settings['environment'] ) && 'production' === $settings['environment'];
-
-		if ( $is_production && ! is_ssl() ) {
-			return false;
-		}
-
-		return true;
+		return Environment::https_ok();
 	}
 
 	/**
@@ -57,13 +50,10 @@ class Auth {
 	 * @return true|\WP_Error
 	 */
 	public function validate_rest_request( \WP_REST_Request $request ) {
-		// Enforce HTTPS in production.
-		if ( ! $this->is_https_compliant() ) {
-			return new \WP_Error(
-				'cucp_ssl_required',
-				__( 'HTTPS is strictly required for UCP endpoints in production mode.', 'coalition-google-ucp' ),
-				[ 'status' => 403 ]
-			);
+		// HTTPS (except localhost), an environment chosen, and a Stripe mode that matches it.
+		$problem = Environment::problem();
+		if ( null !== $problem ) {
+			return $problem;
 		}
 
 		if ( ! Secrets::has_api_key() ) {

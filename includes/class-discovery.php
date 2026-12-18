@@ -170,7 +170,7 @@ class Discovery {
 	 */
 	public static function get_payment_handlers(): array {
 		$settings      = Options::all();
-		$is_production = 'production' === ( $settings['environment'] ?? 'sandbox' );
+		$is_production = Environment::is_production();
 
 		/**
 		 * Filter the Google Pay tokenization specification (PSP-specific).

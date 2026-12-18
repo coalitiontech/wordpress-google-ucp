@@ -19,6 +19,10 @@ abstract class Cucp_Test_Case extends WP_UnitTestCase {
 		$this->set_settings( [] );
 		\Coalition\GoogleUCP\Secrets::set_api_key( self::API_KEY );
 
+		// The UCP endpoints require HTTPS (the test site is http://example.org, not localhost).
+		$_SERVER['HTTPS'] = 'on';
+		WC_Stripe_API::reset();
+
 		// Never make a real outbound HTTP request (e.g. order webhooks) from a test.
 		add_filter(
 			'pre_http_request',
@@ -36,6 +40,7 @@ abstract class Cucp_Test_Case extends WP_UnitTestCase {
 	public function tear_down(): void {
 		global $wp_rest_server;
 		$wp_rest_server = null;
+		unset( $_SERVER['HTTPS'] );
 
 		// Put the real (Stripe) adapter back after tests that swapped it.
 		Plugin::instance()->payment_handler->register_adapter( new StripePaymentAdapter() );
