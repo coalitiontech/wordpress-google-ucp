@@ -19,9 +19,10 @@ Protocol (UCP) with WooCommerce for AI-driven checkout and order management.
 
 ## Requirements
 
-- PHP 8.1+
-- WordPress 6.4+
-- WooCommerce 8.0+
+- PHP 8.2+ (developed and tested on 8.4)
+- WordPress 6.5+
+- WooCommerce 11.0+ (required by the WooCommerce Stripe Gateway, which charges Google Pay)
+- WooCommerce Stripe Gateway (connected; test or live keys)
 - WooCommerce Stripe Payment Gateway
 - OpenSSL, JSON and mbstring PHP extensions
 - HTTPS for production
@@ -40,7 +41,7 @@ Configure the following settings:
 - Environment (Sandbox or Production)
 - UCP Protocol Version (2026-04-08)
 - Google Partner ID
-- UCP Bearer API Key
+- API key (Security tab; sent by Google in the `X-API-Key` header, stored as a hash, shown once)
 - Google Pay Merchant ID
 - Session expiration
 - Privacy Policy URL
@@ -76,7 +77,7 @@ Base URL: `/wp-json/ucp/v1`
 | POST | /checkout-sessions/{id}/complete | Complete checkout |
 | POST | /checkout-sessions/{id}/cancel | Cancel checkout |
 
-Checkout endpoints require Bearer token authentication.
+Checkout endpoints require the `X-API-Key` header (Google UCP API-key authentication). The old `Authorization: Bearer <key>` form is no longer accepted.
 
 ## Plugin Structure
 
@@ -91,10 +92,12 @@ coalition-google-ucp/
 
 ## Testing
 
-Run the local verification tests from the plugin directory:
-
 ```bash
-php tests/test-local-ucp.php
+composer install
+composer test      # PHPUnit + WP_UnitTestCase (needs the ucp_test database, see AGENTS.md)
+composer lint      # PHPCS (WordPress Coding Standards)
+composer analyse   # PHPStan
+composer test:coverage   # coverage report (needs Xdebug)
 ```
 
 End-to-end checkout and payment processing should be verified

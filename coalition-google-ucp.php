@@ -3,15 +3,16 @@
  * Plugin Name: Coalition Google UCP
  * Plugin URI: https://coalitiontechnologies.com
  * Description: Production-ready implementation of the Google Universal Commerce Protocol (UCP) for WooCommerce.
- * Version: 1.0.0
+ * Version: 1.1.0
  * Author: Coalition
  * Author URI: https://coalitiontechnologies.com
  * Text Domain: coalition-google-ucp
  * Domain Path: /languages
- * Requires at least: 6.4
- * Requires PHP: 8.1
- * WC requires at least: 8.5
- * WC tested up to: 9.3
+ * Requires at least: 6.5
+ * Requires PHP: 8.2
+ * Requires Plugins: woocommerce
+ * WC requires at least: 11.0
+ * WC tested up to: 11.4
  *
  * @package Coalition\GoogleUCP
  */
@@ -21,7 +22,7 @@ namespace Coalition\GoogleUCP;
 defined( 'ABSPATH' ) || exit;
 
 // Plugin constants.
-define( 'CUCP_VERSION', '1.0.0' );
+define( 'CUCP_VERSION', '1.1.0' );
 define( 'CUCP_PLUGIN_FILE', __FILE__ );
 define( 'CUCP_PLUGIN_DIR', plugin_dir_path( __FILE__ ) );
 define( 'CUCP_PLUGIN_URL', plugin_dir_url( __FILE__ ) );
@@ -57,7 +58,7 @@ spl_autoload_register( function( $class ) {
 	$file_name = 'class-' . $kebab . '.php';
 
 	// Co-located interface and adapter classes within class-payment-handler.php.
-	if ( in_array( $raw_class, [ 'PaymentAdapterInterface', 'StripePaymentAdapter' ], true ) ) {
+	if ( in_array( $raw_class, [ 'PaymentAdapterInterface', 'StripePaymentAdapter', 'SimulatedPaymentAdapter' ], true ) ) {
 		$file_name = 'class-payment-handler.php';
 	}
 
@@ -98,6 +99,9 @@ final class Plugin {
 	public ?SessionManager $session_manager = null;
 	public ?PaymentHandler $payment_handler = null;
 	public ?OrderWebhooks $order_webhooks = null;
+	public ?SupplementaryFeed $feed = null;
+	public ?Retention $retention = null;
+	public ?Privacy $privacy = null;
 	public ?Logger $logger = null;
 	public ?Admin\Settings $settings = null;
 	public ?Admin\Diagnostics $diagnostics = null;
@@ -139,17 +143,29 @@ final class Plugin {
 			return;
 		}
 
+		// One-time upgrade: plain-text API key in cucp_settings becomes a hash in cucp_security.
+		Secrets::maybe_migrate();
+		// One-time upgrade: the single cucp_settings option becomes one option per settings tab.
+		Options::maybe_migrate();
+		// Schema migration (new tables) when the plugin was updated without reactivation.
+		Activator::maybe_upgrade();
+
 		$this->logger          = new Logger();
 		$this->auth            = new Auth();
 		$this->discovery       = new Discovery( $this->auth );
 		$this->session_manager = new SessionManager( $this->logger );
 		$this->payment_handler = new PaymentHandler( $this->logger );
+		$this->session_manager->set_reconciler( [ $this->payment_handler, 'reconcile_session' ] );
 		$this->rest_api        = new RestApi( $this->session_manager, $this->payment_handler, $this->auth, $this->logger );
 		$this->order_webhooks  = new OrderWebhooks( $this->logger, $this->auth );
+		$this->feed            = new SupplementaryFeed( $this->logger );
+		$this->retention       = new Retention( $this->logger );
+		$this->privacy         = new Privacy();
 
 		if ( is_admin() ) {
 			$this->settings    = new Admin\Settings();
 			$this->diagnostics = new Admin\Diagnostics( $this->discovery, $this->auth );
+			new Admin\ProductFields();
 		}
 	}
 
@@ -161,36 +177,36 @@ final class Plugin {
 	private function check_system_requirements(): bool {
 		global $wp_version;
 
-		// 1. PHP 8.1+ check.
-		if ( version_compare( PHP_VERSION, '8.1', '<' ) ) {
+		// 1. PHP 8.2+ check.
+		if ( version_compare( PHP_VERSION, '8.2', '<' ) ) {
 			add_action( 'admin_notices', function() {
 				?>
 				<div class="notice notice-error">
-					<p><?php esc_html_e( 'Coalition Google UCP requires PHP 8.1 or higher. Please upgrade your PHP runtime.', 'coalition-google-ucp' ); ?></p>
+					<p><?php esc_html_e( 'Coalition Google UCP requires PHP 8.2 or higher. Please upgrade your PHP runtime.', 'coalition-google-ucp' ); ?></p>
 				</div>
 				<?php
 			} );
 			return false;
 		}
 
-		// 2. WordPress 6.4+ check.
-		if ( version_compare( $wp_version, '6.4', '<' ) ) {
+		// 2. WordPress 6.5+ check.
+		if ( version_compare( $wp_version, '6.5', '<' ) ) {
 			add_action( 'admin_notices', function() {
 				?>
 				<div class="notice notice-error">
-					<p><?php esc_html_e( 'Coalition Google UCP requires WordPress 6.4 or higher.', 'coalition-google-ucp' ); ?></p>
+					<p><?php esc_html_e( 'Coalition Google UCP requires WordPress 6.5 or higher.', 'coalition-google-ucp' ); ?></p>
 				</div>
 				<?php
 			} );
 			return false;
 		}
 
-		// 3. WooCommerce active check.
-		if ( ! class_exists( 'WooCommerce' ) ) {
+		// 3. WooCommerce active and 11.0+ (the WooCommerce Stripe Gateway used for Google Pay requires it).
+		if ( ! class_exists( 'WooCommerce' ) || ! defined( 'WC_VERSION' ) || version_compare( (string) constant( 'WC_VERSION' ), '11.0', '<' ) ) {
 			add_action( 'admin_notices', function() {
 				?>
 				<div class="notice notice-error">
-					<p><?php esc_html_e( 'Coalition Google UCP requires WooCommerce to be installed and active.', 'coalition-google-ucp' ); ?></p>
+					<p><?php esc_html_e( 'Coalition Google UCP requires WooCommerce 11.0 or higher to be installed and active.', 'coalition-google-ucp' ); ?></p>
 				</div>
 				<?php
 			} );

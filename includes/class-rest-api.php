@@ -44,6 +44,9 @@ class RestApi {
 		$this->logger          = $logger;
 
 		add_action( 'rest_api_init', [ $this, 'register_routes' ] );
+		add_filter( 'rest_post_dispatch', [ $this, 'format_protocol_error' ], 10, 3 );
+		// HTTP Basic on the OAuth token endpoint carries the OAuth client, not a WordPress user.
+		add_filter( 'rest_authentication_errors', [ OAuth::class, 'allow_client_basic_auth' ], 200 );
 	}
 
 	/**
@@ -56,7 +59,7 @@ class RestApi {
 			'/checkout-sessions',
 			[
 				'methods'             => \WP_REST_Server::CREATABLE,
-				'callback'            => [ $this, 'create_session' ],
+				'callback'            => Idempotency::wrap( [ $this, 'create_session' ] ),
 				'permission_callback' => [ $this->auth, 'validate_rest_request' ],
 			]
 		);
@@ -72,13 +75,13 @@ class RestApi {
 			]
 		);
 
-		// 3. Update checkout session.
+		// 3. Update checkout session (PUT, full replacement).
 		register_rest_route(
 			self::REST_NAMESPACE,
 			'/checkout-sessions/(?P<id>[a-zA-Z0-9_\-]+)',
 			[
-				'methods'             => \WP_REST_Server::EDITABLE,
-				'callback'            => [ $this, 'update_session' ],
+				'methods'             => 'PUT',
+				'callback'            => Idempotency::wrap( [ $this, 'update_session' ] ),
 				'permission_callback' => [ $this->auth, 'validate_rest_request' ],
 			]
 		);
@@ -89,7 +92,7 @@ class RestApi {
 			'/checkout-sessions/(?P<id>[a-zA-Z0-9_\-]+)/complete',
 			[
 				'methods'             => \WP_REST_Server::CREATABLE,
-				'callback'            => [ $this, 'complete_session' ],
+				'callback'            => Idempotency::wrap( [ $this, 'complete_session' ] ),
 				'permission_callback' => [ $this->auth, 'validate_rest_request' ],
 			]
 		);
@@ -100,138 +103,313 @@ class RestApi {
 			'/checkout-sessions/(?P<id>[a-zA-Z0-9_\-]+)/cancel',
 			[
 				'methods'             => \WP_REST_Server::CREATABLE,
-				'callback'            => [ $this, 'cancel_session' ],
+				'callback'            => Idempotency::wrap( [ $this, 'cancel_session' ] ),
 				'permission_callback' => [ $this->auth, 'validate_rest_request' ],
+			]
+		);
+
+		// 6. Get order (UCP 2026-04-08 REST binding: GET /orders/{id}, operation get_order).
+		register_rest_route(
+			self::REST_NAMESPACE,
+			'/orders/(?P<id>[0-9]+)',
+			[
+				'methods'             => \WP_REST_Server::READABLE,
+				'callback'            => [ $this, 'get_order' ],
+				'permission_callback' => [ $this->auth, 'validate_rest_request' ],
+			]
+		);
+
+		// 7. OAuth 2.0 token endpoint (client_credentials). Clients authenticate in the request.
+		register_rest_route(
+			self::REST_NAMESPACE,
+			OAuth::ROUTE,
+			[
+				'methods'             => \WP_REST_Server::CREATABLE,
+				'callback'            => [ OAuth::class, 'token_endpoint' ],
+				'permission_callback' => '__return_true',
 			]
 		);
 	}
 
 	/**
+	 * GET /orders/{id}: the full order entity (same as the order webhooks), for orders placed
+	 * through UCP only. Any other order is "not found", so store orders cannot be read here.
+	 * https://ucp.dev/2026-04-08/specification/order/
+	 *
+	 * @param \WP_REST_Request $request Request.
+	 * @return \WP_REST_Response|\WP_Error
+	 */
+	public function get_order( \WP_REST_Request $request ) {
+		$order = wc_get_order( (int) $request->get_param( 'id' ) );
+		if ( ! Options::enabled( 'cap_order' ) || ! $order instanceof \WC_Order || '' === (string) $order->get_meta( '_cucp_session_id' ) ) {
+			return new \WP_Error( 'cucp_order_not_found', __( 'Order not found.', 'coalition-google-ucp' ), [ 'status' => 404 ] );
+		}
+		return new \WP_REST_Response( OrderEntity::build( $order ), 200 );
+	}
+
+	/**
+	 * Business errors (UCP messages) become HTTP 200 + messages[]; anything else stays a WP_Error
+	 * (protocol error, 4xx/5xx).
+	 *
+	 * @param \WP_Error $error Error from a domain method.
+	 * @return \WP_REST_Response|\WP_Error
+	 */
+	private function error_response( \WP_Error $error ) {
+		$payload = UcpMessages::response_from_wp_error( $error );
+		return null === $payload ? $error : new \WP_REST_Response( $payload, 200 );
+	}
+
+	/**
+	 * Protocol errors on UCP routes use the UCP body { code, content } instead of WordPress's
+	 * { code, message, data }. https://ucp.dev/2026-04-08/specification/checkout-rest/
+	 *
+	 * @param \WP_HTTP_Response $response Response.
+	 * @param \WP_REST_Server   $server   Server.
+	 * @param \WP_REST_Request  $request  Request.
+	 * @return \WP_HTTP_Response
+	 */
+	public function format_protocol_error( $response, $server, $request ) {
+		if ( $response->get_status() < 400 ) {
+			return $response;
+		}
+		if ( ! str_starts_with( (string) $request->get_route(), '/' . self::REST_NAMESPACE . '/' ) ) {
+			return $response;
+		}
+		$data = $response->get_data();
+		if ( is_array( $data ) && isset( $data['code'], $data['message'] ) ) {
+			$response->set_data(
+				[
+					'code'    => (string) $data['code'],
+					'content' => (string) $data['message'],
+				]
+			);
+		}
+		return $response;
+	}
+
+	/**
+	 * Request body as an array (JSON).
+	 *
+	 * @param \WP_REST_Request $request Request.
+	 * @return array|null Null when the body is not a JSON object.
+	 */
+	private function json_body( \WP_REST_Request $request ): ?array {
+		$body = $request->get_json_params();
+		return is_array( $body ) ? $body : null;
+	}
+
+	/**
 	 * POST /checkout-sessions handler.
 	 *
-	 * @param \WP_REST_Request $request
+	 * @param \WP_REST_Request $request Request.
 	 * @return \WP_REST_Response|\WP_Error
 	 */
 	public function create_session( \WP_REST_Request $request ) {
-		$body = $request->get_json_params();
-		if ( empty( $body ) || ! is_array( $body ) ) {
+		$body = $this->json_body( $request );
+		if ( empty( $body ) ) {
 			return new \WP_Error( 'cucp_invalid_json', __( 'Invalid or empty JSON body.', 'coalition-google-ucp' ), [ 'status' => 400 ] );
 		}
 
 		$result = $this->session_manager->create_session( $body );
 		if ( is_wp_error( $result ) ) {
-			return $result;
+			return $this->error_response( $result );
 		}
 
-		$response_payload = $this->auth->attach_legal_links( $result );
-		return new \WP_REST_Response( $response_payload, 201 );
+		return new \WP_REST_Response( Checkout::to_response( $result ), 201 );
 	}
 
 	/**
 	 * GET /checkout-sessions/{id} handler.
 	 *
-	 * @param \WP_REST_Request $request
+	 * @param \WP_REST_Request $request Request.
 	 * @return \WP_REST_Response|\WP_Error
 	 */
 	public function get_session( \WP_REST_Request $request ) {
-		$session_id = sanitize_text_field( $request->get_param( 'id' ) );
-		$session = $this->session_manager->get_session( $session_id );
-
+		$session = $this->session_manager->get_session( sanitize_text_field( $request->get_param( 'id' ) ) );
 		if ( is_wp_error( $session ) ) {
 			return $session;
 		}
 
-		$response_payload = $this->auth->attach_legal_links( $session );
-		return new \WP_REST_Response( $response_payload, 200 );
+		return new \WP_REST_Response( Checkout::to_response( $session ), 200 );
 	}
 
 	/**
-	 * PUT /checkout-sessions/{id} handler.
+	 * PUT /checkout-sessions/{id} handler (full replacement).
 	 *
-	 * @param \WP_REST_Request $request
+	 * @param \WP_REST_Request $request Request.
 	 * @return \WP_REST_Response|\WP_Error
 	 */
 	public function update_session( \WP_REST_Request $request ) {
-		$session_id = sanitize_text_field( $request->get_param( 'id' ) );
-		$body = $request->get_json_params();
-
-		if ( empty( $body ) || ! is_array( $body ) ) {
+		$body = $this->json_body( $request );
+		if ( empty( $body ) ) {
 			return new \WP_Error( 'cucp_invalid_json', __( 'Invalid or empty JSON body.', 'coalition-google-ucp' ), [ 'status' => 400 ] );
 		}
 
-		$updated = $this->session_manager->update_session( $session_id, $body );
+		$updated = $this->session_manager->update_session( sanitize_text_field( $request->get_param( 'id' ) ), $body );
 		if ( is_wp_error( $updated ) ) {
-			return $updated;
+			return $this->error_response( $updated );
 		}
 
-		$response_payload = $this->auth->attach_legal_links( $updated );
-		return new \WP_REST_Response( $response_payload, 200 );
+		return new \WP_REST_Response( Checkout::to_response( $updated ), 200 );
 	}
 
 	/**
 	 * POST /checkout-sessions/{id}/complete handler.
 	 *
-	 * @param \WP_REST_Request $request
+	 * @param \WP_REST_Request $request Request.
 	 * @return \WP_REST_Response|\WP_Error
+	 * @throws \Throwable Re-thrown after logging; the session claim is kept.
 	 */
 	public function complete_session( \WP_REST_Request $request ) {
 		$session_id = sanitize_text_field( $request->get_param( 'id' ) );
-		$body = $request->get_json_params() ?: [];
+		$body       = $this->json_body( $request ) ?? [];
 
 		$session = $this->session_manager->get_session( $session_id );
 		if ( is_wp_error( $session ) ) {
 			return $session;
 		}
 
-		if ( SessionManager::STATUS_COMPLETED === $session['status'] ) {
-			return new \WP_Error( 'cucp_already_completed', __( 'This session has already been completed.', 'coalition-google-ucp' ), [ 'status' => 400 ] );
+		// A claim older than the lock timeout is stuck (crash, timeout or unknown payment outcome):
+		// reconcile it with the payment gateway before anything else.
+		if ( SessionManager::STATUS_COMPLETE_IN_PROGRESS === $session['status']
+			&& ! in_array( $this->session_manager->recover_stuck_session( $session_id ), [ 'too_recent', 'unknown' ], true ) ) {
+			$session = $this->session_manager->get_session( $session_id );
+			if ( is_wp_error( $session ) ) {
+				return $session;
+			}
 		}
 
-		// Delegate payment processing and order creation to PaymentHandler.
-		$completion_result = $this->payment_handler->process_payment_and_create_order( $session, $body );
+		// Already completed: return the completed checkout again (safe retry, no second charge).
+		if ( SessionManager::STATUS_COMPLETED === $session['status'] ) {
+			return new \WP_REST_Response( Checkout::to_response( $session ), 200 );
+		}
+		if ( SessionManager::STATUS_CANCELED === $session['status'] ) {
+			return new \WP_Error( 'cucp_session_closed', __( 'This session has been canceled or has expired.', 'coalition-google-ucp' ), [ 'status' => 409 ] );
+		}
+		// Not ready (e.g. missing address or buyer email): return the checkout as it is.
+		if ( SessionManager::STATUS_READY_FOR_COMPLETE !== $session['status'] && SessionManager::STATUS_COMPLETE_IN_PROGRESS !== $session['status'] ) {
+			return new \WP_REST_Response( Checkout::to_response( $session ), 200 );
+		}
+
+		// Re-check stock and prices with WooCommerce before taking money.
+		if ( SessionManager::STATUS_READY_FOR_COMPLETE === $session['status'] ) {
+			$checked = $this->session_manager->revalidate_for_completion( $session );
+			if ( is_wp_error( $checked ) ) {
+				return $this->error_response( $checked );
+			}
+			if ( ! empty( $checked['changed'] ) ) {
+				return new \WP_REST_Response( Checkout::to_response( $checked ), 200 );
+			}
+		}
+
+		// Atomic claim: only one request may run payment + order creation for a session, and only
+		// for the session version read above (a PUT in between makes the claim fail).
+		$previous_status = (string) $session['status'];
+		if ( SessionManager::STATUS_COMPLETE_IN_PROGRESS === $previous_status ) {
+			$this->logger->warning( 'Concurrent or repeated /complete rejected', [ 'session_id' => $session_id ] );
+			return new \WP_Error( 'cucp_complete_in_progress', __( 'This session is already being completed.', 'coalition-google-ucp' ), [ 'status' => 409 ] );
+		}
+		$read_version = (int) ( $session['row_version'] ?? 0 );
+		if ( ! $this->session_manager->claim_for_completion( $session_id, $previous_status, $read_version ) ) {
+			return $this->claim_lost_response( $session_id );
+		}
+		// The claim moved the row to the next version: that is the claim this request holds. The
+		// payment handler re-checks it before charging and before marking the order paid.
+		$claim_version            = $read_version + 1;
+		$session['row_version']   = $claim_version;
+		$session['claim_version'] = $claim_version;
+
+		try {
+			$completion_result = $this->payment_handler->process_payment_and_create_order( $session, $body );
+		} catch ( \Throwable $e ) {
+			// Unknown outcome: keep the claim until the lock timeout, then recover_stuck_session() decides.
+			$this->logger->error( 'Exception during /complete; session left in complete_in_progress until the lock timeout', [ 'session_id' => $session_id ] );
+			throw $e;
+		}
 
 		if ( is_wp_error( $completion_result ) ) {
+			$this->session_manager->release_completion_claim( $session_id, $previous_status, $claim_version );
 			return $completion_result;
 		}
 
-		// Check if payment was declined (Soft Decline per Section 4).
-		// When declined, PaymentHandler returns a structured error payload with HTTP 200.
-		if ( ! empty( $completion_result['is_decline'] ) ) {
+		// The claim was taken over (stuck-session recovery) before charging or before the order
+		// was marked paid: this request completes nothing and leaves the session to its new owner.
+		if ( ! empty( $completion_result['claim_lost'] ) ) {
+			return $this->claim_lost_response( $session_id );
+		}
+
+		// Unknown outcome (gateway timeout or outage): keep the claim; the session is reconciled with
+		// the gateway after the lock timeout (cron sweep or next /complete). The platform sees
+		// complete_in_progress and can follow it with GET.
+		if ( ! empty( $completion_result['is_payment_unknown'] ) ) {
+			$pending = $this->session_manager->get_session( $session_id );
+			return is_wp_error( $pending ) ? $pending : new \WP_REST_Response( Checkout::to_response( $pending ), 200 );
+		}
+
+		// Payment declined or failed: Google requires HTTP 200 + messages[] for payment errors.
+		if ( ! empty( $completion_result['is_payment_error'] ) ) {
+			if ( ! empty( $completion_result['advance_attempt'] ) && $this->session_manager->advance_payment_attempt( $session_id, $claim_version ) > 0 ) {
+				++$claim_version;
+			}
+			$this->session_manager->release_completion_claim( $session_id, $previous_status, $claim_version );
 			return new \WP_REST_Response( $completion_result['payload'], 200 );
 		}
 
-		// Mark session completed in DB.
-		$order_id = $completion_result['order_id'];
-		$this->session_manager->mark_completed( $session_id, $order_id );
+		$this->session_manager->mark_completed( $session_id, (int) $completion_result['order_id'] );
 
-		$response_payload = [
-			'status'     => SessionManager::STATUS_COMPLETED,
-			'session_id' => $session_id,
-			'order_id'   => (string) $order_id,
-			'order_number'=> (string) $completion_result['order_number'],
-			'order_url'  => $completion_result['order_url'],
-			'totals'     => $session['totals'],
-		];
+		$completed = $this->session_manager->get_session( $session_id );
+		if ( is_wp_error( $completed ) ) {
+			return $completed;
+		}
+		return new \WP_REST_Response( Checkout::to_response( $completed ), 200 );
+	}
 
-		$response_payload = $this->auth->attach_legal_links( $response_payload );
-		return new \WP_REST_Response( $response_payload, 200 );
+	/**
+	 * Answer for a /complete whose claim failed after the session was read: another /complete
+	 * got there first (409), the session was canceled (409), or it was changed (e.g. a PUT) and
+	 * the current checkout is returned for review. Also used when the claim was taken over during
+	 * the payment (stuck-session recovery): nothing is completed by this request, and a charge that
+	 * landed anyway is recorded on its order and linked by the next attempt, never repeated.
+	 *
+	 * @param string $session_id Session id.
+	 * @return \WP_REST_Response|\WP_Error
+	 */
+	private function claim_lost_response( string $session_id ) {
+		$current = $this->session_manager->get_session( $session_id );
+		if ( is_wp_error( $current ) ) {
+			return $current;
+		}
+		if ( SessionManager::STATUS_COMPLETE_IN_PROGRESS === $current['status'] ) {
+			$this->logger->warning( 'Concurrent or repeated /complete rejected', [ 'session_id' => $session_id ] );
+			return new \WP_Error( 'cucp_complete_in_progress', __( 'This session is already being completed.', 'coalition-google-ucp' ), [ 'status' => 409 ] );
+		}
+		if ( SessionManager::STATUS_CANCELED === $current['status'] ) {
+			return new \WP_Error( 'cucp_session_closed', __( 'This session has been canceled or has expired.', 'coalition-google-ucp' ), [ 'status' => 409 ] );
+		}
+		if ( SessionManager::STATUS_COMPLETED !== $current['status'] ) {
+			$this->logger->info( 'Checkout changed during /complete; not charged', [ 'session_id' => $session_id ] );
+			$current['messages']   = (array) ( $current['messages'] ?? [] );
+			$current['messages'][] = [
+				'type'    => 'warning',
+				'code'    => 'checkout_changed',
+				'content' => __( 'The checkout changed while it was being completed. Review it and complete again.', 'coalition-google-ucp' ),
+			];
+		}
+		return new \WP_REST_Response( Checkout::to_response( $current ), 200 );
 	}
 
 	/**
 	 * POST /checkout-sessions/{id}/cancel handler.
 	 *
-	 * @param \WP_REST_Request $request
+	 * @param \WP_REST_Request $request Request.
 	 * @return \WP_REST_Response|\WP_Error
 	 */
 	public function cancel_session( \WP_REST_Request $request ) {
-		$session_id = sanitize_text_field( $request->get_param( 'id' ) );
-		$cancelled = $this->session_manager->cancel_session( $session_id );
-
+		$cancelled = $this->session_manager->cancel_session( sanitize_text_field( $request->get_param( 'id' ) ) );
 		if ( is_wp_error( $cancelled ) ) {
 			return $cancelled;
 		}
 
-		$response_payload = $this->auth->attach_legal_links( $cancelled );
-		return new \WP_REST_Response( $response_payload, 200 );
+		return new \WP_REST_Response( Checkout::to_response( $cancelled ), 200 );
 	}
 }

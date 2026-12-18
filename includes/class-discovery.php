@@ -77,63 +77,169 @@ class Discovery {
 	}
 
 	/**
-	 * Build and return the UCP discovery profile payload.
+	 * UCP spec version this profile describes.
+	 */
+	public const UCP_VERSION = '2026-04-08';
+
+	/**
+	 * Google Pay payment handler: namespace, handler version, and our handler instance id.
+	 * The platform sends the id back as payment.instruments[].handler_id.
+	 */
+	public const GPAY_NAMESPACE       = 'com.google.pay';
+	public const GPAY_HANDLER_VERSION = '2026-01-23';
+	public const GPAY_HANDLER_ID      = 'gpay';
+
+	/**
+	 * Build the business profile served at /.well-known/ucp (UCP 2026-04-08 shape).
+	 *
+	 * Capabilities: checkout, plus the fulfillment and discount extensions and order when switched
+	 * on (Capabilities tab). Cart,
+	 * catalog and identity linking are out of scope and never advertised.
+	 * https://developers.google.com/merchant/ucp/implementation/2026-04-08/publish-profile
+	 * https://ucp.dev/2026-04-08/specification/overview/
 	 *
 	 * @return array
 	 */
 	public function get_profile_data(): array {
-		$settings = get_option( 'cucp_settings', [] );
+		$version = self::UCP_VERSION;
 
-		$version = ! empty( $settings['ucp_version'] ) ? $settings['ucp_version'] : '2026-04-08';
-		$partner_id = ! empty( $settings['partner_id'] ) ? $settings['partner_id'] : '';
-		$gpay_merchant_id = ! empty( $settings['gpay_merchant_id'] ) ? $settings['gpay_merchant_id'] : '';
+		$capability = static fn( string $name, ?string $extends = null ): array => [ self::capability_entry( $name, $extends ) ];
 
-		// Core capabilities.
-		$capabilities = [ 'checkout', 'fulfillment', 'order' ];
-		if ( ! empty( $settings['enable_cart'] ) && 'yes' === $settings['enable_cart'] ) {
-			$capabilities[] = 'cart';
+		$profile = [
+			'ucp'          => [
+				'version'          => $version,
+				'services'         => [
+					'dev.ucp.shopping' => [
+						[
+							'version'   => $version,
+							'spec'      => 'https://ucp.dev/' . $version . '/specification/overview',
+							'transport' => 'rest',
+							'endpoint'  => untrailingslashit( rest_url( RestApi::REST_NAMESPACE ) ),
+							'schema'    => 'https://ucp.dev/' . $version . '/services/shopping/rest.openapi.json',
+						],
+					],
+				],
+				'capabilities'     => array_filter(
+					[
+						'dev.ucp.shopping.checkout'    => $capability( 'checkout' ),
+						'dev.ucp.shopping.fulfillment' => Options::enabled( 'cap_fulfillment' ) ? $capability( 'fulfillment', 'dev.ucp.shopping.checkout' ) : null,
+						'dev.ucp.shopping.discount'    => Options::enabled( 'cap_discount' ) ? $capability( 'discount', 'dev.ucp.shopping.checkout' ) : null,
+						'dev.ucp.shopping.order'       => Options::enabled( 'cap_order' ) ? $capability( 'order' ) : null,
+					]
+				),
+				'payment_handlers' => self::get_payment_handlers(),
+			],
+			'signing_keys' => $this->auth->get_public_jwks(),
+		];
+
+		/**
+		 * Filter the full business profile before it is served.
+		 *
+		 * @param array $profile Profile.
+		 */
+		return apply_filters( 'cucp_discovery_profile', $profile );
+	}
+
+	/**
+	 * One capability entry (version, spec, schema, extends), as in the profile. Responses carry the
+	 * same entries so they are self-describing (ucp-schema composes the schemas from them).
+	 *
+	 * @param string      $name    Short name: checkout, fulfillment, discount, order.
+	 * @param string|null $extends Parent capability for extensions.
+	 * @return array
+	 */
+	public static function capability_entry( string $name, ?string $extends = null ): array {
+		$entry = [
+			'version' => self::UCP_VERSION,
+			'spec'    => 'https://ucp.dev/' . self::UCP_VERSION . '/specification/' . $name,
+			'schema'  => 'https://ucp.dev/' . self::UCP_VERSION . '/schemas/shopping/' . $name . '.json',
+		];
+		if ( null !== $extends ) {
+			$entry['extends'] = $extends;
 		}
-		if ( ! empty( $settings['enable_identity'] ) && 'yes' === $settings['enable_identity'] ) {
-			$capabilities[] = 'identity_linking';
-		}
+		return $entry;
+	}
 
-		// Payment handlers.
-		$payment_handlers = [
-			[
-				'id'                   => 'google_pay',
-				'type'                 => 'PAYMENT_METHOD_CARD',
-				'supported_networks'   => [ 'VISA', 'MASTERCARD', 'AMEX', 'DISCOVER' ],
-				'supported_auth_methods'=> [ 'PAN_ONLY', 'CRYPTOGRAM_3DS' ],
-				'gateway'              => 'stripe',
-				'merchant_id'          => $gpay_merchant_id,
+	/**
+	 * Payment handlers registry (map keyed by handler namespace). Google Pay only.
+	 *
+	 * Tokenization is for Stripe (WooCommerce Stripe Gateway plugin): gateway "stripe", the
+	 * Stripe API version and the publishable key of the active Stripe mode.
+	 *
+	 * @return array
+	 */
+	public static function get_payment_handlers(): array {
+		$settings      = Options::all();
+		$is_production = Environment::is_production();
+
+		/**
+		 * Filter the Google Pay tokenization specification (PSP-specific).
+		 *
+		 * @param array $spec Tokenization specification.
+		 */
+		$tokenization = apply_filters(
+			'cucp_gpay_tokenization_specification',
+			StripePaymentAdapter::tokenization_specification()
+		);
+
+		$config = [
+			'api_version'             => 2,
+			'api_version_minor'       => 0,
+			'environment'             => $is_production ? 'PRODUCTION' : 'TEST',
+			'merchant_info'           => [
+				'merchant_name'   => wp_specialchars_decode( get_bloginfo( 'name' ), ENT_QUOTES ),
+				'merchant_id'     => (string) ( $settings['gpay_merchant_id'] ?? '' ),
+				'merchant_origin' => (string) wp_parse_url( home_url(), PHP_URL_HOST ),
+			],
+			'allowed_payment_methods' => [
+				[
+					'type'                       => 'CARD',
+					'parameters'                 => [
+						'allowed_auth_methods'       => [ 'PAN_ONLY', 'CRYPTOGRAM_3DS' ],
+						'allowed_card_networks'      => [ 'AMEX', 'DISCOVER', 'JCB', 'MASTERCARD', 'VISA' ],
+						'billing_address_required'   => true,
+						'billing_address_parameters' => [
+							'format'                => 'FULL',
+							'phone_number_required' => true,
+						],
+					],
+					'tokenization_specification' => $tokenization,
+				],
 			],
 		];
 
-		// Allow third-party payment adapters to register or filter payment handlers.
-		$payment_handlers = apply_filters( 'cucp_discovery_payment_handlers', $payment_handlers );
-
-		// Public JWK keys.
-		$public_keys = $this->auth->get_public_jwks();
-
-		// Privacy & Terms URLs.
-		$privacy_url = ! empty( $settings['privacy_policy_url'] ) ? $settings['privacy_policy_url'] : get_privacy_policy_url();
-		$terms_url   = ! empty( $settings['terms_of_service_url'] ) ? $settings['terms_of_service_url'] : wc_get_page_permalink( 'terms' );
-
-		return [
-			'version'          => $version,
-			'partner_id'       => $partner_id,
-			'capabilities'     => $capabilities,
-			'service'          => [
-				'base_url'     => rest_url( 'ucp/v1' ),
-				'protocol'     => 'REST',
-			],
-			'payment_handlers' => $payment_handlers,
-			'keys'             => $public_keys,
-			'legal'            => [
-				'privacy_policy_url'   => esc_url_raw( $privacy_url ),
-				'terms_of_service_url' => esc_url_raw( $terms_url ),
+		$handlers = [
+			self::GPAY_NAMESPACE => [
+				[
+					'id'      => self::GPAY_HANDLER_ID,
+					'version' => self::GPAY_HANDLER_VERSION,
+					'spec'    => 'https://pay.google.com/gp/p/ucp/' . self::GPAY_HANDLER_VERSION . '/',
+					'schema'  => 'https://pay.google.com/gp/p/ucp/' . self::GPAY_HANDLER_VERSION . '/schemas/config.json',
+					/**
+					 * Filter the Google Pay handler config (networks, auth methods, ...).
+					 *
+					 * @param array $config Handler config.
+					 */
+					'config'  => apply_filters( 'cucp_gpay_handler_config', $config ),
+				],
 			],
 		];
+
+		/**
+		 * Filter the payment handlers registry (map keyed by namespace).
+		 *
+		 * @param array $handlers Handlers.
+		 */
+		return apply_filters( 'cucp_discovery_payment_handlers', $handlers );
+	}
+
+	/**
+	 * Profile cache lifetime (General tab), 60 s to 1 day.
+	 *
+	 * @return int
+	 */
+	public static function cache_seconds(): int {
+		return max( 60, min( DAY_IN_SECONDS, (int) Options::value( 'profile_cache_seconds' ) ) );
 	}
 
 	/**
@@ -145,7 +251,7 @@ class Discovery {
 		// Apply security and caching headers.
 		if ( ! headers_sent() ) {
 			header( 'Content-Type: application/json; charset=utf-8' );
-			header( 'Cache-Control: public, max-age=3600, stale-while-revalidate=86400' );
+			header( 'Cache-Control: public, max-age=' . self::cache_seconds() ); // UCP: public, max-age >= 60.
 			header( 'Access-Control-Allow-Origin: *' );
 			header( 'Access-Control-Allow-Methods: GET, OPTIONS' );
 			header( 'X-Content-Type-Options: nosniff' );

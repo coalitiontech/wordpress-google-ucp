@@ -1,0 +1,20 @@
+includes:
+	- phpstan-baseline.neon
+
+parameters:
+	level: 5
+	paths:
+		- coalition-google-ucp.php
+		- uninstall.php
+		- includes
+		- admin
+	bootstrapFiles:
+		- vendor/php-stubs/woocommerce-stubs/woocommerce-stubs.php
+		- vendor/php-stubs/woocommerce-stubs/woocommerce-packages-stubs.php
+	scanFiles:
+		- tests/phpstan-constants.php
+	dynamicConstantNames:
+		- CUCP_ENCRYPTION_KEY
+		- CUCP_API_KEY
+		- CUCP_WEBHOOK_API_KEY
+		- WC_VERSION

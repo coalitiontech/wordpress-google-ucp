@@ -1,0 +1,67 @@
+{
+	"name": "coalition/google-ucp",
+	"description": "Coalition Google UCP: Google Universal Commerce Protocol for WooCommerce (dev tooling only; no runtime dependencies).",
+	"type": "wordpress-plugin",
+	"license": "GPL-2.0-or-later",
+	"require": {
+		"php": ">=8.2"
+	},
+	"require-dev": {
+		"dealerdirect/phpcodesniffer-composer-installer": "^1.0",
+		"php-stubs/woocommerce-stubs": "^10.8",
+		"phpcompatibility/phpcompatibility-wp": "^2.1",
+		"phpstan/extension-installer": "^1.4",
+		"phpstan/phpstan": "^2.1",
+		"phpunit/phpunit": "^9.6",
+		"szepeviktor/phpstan-wordpress": "^2.0",
+		"wp-coding-standards/wpcs": "^3.1",
+		"wp-phpunit/wp-phpunit": "^7.2",
+		"yoast/phpunit-polyfills": "^2.0 || ^3.0"
+	},
+	"config": {
+		"platform": {
+			"php": "8.2.99"
+		},
+		"sort-packages": true,
+		"allow-plugins": {
+			"dealerdirect/phpcodesniffer-composer-installer": true,
+			"phpstan/extension-installer": true
+		}
+	},
+	"scripts": {
+		"test": [
+			"@putenv XDEBUG_MODE=off",
+			"phpunit"
+		],
+		"test:stripe-live": [
+			"Composer\\Config::disableProcessTimeout",
+			"@putenv XDEBUG_MODE=off",
+			"@putenv CUCP_STRIPE_LIVE=1",
+			"phpunit --group stripe-live"
+		],
+		"test:coverage": [
+			"Composer\\Config::disableProcessTimeout",
+			"@putenv XDEBUG_MODE=coverage",
+			"phpunit --coverage-text --coverage-html .phpunit.cache/coverage"
+		],
+		"lint": [
+			"@putenv XDEBUG_MODE=off",
+			"phpcs"
+		],
+		"lint:fix": [
+			"@putenv XDEBUG_MODE=off",
+			"phpcbf"
+		],
+		"analyse": [
+			"@putenv XDEBUG_MODE=off",
+			"phpstan analyse --memory-limit=1G"
+		]
+	},
+	"scripts-descriptions": {
+		"test": "Run the PHPUnit suite (WP_UnitTestCase; needs the ucp_test database). Xdebug is switched off for speed.",
+		"test:coverage": "PHPUnit with code coverage (needs Xdebug; report in .phpunit.cache/coverage/index.html).",
+		"lint": "PHPCS with WordPress Coding Standards.",
+		"lint:fix": "Auto-fix PHPCS violations (rewrites files; review the diff).",
+		"analyse": "PHPStan static analysis."
+	}
+}

@@ -1,0 +1,44 @@
+parameters:
+	ignoreErrors:
+		-
+			message: '#^Property Coalition\\GoogleUCP\\Admin\\Diagnostics\:\:\$auth is never read, only written\.$#'
+			identifier: property.onlyWritten
+			count: 1
+			path: admin/class-diagnostics.php
+
+		-
+			message: '#^Right side of && is always true\.$#'
+			identifier: booleanAnd.rightAlwaysTrue
+			count: 1
+			path: admin/class-diagnostics.php
+
+		-
+			message: '#^Right side of && is always true\.$#'
+			identifier: booleanAnd.rightAlwaysTrue
+			count: 2
+			path: admin/class-settings.php
+
+		-
+			message: '#^If condition is always false\.$#'
+			identifier: if.alwaysFalse
+			count: 1
+			path: coalition-google-ucp.php
+
+		-
+			message: '#^Property Coalition\\GoogleUCP\\Logger\:\:\$wc_logger \(WC_Logger\|null\) does not accept WC_Logger_Interface\.$#'
+			identifier: assign.propertyType
+			count: 1
+			path: includes/class-logger.php
+
+		-
+			message: '#^Call to static method get_stripe_amount\(\) on an unknown class WC_Stripe_Helper\.$#'
+			identifier: class.notFound
+			count: 1
+			path: includes/class-payment-handler.php
+
+		-
+			message: '#^Call to static method request\(\) on an unknown class WC_Stripe_API\.$#'
+			identifier: class.notFound
+			count: 1
+			path: includes/class-payment-handler.php
+

@@ -1,0 +1,30 @@
+<?xml version="1.0"?>
+<phpunit
+	bootstrap="tests/bootstrap.php"
+	backupGlobals="false"
+	colors="true"
+	convertErrorsToExceptions="true"
+	convertNoticesToExceptions="true"
+	convertWarningsToExceptions="true"
+	convertDeprecationsToExceptions="false"
+	cacheResultFile=".phpunit.result.cache"
+>
+	<testsuites>
+		<testsuite name="coalition-google-ucp">
+			<directory prefix="test-" suffix=".php">./tests/phpunit/</directory>
+		</testsuite>
+	</testsuites>
+	<groups>
+		<exclude>
+			<!-- Real Stripe TEST-mode calls: only with `composer test:stripe-live` (see tests/bootstrap.php). -->
+			<group>stripe-live</group>
+		</exclude>
+	</groups>
+	<coverage processUncoveredFiles="true">
+		<include>
+			<file>./coalition-google-ucp.php</file>
+			<directory suffix=".php">./includes</directory>
+			<directory suffix=".php">./admin</directory>
+		</include>
+	</coverage>
+</phpunit>
