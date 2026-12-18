@@ -52,10 +52,48 @@ if ( ! is_file( $cucp_wc_dir . '/woocommerce.php' ) ) {
 // Keep tests hermetic: no WooCommerce log files written into the site's uploads folder.
 tests_add_filter( 'woocommerce_register_log_handlers', '__return_empty_array' );
 
+/*
+ * Stripe. By default the WooCommerce Stripe Gateway is replaced by offline stubs
+ * (tests/phpunit/stubs). Real Stripe TEST mode only on demand: CUCP_STRIPE_LIVE=1 with
+ * CUCP_STRIPE_TEST_SK (sk_test_...) and CUCP_STRIPE_TEST_PK (pk_test_...) loads the real plugin
+ * (sibling folder or CUCP_STRIPE_PATH); run with `composer test:stripe-live`. Keys stay in
+ * memory: the Stripe settings option is filtered, never stored. Live keys are refused.
+ */
+$cucp_stripe_live = '1' === getenv( 'CUCP_STRIPE_LIVE' );
+$cucp_stripe_dir  = '';
+if ( $cucp_stripe_live ) {
+	$cucp_sk = (string) getenv( 'CUCP_STRIPE_TEST_SK' );
+	$cucp_pk = (string) getenv( 'CUCP_STRIPE_TEST_PK' );
+	if ( ! str_starts_with( $cucp_sk, 'sk_test_' ) || ! str_starts_with( $cucp_pk, 'pk_test_' ) ) {
+		fwrite( STDERR, "CUCP tests: CUCP_STRIPE_LIVE=1 needs Stripe TEST keys in CUCP_STRIPE_TEST_SK (sk_test_...) and CUCP_STRIPE_TEST_PK (pk_test_...).\n" );
+		exit( 1 );
+	}
+	$cucp_stripe_dir = rtrim( str_replace( '\\', '/', (string) ( getenv( 'CUCP_STRIPE_PATH' ) ?: dirname( $cucp_plugin_dir ) . '/woocommerce-gateway-stripe' ) ), '/' );
+	if ( ! is_file( $cucp_stripe_dir . '/woocommerce-gateway-stripe.php' ) ) {
+		fwrite( STDERR, "CUCP tests: WooCommerce Stripe Gateway not found at {$cucp_stripe_dir}. Set CUCP_STRIPE_PATH.\n" );
+		exit( 1 );
+	}
+	tests_add_filter(
+		'pre_option_woocommerce_stripe_settings',
+		static fn() => [
+			'enabled'              => 'yes',
+			'testmode'             => 'yes',
+			'test_publishable_key' => $cucp_pk,
+			'test_secret_key'      => $cucp_sk,
+			'publishable_key'      => '',
+			'secret_key'           => '',
+			'logging'              => 'no',
+		]
+	);
+}
+
 tests_add_filter(
 	'muplugins_loaded',
-	static function () use ( $cucp_wc_dir, $cucp_plugin_dir ): void {
+	static function () use ( $cucp_wc_dir, $cucp_plugin_dir, $cucp_stripe_live, $cucp_stripe_dir ): void {
 		require_once $cucp_wc_dir . '/woocommerce.php';
+		if ( $cucp_stripe_live ) {
+			require_once $cucp_stripe_dir . '/woocommerce-gateway-stripe.php';
+		}
 		require_once $cucp_plugin_dir . '/coalition-google-ucp.php';
 	}
 );
@@ -92,3 +130,6 @@ require_once $cucp_plugin_dir . '/vendor/wp-phpunit/wp-phpunit/includes/bootstra
 
 require_once __DIR__ . '/phpunit/class-cucp-test-case.php';
 require_once __DIR__ . '/phpunit/class-cucp-fakes.php';
+if ( ! $cucp_stripe_live ) {
+	require_once __DIR__ . '/phpunit/stubs/class-wc-stripe-stubs.php';
+}

@@ -99,10 +99,9 @@ class Settings {
 			SupplementaryFeed::reschedule();
 			$this->start_feed_build();
 			add_settings_error( 'cucp_messages', 'cucp_saved', __( 'Google UCP settings updated successfully.', 'coalition-google-ucp' ), 'updated' );
-		}
-
-		// Supplementary feed: generate now / new secret URL.
-		if ( isset( $_POST['cucp_feed_action'] ) ) {
+		} elseif ( isset( $_POST['cucp_feed_action'] ) ) {
+			// Supplementary feed: generate now / new secret URL. (One chain: exactly one form is handled
+			// per request, so saving one tab never runs another tab's save with empty fields.)
 			check_admin_referer( 'cucp_feed_action', 'cucp_feed_nonce' );
 			if ( 'rotate' === sanitize_key( wp_unslash( $_POST['cucp_feed_action'] ) ) ) {
 				SupplementaryFeed::rotate_token();

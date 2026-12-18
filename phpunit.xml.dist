@@ -14,6 +14,12 @@
 			<directory prefix="test-" suffix=".php">./tests/phpunit/</directory>
 		</testsuite>
 	</testsuites>
+	<groups>
+		<exclude>
+			<!-- Real Stripe TEST-mode calls: only with `composer test:stripe-live` (see tests/bootstrap.php). -->
+			<group>stripe-live</group>
+		</exclude>
+	</groups>
 	<coverage processUncoveredFiles="true">
 		<include>
 			<file>./coalition-google-ucp.php</file>

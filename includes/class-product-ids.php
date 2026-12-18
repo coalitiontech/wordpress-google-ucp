@@ -128,17 +128,58 @@ final class ProductIds {
 	 * @return \WC_Product|null
 	 */
 	private static function by_format( string $item_id ): ?\WC_Product {
-		$pattern = '/^' . strtr( preg_quote( self::format(), '/' ), array_combine( array_map( static fn( $p ) => preg_quote( $p, '/' ), array_keys( self::PLACEHOLDERS ) ), self::PLACEHOLDERS ) ) . '$/u';
-		if ( ! preg_match( $pattern, $item_id, $m ) ) {
+		if ( ! preg_match( self::pattern(), $item_id, $m ) ) {
 			return null;
 		}
 		if ( ! empty( $m['id'] ) ) {
 			$product = wc_get_product( (int) $m['id'] );
-		} elseif ( ! empty( $m['sku'] ) ) {
-			$product = wc_get_product( wc_get_product_id_by_sku( $m['sku'] ) );
-		} else {
+			return $product instanceof \WC_Product ? $product : null;
+		}
+		if ( empty( $m['sku'] ) ) {
 			return null;
 		}
+		$product = self::by_sku( $m['sku'] );
+		if ( $product instanceof \WC_Product && self::external_id( $product ) === $item_id ) {
+			return $product;
+		}
+		// A SKU that contains the template's separator (e.g. "shop-{parent_sku}-{sku}" with SKU
+		// "MUG-1") makes the split ambiguous: try every SKU length; the rebuilt id confirms the match.
+		$length = mb_strlen( $item_id );
+		for ( $n = 1; $n <= $length; $n++ ) {
+			if ( preg_match( self::pattern( '(?P<sku>.{' . $n . '})' ), $item_id, $alt ) && $alt['sku'] !== $m['sku'] ) {
+				$product = self::by_sku( $alt['sku'] );
+				if ( $product instanceof \WC_Product && self::external_id( $product ) === $item_id ) {
+					return $product;
+				}
+			}
+		}
+		return null;
+	}
+
+	/**
+	 * Regex for the id template.
+	 *
+	 * @param string|null $sku_group Replacement for the {sku} group (null: lazy match).
+	 * @return string
+	 */
+	private static function pattern( ?string $sku_group = null ): string {
+		$groups = self::PLACEHOLDERS;
+		if ( null !== $sku_group ) {
+			$groups['{sku}'] = $sku_group;
+		}
+		$quoted = array_combine( array_map( static fn( $p ) => preg_quote( $p, '/' ), array_keys( $groups ) ), $groups );
+		return '/^' . strtr( preg_quote( self::format(), '/' ), $quoted ) . '$/u';
+	}
+
+	/**
+	 * Product by SKU.
+	 *
+	 * @param string $sku SKU.
+	 * @return \WC_Product|null
+	 */
+	private static function by_sku( string $sku ): ?\WC_Product {
+		$id      = wc_get_product_id_by_sku( $sku );
+		$product = $id ? wc_get_product( $id ) : null;
 		return $product instanceof \WC_Product ? $product : null;
 	}
 

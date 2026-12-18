@@ -1,0 +1,165 @@
+<?php
+/**
+ * Step 6 against real Stripe TEST mode through the WooCommerce Stripe Gateway plugin.
+ *
+ * Not part of `composer test`. Run on demand with Stripe test keys in the environment:
+ *     CUCP_STRIPE_TEST_SK=sk_test_... CUCP_STRIPE_TEST_PK=pk_test_... composer test:stripe-live
+ * The bootstrap refuses anything but sk_test_/pk_test_ keys. Only api.stripe.com is reachable.
+ *
+ * @package Coalition\GoogleUCP
+ * @group stripe-live
+ */
+
+use Coalition\GoogleUCP\Plugin;
+use Coalition\GoogleUCP\SessionManager;
+use Coalition\GoogleUCP\StripePaymentAdapter;
+
+/**
+ * @group stripe-live
+ */
+class Test_Stripe_Live extends Cucp_Test_Case {
+
+	public function set_up(): void {
+		parent::set_up();
+		if ( '1' !== getenv( 'CUCP_STRIPE_LIVE' ) || property_exists( 'WC_Stripe_API', 'calls' ) ) {
+			$this->markTestSkipped( 'Real Stripe test mode only: composer test:stripe-live with CUCP_STRIPE_TEST_SK / CUCP_STRIPE_TEST_PK.' );
+		}
+		remove_all_filters( 'pre_http_request' );
+		add_filter(
+			'pre_http_request',
+			static function ( $pre, $args, $url ) {
+				return 'api.stripe.com' === wp_parse_url( $url, PHP_URL_HOST ) ? $pre : new WP_Error( 'cucp_tests_no_http', 'Only api.stripe.com is allowed.' );
+			},
+			10,
+			3
+		);
+		$this->set_settings( [ 'sandbox_mode' => 'no' ] );
+	}
+
+	/**
+	 * Google Pay payment data wrapping a Stripe test token.
+	 *
+	 * @param string $tok Stripe test token.
+	 * @return string
+	 */
+	private function gpay( string $tok ): string {
+		return (string) wp_json_encode( [ 'id' => $tok, 'object' => 'token', 'type' => 'card' ] );
+	}
+
+	/**
+	 * POST /complete.
+	 *
+	 * @param string $session_id Session id.
+	 * @param string $token      Credential.
+	 * @param string $handler    Handler id.
+	 * @return array
+	 */
+	private function complete( string $session_id, string $token, string $handler = 'gpay' ): array {
+		return $this->rest( 'POST', '/ucp/v1/checkout-sessions/' . $session_id . '/complete', $this->complete_body( $handler, $token ) )->get_data();
+	}
+
+	/**
+	 * PaymentIntents of a session (Stripe Search; eventually consistent).
+	 *
+	 * @param string $session_id Session id.
+	 * @return array
+	 */
+	private function intents_for( string $session_id ): array {
+		$query  = "metadata['cucp_session_id']:'" . $session_id . "'";
+		$result = WC_Stripe_API::retrieve( 'payment_intents/search?query=' . rawurlencode( $query ) );
+		return is_object( $result ) && isset( $result->data ) ? (array) $result->data : [];
+	}
+
+	public function test_runs_in_stripe_test_mode_only(): void {
+		$this->assertTrue( WC_Stripe_Mode::is_test() );
+		$this->assertStringStartsWith( 'pk_test_', StripePaymentAdapter::publishable_key() );
+		$this->assertTrue( ( new StripePaymentAdapter() )->is_available() );
+	}
+
+	public function test_google_pay_token_and_bare_token_are_charged(): void {
+		$session = $this->create_ready_session();
+		$data    = $this->complete( $session['id'], $this->gpay( 'tok_visa' ) );
+		$this->assertSame( 'completed', $data['status'] );
+		$order = wc_get_order( (int) $data['order']['id'] );
+		$this->assertTrue( $order->is_paid() );
+		$this->assertSame( 'stripe', $order->get_payment_method() );
+		$this->assertStringStartsWith( 'pi_', (string) $order->get_meta( '_stripe_intent_id' ) );
+		$this->assertStringStartsWith( 'ch_', $order->get_transaction_id() );
+
+		$session = $this->create_ready_session();
+		$this->assertSame( 'completed', $this->complete( $session['id'], 'tok_mastercard' )['status'] );
+	}
+
+	/**
+	 * Stripe test tokens and the UCP message code each must produce.
+	 *
+	 * @return array
+	 */
+	public function decline_tokens(): array {
+		return [
+			'generic decline'    => [ 'tok_chargeDeclined', 'payment_declined' ],
+			'insufficient funds' => [ 'tok_chargeDeclinedInsufficientFunds', 'payment_declined' ],
+			'expired card'       => [ 'tok_chargeDeclinedExpiredCard', 'payment_declined' ],
+			'3DS required'       => [ 'tok_threeDSecure2Required', 'payment_declined' ],
+			'fraudulent'         => [ 'tok_chargeDeclinedFraudulent', 'rejected_for_fraud' ],
+		];
+	}
+
+	/**
+	 * @dataProvider decline_tokens
+	 *
+	 * @param string $token Stripe test token.
+	 * @param string $code  Expected UCP code.
+	 */
+	public function test_declines_leave_no_order_and_the_session_retryable( string $token, string $code ): void {
+		$session = $this->create_ready_session();
+		$before  = $this->count_orders();
+		$data    = $this->complete( $session['id'], $this->gpay( $token ) );
+
+		$this->assertSame( $code, $data['messages'][0]['code'] ?? '' );
+		$this->assertSame( $before, $this->count_orders() );
+		$this->assertSame( SessionManager::STATUS_READY_FOR_COMPLETE, Plugin::instance()->session_manager->get_session( $session['id'] )['status'] );
+
+		if ( 'payment_declined' === $code ) {
+			$this->assertSame( 'completed', $this->complete( $session['id'], $this->gpay( 'tok_visa' ) )['status'], 'Retry with a good card succeeds.' );
+		}
+	}
+
+	public function test_unknown_handler_creates_no_payment_intent(): void {
+		$session = $this->create_ready_session();
+		$data    = $this->complete( $session['id'], 'tok_visa', 'stripe' );
+		$this->assertSame( 'payment_ineligible', $data['messages'][0]['code'] ?? '' );
+		sleep( 5 );
+		$this->assertCount( 0, $this->intents_for( $session['id'] ) );
+	}
+
+	public function test_crash_after_charge_is_recovered_without_a_second_charge(): void {
+		global $wpdb;
+		$session = $this->create_ready_session();
+		$pending = wc_create_order();
+		$pending->update_meta_data( '_cucp_session_id', $session['id'] );
+		$pending->save();
+		$first = ( new StripePaymentAdapter() )->charge( 'tok_visa', 25.0, 'USD', $pending, [ 'session_id' => $session['id'] ] );
+		$this->assertTrue( $first['success'] );
+
+		Plugin::instance()->session_manager->claim_for_completion( $session['id'], SessionManager::STATUS_READY_FOR_COMPLETE );
+		$wpdb->update( $wpdb->prefix . 'cucp_sessions', [ 'updated_at' => gmdate( 'Y-m-d H:i:s', time() - 300 ) ], [ 'session_id' => $session['id'] ] );
+
+		// Stripe Search is eventually consistent (usually under a minute).
+		$waited = 0;
+		$found  = $this->intents_for( $session['id'] );
+		while ( $waited < 120 && empty( $found ) ) {
+			sleep( 5 );
+			$waited += 5;
+			$found   = $this->intents_for( $session['id'] );
+		}
+		$this->assertCount( 1, $this->intents_for( $session['id'] ), 'Search sees the earlier PaymentIntent.' );
+
+		$data  = $this->complete( $session['id'], $this->gpay( 'tok_amex' ) );
+		$order = wc_get_order( (int) $data['order']['id'] );
+		$this->assertSame( 'completed', $data['status'] );
+		$this->assertSame( $first['transaction_id'], $order->get_transaction_id() );
+		$this->assertCount( 1, $this->intents_for( $session['id'] ), 'No second PaymentIntent.' );
+		$this->assertSame( 'cancelled', wc_get_order( $pending->get_id() )->get_status() );
+	}
+}

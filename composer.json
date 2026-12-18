@@ -33,6 +33,12 @@
 			"@putenv XDEBUG_MODE=off",
 			"phpunit"
 		],
+		"test:stripe-live": [
+			"Composer\\Config::disableProcessTimeout",
+			"@putenv XDEBUG_MODE=off",
+			"@putenv CUCP_STRIPE_LIVE=1",
+			"phpunit --group stripe-live"
+		],
 		"test:coverage": [
 			"Composer\\Config::disableProcessTimeout",
 			"@putenv XDEBUG_MODE=coverage",

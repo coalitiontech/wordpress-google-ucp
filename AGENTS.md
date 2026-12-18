@@ -130,6 +130,10 @@ docs/                           ucp-status.md, architecture notes
   bootstrap finds it automatically; on a real Windows host define `CUCP_OPENSSL_CONFIG` in wp-config.php.
 - Tests extend `Cucp_Test_Case` (helpers: settings, fake gateways, real REST dispatch). Add REST-level
   tests for every endpoint change; do not mock WooCommerce.
+- Stripe: `composer test` uses offline stubs of the WooCommerce Stripe Gateway classes
+  (`tests/phpunit/stubs/`). Real Stripe TEST mode only on demand:
+  `CUCP_STRIPE_TEST_SK=sk_test_... CUCP_STRIPE_TEST_PK=pk_test_... composer test:stripe-live`
+  (group `stripe-live`; live keys are refused; never commit keys).
 - Lint and static-analysis debt is tracked in `.phpcs.xml.dist` and `phpstan-baseline.neon`:
   do not add to the baseline; fix new findings.
 

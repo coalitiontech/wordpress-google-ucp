@@ -90,7 +90,7 @@ just additions.
 | 6 Merchant Center | ID mapping (feed ID to checkout ID) | Done | class-product-ids.php; settings.php (Products & feed tab) | https://developers.google.com/merchant/ucp/guides/overview/merchant-center | Step 8: one id template for checkout and feed (`{id}`, `{parent_id}`, `{sku}`, `{parent_sku}` with any prefix/suffix, e.g. `woocommerce_gpf_{id}`, `gla_{id}`), or a custom meta key. Reverse lookup is confirmed by rebuilding the id. Old `id`/`sku` settings map to `{id}`/`{sku}`. Preview table of latest products. Feed plugin still unknown: set the template to match it. |
 | 6 Merchant Center | Per-product / category eligibility | Done | class-eligibility.php; admin/class-product-fields.php | https://developers.google.com/merchant/ucp/guides/overview/error-codes | Step 8: excluded product types (default grouped, external, subscriptions, bookings), excluded categories, per-product checkbox (applies to variations), unpurchasable products; filter `cucp_product_ineligible_reason`. Checkout returns `item_ineligible`; drafts/private look like `item_unavailable`. |
 | 6 Merchant Center | SLOs (p95 create ≤4 s, update ≤5 s, complete ≤10 s) | Not measured | none | same | No timing, no metrics. Tax/shipping cached 10 min via transient. |
-| 7 Testing | PHPUnit / WP_UnitTestCase | Partial | tests/phpunit/ (35 tests) | https://make.wordpress.org/cli/handbook/misc/plugin-unit-tests/ | Done 2026-12-18 (branch chore/test-tooling): real WordPress 7.2 + WooCommerce 10.8 + plugin, test DB `ucp_test`. Covers auth keys, discovery (characterization), sessions, payment handler, REST `/complete`, REST item errors on create/update. Still missing: tax, shipping, signatures (RFC 9421), idempotency, webhooks, feed, settings. |
+| 7 Testing | PHPUnit / WP_UnitTestCase | Done | tests/phpunit/ (103 tests + 9 on-demand Stripe test-mode tests) | https://make.wordpress.org/cli/handbook/misc/plugin-unit-tests/ | Done 2026-12-18 (branch chore/test-tooling): real WordPress 7.2 + WooCommerce 10.8 + plugin, test DB `ucp_test`. Step 10 (2026-12-18) covers steps 1–9: lock and recovery, secrets/API key/signing keys, checkout shape, tax/shipping/coupons/stock/re-price, Stripe payments (offline stubs), webhooks incl. RFC 9421 verification against the published JWK, item ids/eligibility, feed. Real Stripe test mode on demand (`composer test:stripe-live`). Still missing: settings UI beyond the save handler, inbound idempotency (post-launch). |
 | 7 Testing | ucp-schema in CI; conformance suite | Missing | none | https://github.com/Universal-Commerce-Protocol/conformance | Not run. Result: 0 of N (cannot pass until profile shape is fixed). |
 | 7 Testing | Logging and monitoring | Partial | class-logger.php | n/a | WC logger only; no viewer for it, no alerting. |
 | 8 Admin | Menu under WooCommerce, caps | Done | settings.php:31-38 | https://developer.wordpress.org/plugins/settings/settings-api/ | |
@@ -176,7 +176,7 @@ Order is by launch risk: money safety first, then what Google needs to call you 
 | 7 | ~~Order webhooks: Google endpoint, RFC 9421 signing, `Webhook-Id`/`Webhook-Timestamp`, full order entity, retries as settings (B6, B16)~~ | Done |
 | 8 | ~~Variations + product eligibility (type/category/product); shared item-id format~~ | Done |
 | 9 | ~~Merchant Center supplementary feed (`native_commerce`, scheduled, protected URL); configurable item-id format~~ | Done |
-| 10 | Tests for steps 1–9 (deferred by decision: functionality first) | 4–5 d |
+| 10 | ~~Tests for steps 1–9~~ | Done |
 | 11 | Admin restructure to the AGENTS.md tabs on the Settings API (fixes the save handler) | 4–5 d |
 | 12 | ~~Log PII masking, retention cron, uninstall cleanup~~ | Done |
 | 13 | Conformance + SLO run on staging, ucp-schema validation, fixes | 3–4 d |
@@ -241,9 +241,17 @@ Proposed final structure (option names keep the `cucp_` prefix): the AGENTS.md t
 
 ## 9. Next step
 
-Google MVP steps 1–9 are done on `feat/google-mvp` (not pushed). Next: step 10 (tests for steps 1–9), then 11–13. Before launch: set the item-id format to match the store's Merchant Center feed plugin, and confirm the open spec points in section 6.
+Google MVP steps 1–10 and 12 are done on `feat/google-mvp`. Next: step 11 (settings tabs), then 13 (conformance). Before launch: set the item-id format to match the store's Merchant Center feed plugin, and confirm the open spec points in section 6.
 
 ## 10. Change log
+
+### 2026-12-18: Google MVP step 10, tests for steps 1–9 (branch `feat/google-mvp`)
+
+- New test files: `test-stripe-payments.php` (12), `test-complete-lock.php` (7), `test-order-webhooks.php` (10), `test-secrets-and-keys.php` (5), `test-checkout-pricing.php` (9), `test-products-eligibility.php` (12 incl. data sets), `test-supplementary-feed.php` (5). Suite: 103 tests, 634 assertions.
+- Stripe: offline stubs of the WooCommerce Stripe Gateway classes (`tests/phpunit/stubs/`), loaded by default with "connected" off unless a test opts in. Real Stripe TEST mode only on demand: `CUCP_STRIPE_TEST_SK=sk_test_… CUCP_STRIPE_TEST_PK=pk_test_… composer test:stripe-live` loads the real plugin (`tests/phpunit/live/`, group `stripe-live`, excluded from `composer test`); live keys are refused, keys are only filtered in memory, only api.stripe.com is reachable.
+- Bugs found by the new tests and fixed:
+  - **Saving the "Products & feed" tab wiped the General settings** (partner id, privacy/terms URLs, webhook URL, environment → sandbox). Introduced in step 9: the feed-button handler broke the `if/elseif` chain, so the General save ran with empty fields after every Products save. `admin/class-settings.php` handles exactly one form per request again.
+  - **SKU-based item ids with two SKU placeholders could not resolve** when a SKU contains the separator (e.g. `shop-{parent_sku}-{sku}` with SKU `MUG-1`). `ProductIds::by_format()` now tries the other splits; every match is still confirmed by rebuilding the id.
 
 ### 2026-12-18: Google MVP step 12, privacy (branch `feat/google-mvp`)
 
@@ -323,7 +331,8 @@ Commands (run from the plugin folder; Composer dev tools only, no runtime depend
 
 | Command | What it does | Result today |
 |---|---|---|
-| `composer test` | PHPUnit 9.6 + WP_UnitTestCase (WordPress 7.2, WooCommerce 10.8.1, this plugin) | 35 tests, 205 assertions, 0 skipped, 0 failures (after MVP step 5) |
+| `composer test` | PHPUnit 9.6 + WP_UnitTestCase (WordPress 7.2, WooCommerce 11.4.1, this plugin; Stripe stubbed) | 103 tests, 634 assertions, 0 failures (after MVP step 10) |
+| `composer test:stripe-live` | The `stripe-live` group against real Stripe TEST mode (needs `CUCP_STRIPE_TEST_SK`/`CUCP_STRIPE_TEST_PK`, test keys only) | On demand; not run with `composer test` |
 | `composer lint` | PHPCS with WordPress-Extra + WordPress-Docs + PHPCompatibilityWP (PHP 8.2+, minimum WP 6.5) | exit 0: 0 errors, 114 warnings (after MVP step 5; 136 after B19) |
 | `composer analyse` | PHPStan level 5 with WordPress and WooCommerce stubs | exit 0: 7 errors in `phpstan-baseline.neon` (after MVP step 5; 14 after B19, 19 at start) |
 | `composer lint:fix` | `phpcbf` auto-fix. Rewrites files; review the diff. Not run. | n/a |
