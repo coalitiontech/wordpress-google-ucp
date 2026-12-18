@@ -191,6 +191,14 @@ Order is by launch risk: money safety first, then what Google needs to call you 
 - Inbound RFC 9421 signature verification (Content-Digest, trusted-host allowlist, signing-key fetch from the platform profile, ES256 verify). `UCP-Agent` parsing, profile fetch/cache and version negotiation were done 2026-12-18.
 - ~~`Idempotency-Key` table for POST/PUT~~ Done 2026-12-18 (moved before launch: the conformance suite tests it).
 
+**Post-merge follow-ups (review round 5, Low findings and nits, logged 2026-12-19):**
+- Transient failures (`intent_lookup_failed`, `intent_create_failed`, `intent_not_saved`, `gateway_unavailable`) answer `payment_failed` + `unrecoverable`. Nothing was charged and a retry is safe: make them recoverable.
+- `recover_stuck_session()` ignores the return value of `advance_payment_attempt()`. If it returns 0 the session is released on the old attempt and the next /complete gets one needless unrecoverable failure (no money risk).
+- `cucp_needs_merchant` entries are cleared only in `recover_stuck_session`; entries for sessions that retention deletes stay. Clear them in retention.
+- `charged_after_release_orders()` limit of 200 counts orders already linked; on a long-running store older open alerts can drop out of the list.
+- Offer Tools-tab Release only for sessions older than the lock timeout (optional; finding 3 removed the wrong note).
+- Lookup budget: `cucp_stripe_lookup_seconds` (up to 60 s) plus the 70 s confirm can exceed the 90 s charge budget. Cap the fetch after a refused confirm by the time left.
+
 **Phase 2: nice to have:** settings export/import, multisite, health/analytics dashboard, tax-inclusive edge cases.
 
 Dropped from the earlier plan (out of scope): cart, identity linking, loyalty, catalog, MCP/A2A, AP2, plugin restructure/rename.
@@ -256,10 +264,18 @@ Google MVP steps 1–12 and the local part of step 13 are done on `feat/google-m
 
 ## 10. Change log
 
+### 2026-12-19: review round 5 (branch `feat/google-mvp`)
+
+Review: docs/review-round5.md.
+
+- Finding 1 (High): recovery that finds a paid PaymentIntent with no order creates the order from the session (`PaymentHandler::link_without_order`), checks the paid amount and currency against the new order, links the payment (`finalize_paid_order`, order-created webhook) and completes the session. If the session no longer matches the payment, the new order is deleted, the session stays `complete_in_progress` (cancel 409, never expired, kept by retention, skipped by the sweep) with merchant reason `paid_without_order`, and the Overview tab shows "A buyer was charged and has no order". `released_to_link` is removed. Tests in test-deleted-order.php.
+- Finding 2 (Medium): `amount`, `charge_status` and `other_session` (a PaymentIntent of another checkout on the order) are merchant reasons: the sweep skips them, the Tools tab shows the reason and offers "Payment handled in Stripe, release". The accept action checks with the same expected amount and currency as reconcile (`expected_payment`). Tests in test-charge-after-release.php and test-payment-outcomes.php.
+- Finding 3 (Medium): `record_charge_after_release` does nothing when the order is already paid with the same PaymentIntent (a forced release during the confirm). Test in test-charge-after-release.php.
+
 ### 2026-12-18: deleted-order edge case (branch `feat/google-mvp`, schema 1.1.5)
 
 - Every payment attempt's PaymentIntent id is recorded on the session row (`wp_cucp_sessions.payment_intents`, tokens `a{attempt}:{id}`; `ok:{id}` for one the merchant accepted), appended atomically without touching the row version or lock, and read back before the confirm call (no record: nothing is confirmed).
-- Every lookup (before a charge and in recovery) fetches the session-recorded ids by id too, so an order that was deleted, trashed or moved to another status no longer hides a payment. Recovery with no unpaid order decides "not paid" only when no PaymentIntent was recorded, or after Stripe said so for each. A payment that went through with its order gone releases the session (`released_to_link`) and the next /complete links it to its new order.
+- Every lookup (before a charge and in recovery) fetches the session-recorded ids by id too, so an order that was deleted, trashed or moved to another status no longer hides a payment. Recovery with no unpaid order decides "not paid" only when no PaymentIntent was recorded, or after Stripe said so for each. A payment that went through with its order gone is linked by recovery to a new order (changed in review round 5, see above).
 - A retry of the same attempt does not cancel its own PaymentIntent (it is about to confirm it).
 - Tests: test-deleted-order.php (deleted and trashed order then retry: no second charge; recovery fetches before "not paid"; unreadable stays unknown; same-attempt retry). Open question 13 added (shipping line type).
 

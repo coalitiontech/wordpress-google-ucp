@@ -260,8 +260,22 @@ cart, identity linking, loyalty, MCP and A2A are not offered.
     also recorded on the session (schema 1.1.5) before the confirm call.
     Recovery and every new attempt check those ids with Stripe even when the
     order is gone, so "not paid" is never decided for a recorded
-    PaymentIntent without fetching it. A payment whose order was deleted is
-    linked to the order of the buyer's next attempt, never charged again.
+    PaymentIntent without fetching it, and a payment is never charged again.
+  - **A paid checkout whose order is gone** (review round 5). Recovery
+    creates the order from the session, links the payment to it and sends
+    the order-created webhook, without waiting for the buyer. If the
+    session no longer matches what was paid, the session stays locked
+    (no cancel, no expiry, kept by retention) and the Overview tab shows
+    "A buyer was charged and has no order" until the merchant settles it in
+    Stripe.
+  - **Payments that don't match the checkout** (another amount, a failed
+    charge status, or a PaymentIntent of another checkout on the order)
+    wait for the merchant like partly refunded and disputed ones: the Tools
+    tab shows the reason and "Payment handled in Stripe, release" frees
+    the session. Before, they kept the session locked for good.
+  - **A forced release while the confirm is running** no longer adds a
+    "refund it in Stripe" note to an order that recovery already marked
+    paid with the same PaymentIntent.
 - Every bad line item is reported in one response as `messages[]` with paths,
   instead of failing on the first one.
 - Webhook and lock timestamps are in UTC. `Webhook-Timestamp` uses RFC 3339
@@ -292,7 +306,7 @@ cart, identity linking, loyalty, MCP and A2A are not offered.
 
 ### Verification
 
-- PHPUnit: 279 tests, 1,806 assertions after the fourth review round
+- PHPUnit: 290 tests, 1,904 assertions after the fifth review round
   (real WordPress and WooCommerce, database `ucp_test`), including a simulated Stripe timeout, the
   update/cancel races, a PUT between the read and the claim, and a claim
   lost before or during the charge. PHPStan: no new findings. PHPCS: 0 errors.
@@ -305,7 +319,8 @@ cart, identity linking, loyalty, MCP and A2A are not offered.
   PaymentIntent through the List API. 3 runs in a row: 9 of 9 each.
   After the third and fourth review rounds: 11 of 11 on 3 runs in a row (two new
   tests: a lost confirm response is reconciled by id, and an unconfirmed
-  PaymentIntent is cancelled before a new attempt).
+  PaymentIntent is cancelled before a new attempt). After the deleted-order
+  fix and after the fifth review round: 11 of 11.
 - The offline Stripe stub now replays saved responses per idempotency key
   like Stripe (the original response, errors included) and refuses to
   confirm a succeeded, cancelled or processing PaymentIntent.
