@@ -49,8 +49,7 @@ abstract class Cucp_Test_Case extends WP_UnitTestCase {
 	 * @param array $overrides Settings to override.
 	 */
 	protected function set_settings( array $overrides ): void {
-		update_option(
-			'cucp_settings',
+		\Coalition\GoogleUCP\Options::replace(
 			array_merge(
 				[
 					'environment'          => 'sandbox',

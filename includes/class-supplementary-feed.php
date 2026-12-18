@@ -58,8 +58,7 @@ class SupplementaryFeed {
 	 * @return array{enabled: bool, format: string, variant_options: bool, price: bool, interval_hours: int}
 	 */
 	public static function settings(): array {
-		$s = get_option( 'cucp_settings', [] );
-		$s = is_array( $s ) ? $s : [];
+		$s = Options::all();
 		return [
 			'enabled'         => 'yes' === ( $s['feed_enabled'] ?? 'no' ),
 			'format'          => 'xml' === ( $s['feed_format'] ?? 'tsv' ) ? 'xml' : 'tsv',

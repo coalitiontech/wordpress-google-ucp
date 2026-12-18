@@ -144,6 +144,8 @@ final class Plugin {
 
 		// One-time upgrade: plain-text API key in cucp_settings becomes a hash in cucp_security.
 		Secrets::maybe_migrate();
+		// One-time upgrade: the single cucp_settings option becomes one option per settings tab.
+		Options::maybe_migrate();
 
 		$this->logger          = new Logger();
 		$this->auth            = new Auth();

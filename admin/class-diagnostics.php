@@ -11,6 +11,7 @@ use Coalition\GoogleUCP\Discovery;
 use Coalition\GoogleUCP\Auth;
 use Coalition\GoogleUCP\OrderWebhooks;
 use Coalition\GoogleUCP\PaymentHandler;
+use Coalition\GoogleUCP\Retention;
 use Coalition\GoogleUCP\Plugin;
 use Coalition\GoogleUCP\SessionManager;
 use Coalition\GoogleUCP\StripePaymentAdapter;
@@ -32,7 +33,6 @@ class Diagnostics {
 		$this->discovery = $discovery;
 		$this->auth      = $auth;
 
-		add_action( 'cucp_render_diagnostics_tab', [ $this, 'render' ] );
 		add_action( 'admin_init', [ $this, 'handle_log_actions' ] );
 	}
 
@@ -77,72 +77,76 @@ class Diagnostics {
 			flush_rewrite_rules();
 			add_settings_error( 'cucp_messages', 'cucp_flushed', __( 'WordPress rewrite rules flushed successfully.', 'coalition-google-ucp' ), 'updated' );
 		}
+
+		// Run the data retention cleanup now.
+		if ( isset( $_POST['cucp_run_retention'] ) ) {
+			check_admin_referer( 'cucp_run_retention_action', 'cucp_run_retention_nonce' ); // Dies on a bad nonce.
+			$retention = Plugin::instance()->retention;
+			$result    = $retention ? $retention->cleanup() : [ 'webhook_logs' => 0, 'sessions' => 0 ];
+			/* translators: 1: days, 2: webhook log rows, 3: sessions. */
+			add_settings_error( 'cucp_messages', 'cucp_retention', sprintf( __( 'Retention cleanup (%1$d days): %2$d webhook log rows and %3$d sessions deleted.', 'coalition-google-ucp' ), Retention::days(), $result['webhook_logs'], $result['sessions'] ), 'updated' );
+		}
 	}
 
 	/**
-	 * Render the Diagnostics & Logs tab.
+	 * Health checks table (Overview tab).
 	 */
-	public function render(): void {
-		$health_checks = $this->run_health_checks();
-		$profile_data  = $this->discovery->get_profile_data();
+	public function render_health_checks(): void {
 		?>
-		<div class="cucp-diagnostics-container">
-			<h2><?php esc_html_e( 'System Health Checks', 'coalition-google-ucp' ); ?></h2>
-			<table class="widefat striped" style="max-width: 900px; margin-bottom: 30px;">
-				<thead>
+		<table class="widefat striped" style="max-width: 900px; margin-bottom: 30px;">
+			<thead>
+				<tr>
+					<th><?php esc_html_e( 'Component', 'coalition-google-ucp' ); ?></th>
+					<th><?php esc_html_e( 'Status', 'coalition-google-ucp' ); ?></th>
+					<th><?php esc_html_e( 'Details', 'coalition-google-ucp' ); ?></th>
+				</tr>
+			</thead>
+			<tbody>
+				<?php foreach ( $this->run_health_checks() as $check ) : ?>
 					<tr>
-						<th><?php esc_html_e( 'Component', 'coalition-google-ucp' ); ?></th>
-						<th><?php esc_html_e( 'Status', 'coalition-google-ucp' ); ?></th>
-						<th><?php esc_html_e( 'Details', 'coalition-google-ucp' ); ?></th>
+						<td><strong><?php echo esc_html( $check['label'] ); ?></strong></td>
+						<td>
+							<?php if ( 'ok' === $check['status'] ) : ?>
+								<span class="dashicons dashicons-yes-alt" style="color: #46b450;"></span> <strong style="color: #46b450;"><?php esc_html_e( 'Pass', 'coalition-google-ucp' ); ?></strong>
+							<?php elseif ( 'warning' === $check['status'] ) : ?>
+								<span class="dashicons dashicons-warning" style="color: #ffb900;"></span> <strong style="color: #ffb900;"><?php esc_html_e( 'Notice', 'coalition-google-ucp' ); ?></strong>
+							<?php else : ?>
+								<span class="dashicons dashicons-dismiss" style="color: #dc3232;"></span> <strong style="color: #dc3232;"><?php esc_html_e( 'Fail', 'coalition-google-ucp' ); ?></strong>
+							<?php endif; ?>
+						</td>
+						<td><?php echo wp_kses_post( $check['message'] ); ?></td>
 					</tr>
-				</thead>
-				<tbody>
-					<?php foreach ( $health_checks as $check ) : ?>
-						<tr>
-							<td><strong><?php echo esc_html( $check['label'] ); ?></strong></td>
-							<td>
-								<?php if ( 'ok' === $check['status'] ) : ?>
-									<span class="dashicons dashicons-yes-alt" style="color: #46b450;"></span> <strong style="color: #46b450;"><?php esc_html_e( 'Pass', 'coalition-google-ucp' ); ?></strong>
-								<?php elseif ( 'warning' === $check['status'] ) : ?>
-									<span class="dashicons dashicons-warning" style="color: #ffb900;"></span> <strong style="color: #ffb900;"><?php esc_html_e( 'Notice', 'coalition-google-ucp' ); ?></strong>
-								<?php else : ?>
-									<span class="dashicons dashicons-dismiss" style="color: #dc3232;"></span> <strong style="color: #dc3232;"><?php esc_html_e( 'Fail', 'coalition-google-ucp' ); ?></strong>
-								<?php endif; ?>
-							</td>
-							<td><?php echo wp_kses_post( $check['message'] ); ?></td>
-						</tr>
-					<?php endforeach; ?>
-				</tbody>
-			</table>
+				<?php endforeach; ?>
+			</tbody>
+		</table>
+		<?php
+	}
 
-			<div style="margin-bottom: 30px;">
-				<form method="post" action="" style="display: inline-block;">
-					<?php wp_nonce_field( 'cucp_flush_rewrites_action', 'cucp_flush_rewrites_nonce' ); ?>
-					<?php submit_button( __( 'Flush Rewrite Rules', 'coalition-google-ucp' ), 'secondary', 'cucp_flush_rewrites', false ); ?>
-				</form>
-				<a href="<?php echo esc_url( home_url( '/.well-known/ucp' ) ); ?>" target="_blank" class="button button-secondary" style="margin-left: 10px;">
-					<?php esc_html_e( 'Open /.well-known/ucp In New Tab', 'coalition-google-ucp' ); ?> &rarr;
-				</a>
-			</div>
+	/**
+	 * Tools tab: stuck sessions, maintenance actions, live profile.
+	 */
+	public function render_tools(): void {
+		?>
+		<h2><?php esc_html_e( 'Sessions stuck in complete_in_progress', 'coalition-google-ucp' ); ?></h2>
+		<?php $this->render_stuck_sessions(); ?>
 
-			<h2><?php esc_html_e( 'Live /.well-known/ucp Profile Output', 'coalition-google-ucp' ); ?></h2>
-			<pre style="background: #f0f0f1; padding: 15px; border-radius: 4px; overflow-x: auto; max-width: 900px;"><?php echo esc_html( wp_json_encode( $profile_data, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES ) ); ?></pre>
+		<hr style="margin: 30px 0;" />
 
-			<hr style="margin: 30px 0;" />
+		<h2><?php esc_html_e( 'Maintenance', 'coalition-google-ucp' ); ?></h2>
+		<form method="post" action="" style="display: inline-block; margin-right: 8px;">
+			<?php wp_nonce_field( 'cucp_flush_rewrites_action', 'cucp_flush_rewrites_nonce' ); ?>
+			<?php submit_button( __( 'Flush rewrite rules', 'coalition-google-ucp' ), 'secondary', 'cucp_flush_rewrites', false ); ?>
+		</form>
+		<form method="post" action="" style="display: inline-block;">
+			<?php wp_nonce_field( 'cucp_run_retention_action', 'cucp_run_retention_nonce' ); ?>
+			<?php submit_button( __( 'Run data retention cleanup now', 'coalition-google-ucp' ), 'secondary', 'cucp_run_retention', false ); ?>
+		</form>
+		<p class="description"><?php esc_html_e( 'Flush rewrite rules if /.well-known/ucp returns 404. The retention cleanup also runs daily (Logs & debugging tab).', 'coalition-google-ucp' ); ?></p>
 
-			<h2><?php esc_html_e( 'Sessions stuck in complete_in_progress', 'coalition-google-ucp' ); ?></h2>
-			<?php $this->render_stuck_sessions(); ?>
+		<hr style="margin: 30px 0;" />
 
-			<hr style="margin: 30px 0;" />
-
-			<h2><?php esc_html_e( 'Active Checkout Sessions (Recent 10)', 'coalition-google-ucp' ); ?></h2>
-			<?php $this->render_recent_sessions(); ?>
-
-			<hr style="margin: 30px 0;" />
-
-			<h2><?php esc_html_e( 'Outbound Order Webhook Logs (Recent 20)', 'coalition-google-ucp' ); ?></h2>
-			<?php $this->render_webhook_logs(); ?>
-		</div>
+		<h2><?php esc_html_e( 'Live /.well-known/ucp profile', 'coalition-google-ucp' ); ?></h2>
+		<pre style="background: #f0f0f1; padding: 15px; border-radius: 4px; overflow-x: auto; max-width: 900px;"><?php echo esc_html( (string) wp_json_encode( $this->discovery->get_profile_data(), JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES ) ); ?></pre>
 		<?php
 	}
 
@@ -153,7 +157,7 @@ class Diagnostics {
 	 */
 	private function run_health_checks(): array {
 		$checks = [];
-		$settings = get_option( Settings::OPTION_NAME, [] );
+		$settings = \Coalition\GoogleUCP\Options::all();
 
 		// 1. SSL / HTTPS.
 		$is_production = ( $settings['environment'] ?? 'sandbox' ) === 'production';
@@ -227,7 +231,7 @@ class Diagnostics {
 		$checks[]      = [
 			'label'   => __( 'Order webhooks', 'coalition-google-ucp' ),
 			'status'  => $webhook_ready ? 'ok' : ( $is_production ? 'fail' : 'warning' ),
-			'message' => $webhook_ready ? __( 'Endpoint and Google API key configured; events are signed with the ES256 key.', 'coalition-google-ucp' ) : __( 'Set the Merchant Center Partner ID (General) and the Google webhook API key (Security). Until then events are logged but not sent.', 'coalition-google-ucp' ),
+			'message' => $webhook_ready ? __( 'Endpoint and Google API key configured; events are signed with the ES256 key.', 'coalition-google-ucp' ) : __( 'Set the Merchant Center account ID (General tab) and the Google webhook API key (Webhooks tab). Until then events are logged but not sent.', 'coalition-google-ucp' ),
 		];
 		$feed_settings = \Coalition\GoogleUCP\SupplementaryFeed::settings();
 		$feed_state    = \Coalition\GoogleUCP\SupplementaryFeed::state();
@@ -237,7 +241,7 @@ class Diagnostics {
 			'label'   => __( 'Supplementary feed', 'coalition-google-ucp' ),
 			'status'  => $feed_ok ? 'ok' : 'warning',
 			'message' => ! $feed_settings['enabled']
-				? __( 'Off. Without native_commerce(checkout_eligibility) no product is eligible for Google checkout (Products & feed tab).', 'coalition-google-ucp' )
+				? __( 'Off. Without native_commerce(checkout_eligibility) no product is eligible for Google checkout (Merchant Center feed tab).', 'coalition-google-ucp' )
 				/* translators: 1: rows, 2: eligible. */
 				: ( $feed_ok ? sprintf( __( 'Built: %1$d items, %2$d eligible.', 'coalition-google-ucp' ), (int) ( $feed_state['rows'] ?? 0 ), (int) ( $feed_state['eligible'] ?? 0 ) ) : __( 'Enabled but not built recently. Check Action Scheduler (WooCommerce > Status > Scheduled Actions, group cucp).', 'coalition-google-ucp' ) ),
 		];
@@ -246,7 +250,7 @@ class Diagnostics {
 			'label'   => __( 'Stuck /complete sessions', 'coalition-google-ucp' ),
 			'status'  => 0 === $stuck ? 'ok' : 'warning',
 			/* translators: %d: number of sessions. */
-			'message' => 0 === $stuck ? __( 'None.', 'coalition-google-ucp' ) : sprintf( __( '%d session(s) in complete_in_progress. See the list below.', 'coalition-google-ucp' ), $stuck ),
+			'message' => 0 === $stuck ? __( 'None.', 'coalition-google-ucp' ) : sprintf( __( '%d session(s) in complete_in_progress. See the Tools tab.', 'coalition-google-ucp' ), $stuck ),
 		];
 
 		// 6. Sandbox mode (simulated payments).
@@ -315,7 +319,7 @@ class Diagnostics {
 	/**
 	 * Render recent checkout sessions table.
 	 */
-	private function render_recent_sessions(): void {
+	public function render_recent_sessions(): void {
 		global $wpdb;
 
 		$table_sessions = $wpdb->prefix . 'cucp_sessions';
@@ -373,7 +377,7 @@ class Diagnostics {
 	/**
 	 * Render recent webhook logs table with search support.
 	 */
-	private function render_webhook_logs(): void {
+	public function render_webhook_logs(): void {
 		global $wpdb;
 
 		$table_logs   = $wpdb->prefix . 'cucp_webhook_logs';
@@ -402,11 +406,11 @@ class Diagnostics {
 		?>
 		<form method="get" action="" style="margin-bottom: 15px;">
 			<input type="hidden" name="page" value="<?php echo esc_attr( Settings::MENU_SLUG ); ?>" />
-			<input type="hidden" name="tab" value="diagnostics" />
+			<input type="hidden" name="tab" value="logs" />
 			<input type="search" name="cucp_search" value="<?php echo esc_attr( $search_query ); ?>" placeholder="<?php esc_attr_e( 'Search by Event ID, Idempotency Key, or Order #...', 'coalition-google-ucp' ); ?>" class="regular-text" style="width: 320px;" />
 			<button type="submit" class="button button-secondary"><?php esc_html_e( 'Search Webhook Logs', 'coalition-google-ucp' ); ?></button>
 			<?php if ( ! empty( $search_query ) ) : ?>
-				<a href="<?php echo esc_url( admin_url( 'admin.php?page=' . Settings::MENU_SLUG . '&tab=diagnostics' ) ); ?>" class="button button-link" style="margin-left: 8px;">
+				<a href="<?php echo esc_url( Settings::tab_url( 'logs' ) ); ?>" class="button button-link" style="margin-left: 8px;">
 					<?php esc_html_e( 'Clear Filter', 'coalition-google-ucp' ); ?>
 				</a>
 			<?php endif; ?>
@@ -431,7 +435,7 @@ class Diagnostics {
 				<tbody>
 					<?php foreach ( $logs as $log ) :
 						$retry_url = wp_nonce_url(
-							admin_url( 'admin.php?page=' . Settings::MENU_SLUG . '&tab=diagnostics&cucp_retry_event=' . urlencode( $log['event_id'] ) ),
+							Settings::tab_url( 'logs' ) . '&cucp_retry_event=' . rawurlencode( $log['event_id'] ),
 							'cucp_retry_' . $log['event_id']
 						);
 						$is_success = ( (int) $log['http_status'] >= 200 && (int) $log['http_status'] < 300 );

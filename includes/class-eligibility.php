@@ -86,8 +86,8 @@ final class Eligibility {
 	 * @return string[]
 	 */
 	public static function excluded_types(): array {
-		$settings = get_option( 'cucp_settings', [] );
-		$types    = is_array( $settings ) && isset( $settings['excluded_product_types'] ) && is_array( $settings['excluded_product_types'] )
+		$settings = Options::all();
+		$types    = isset( $settings['excluded_product_types'] ) && is_array( $settings['excluded_product_types'] )
 			? $settings['excluded_product_types']
 			: self::DEFAULT_EXCLUDED_TYPES;
 		return array_values( array_map( 'strval', $types ) );
@@ -99,8 +99,8 @@ final class Eligibility {
 	 * @return int[]
 	 */
 	public static function excluded_categories(): array {
-		$settings = get_option( 'cucp_settings', [] );
-		$ids      = is_array( $settings ) && isset( $settings['excluded_categories'] ) && is_array( $settings['excluded_categories'] ) ? $settings['excluded_categories'] : [];
+		$settings = Options::all();
+		$ids      = isset( $settings['excluded_categories'] ) && is_array( $settings['excluded_categories'] ) ? $settings['excluded_categories'] : [];
 		return array_values( array_filter( array_map( 'intval', $ids ) ) );
 	}
 

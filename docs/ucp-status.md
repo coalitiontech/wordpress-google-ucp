@@ -94,7 +94,7 @@ just additions.
 | 7 Testing | ucp-schema in CI; conformance suite | Missing | none | https://github.com/Universal-Commerce-Protocol/conformance | Not run. Result: 0 of N (cannot pass until profile shape is fixed). |
 | 7 Testing | Logging and monitoring | Partial | class-logger.php | n/a | WC logger only; no viewer for it, no alerting. |
 | 8 Admin | Menu under WooCommerce, caps | Done | settings.php:31-38 | https://developer.wordpress.org/plugins/settings/settings-api/ | |
-| 8 Admin | Settings API / one option group per tab | Wrong | settings.php:44-89,313-331 | same | Custom `$_POST` handling, one option array for everything. Not the Settings API. 3 tabs vs 11 in AGENTS.md. |
+| 8 Admin | Settings API / one option group per tab | Done | admin/class-settings.php (`register_settings`, `fields`, `sanitize`); includes/class-options.php | same | Step 11: the 11 AGENTS.md tabs; one option per settings tab (`cucp_general`, `cucp_products`, `cucp_checkout`, `cucp_payments`, `cucp_webhooks`, `cucp_feed`, `cucp_logs`), saved through options.php with a per-field sanitize callback, a default and help text with its reference URL. Capabilities and Security are read-only/action tabs. Tests: tests/phpunit/test-settings.php. |
 | 8 Admin | Sanitize / validate / help text with reference links | Partial | settings.php:53-71 | same | Sanitizing present; no validation of `environment`, `ucp_version`, `product_id_mapping` (any string accepted). No reference links. |
 | 8 Admin | Feed tab re-posts secrets as hidden fields | Done | admin/class-settings.php | same | Fixed 2026-12-18, branch `feat/google-mvp`: the API key is no longer in any form; it lives on the Security tab (own option). Other settings are still re-posted (see the save-handler row). |
 | 8 Admin | Cache invalidation on save | Missing | settings.php:87 | same | Rate/tax transients (`cucp_rate_*`) never cleared on settings or WC changes. |
@@ -102,7 +102,7 @@ just additions.
 | 8 Admin | i18n | Partial | all | https://developer.wordpress.org/plugins/internationalization/ | Text domain used; `Domain Path: /languages` declared, folder absent; a few inline JS strings are not translated (settings.php:216-218). `load_plugin_textdomain` never called. |
 | 8 Admin | Dashboard tabs per AGENTS.md | Partial | settings.php:135-145 | AGENTS.md | Present: General, Feed (mapping only), Diagnostics. Missing: Overview, Capabilities (checkout/fulfillment/discount/order only), Products, Checkout, Payments, Security, Webhooks, MC feed, Tools. |
 | 4 WC mapping | Unknown `handler_id` falls back to Stripe | Done | class-payment-handler.php (resolve_adapter) | https://developers.google.com/merchant/ucp/guides/overview/native-checkout | Step 6: only `gpay` (mapped to Stripe, filter `cucp_payment_handler_map`) is accepted; anything else gets `payment_ineligible` (recoverable, as Google's error-codes page describes it). |
-| 8 Admin | Settings save handler resets keys missing from POST | Wrong | admin/class-settings.php (handle_form_actions) | https://developer.wordpress.org/plugins/settings/settings-api/ | Fragile. The handler rebuilds *every* key from `$_POST`, so any form that omits a field silently resets it to its default (checkboxes become `no`). The Feed tab works around it with hidden inputs, and `sandbox_mode` had to be added there too. Fix in the settings rework (rank 14): per-tab option groups via the Settings API. |
+| 8 Admin | Settings save handler resets keys missing from POST | Done (step 11) | admin/class-settings.php (handle_form_actions) | https://developer.wordpress.org/plugins/settings/settings-api/ | Fragile. The handler rebuilds *every* key from `$_POST`, so any form that omits a field silently resets it to its default (checkboxes become `no`). The Feed tab works around it with hidden inputs, and `sandbox_mode` had to be added there too. Fix in the settings rework (rank 14): per-tab option groups via the Settings API. |
 | 7 Testing | Old baseline: 3 of 5 tests failed | Done | tests/bootstrap.php, includes/class-auth.php | n/a | Cause was the environment (Windows CLI PHP cannot find `openssl.cnf`), not the plugin. Fixed 2026-12-18 through config: `Auth::openssl_options()` adds `config` when the `CUCP_OPENSSL_CONFIG` constant is defined; the test bootstrap finds `openssl.cnf` automatically. (A runtime `putenv('OPENSSL_CONF')` does not work: OpenSSL reads it at PHP start.) The old standalone script is deleted; all its tests were ported. |
 | 3 Order | Webhooks for simulated orders | Done | class-order-webhooks.php (is_ucp_order) | https://developers.google.com/merchant/ucp/implementation/2026-04-08/order-lifecycle | Step 7: orders with `_cucp_simulated_payment` are never queued. |
 | Hygiene | Naming and layout vs AGENTS.md | Done | all | AGENTS.md | `cucp` prefix and `includes/` + `admin/` layout kept; AGENTS.md now matches. Minimums 2026-12-18: PHP 8.2, WP 6.5, WooCommerce 11.0 (raised from 9.0 because the WooCommerce Stripe Gateway needs 11.x); header (`Requires Plugins: woocommerce`, `WC requires at least: 11.0`) and runtime check enforce them. Remaining: `languages/` folder absent. |
@@ -147,7 +147,7 @@ just additions.
 | S5 | High | **API key rendered in page HTML** (password input `value=`, plus hidden inputs on the Feed tab), so it ends up in browser autofill and can be copied by anything with DOM access. Stored plain. No rotation record. **FIXED 2026-12-18** (hash only, shown once). | settings.php:215,318 |
 | S6 | High | **API key issued at activation and compared as the only secret; no rate limit** on failed attempts. Brute force is only bounded by network. **Partly fixed 2026-12-18:** no key at activation; rate limit deferred. | class-auth.php:72; class-activator.php:104 |
 | S7 | Medium | **Static CSRF-like exposure in retry link**: `check_admin_referer( 'cucp_retry_' . $_GET[..] )` uses unsanitized input in the nonce action (diagnostics.php:44). Low impact, but it should be sanitized first. | class-diagnostics.php:44 |
-| S8 | Medium | **Settings page saves on any `admin_init` request carrying the POST field** and re-posts secrets as hidden inputs; no whitelist validation of `environment` (any string) which also decides whether HTTPS is enforced. | settings.php:50-71 |
+| S8 | Medium · fixed in step 11 (Settings API, `manage_woocommerce` per group, `environment` whitelisted, secrets never re-posted) | **Settings page saves on any `admin_init` request carrying the POST field** and re-posts secrets as hidden inputs; no whitelist validation of `environment` (any string) which also decides whether HTTPS is enforced. | settings.php:50-71 |
 | S9 | Medium | **HTTPS is enforced only when `environment` = production, and only for REST.** Discovery and sandbox accept HTTP; default environment is sandbox (activator:101), so a fresh install accepts HTTP bearer tokens. | class-auth.php:24-33 |
 | S10 | Fixed (step 12) | **Session IDs/PII.** Full payload (addresses, email) stored in `payload` with 24 h TTL; no purge cron for expired sessions; webhook logs hold full payloads and responses forever. | class-activator.php:42; webhooks.php:276 |
 | S11 | Medium | **Webhook target host is filterable** (`cucp_order_webhook_url`) while the request carries a signed body; acceptable if filtered by trusted code, but there is no allow-list. | class-order-webhooks.php:328 |
@@ -177,7 +177,7 @@ Order is by launch risk: money safety first, then what Google needs to call you 
 | 8 | ~~Variations + product eligibility (type/category/product); shared item-id format~~ | Done |
 | 9 | ~~Merchant Center supplementary feed (`native_commerce`, scheduled, protected URL); configurable item-id format~~ | Done |
 | 10 | ~~Tests for steps 1–9~~ | Done |
-| 11 | Admin restructure to the AGENTS.md tabs on the Settings API (fixes the save handler) | 4–5 d |
+| 11 | ~~Admin restructure to the AGENTS.md tabs on the Settings API (fixes the save handler)~~ | Done |
 | 12 | ~~Log PII masking, retention cron, uninstall cleanup~~ | Done |
 | 13 | Conformance + SLO run on staging, ucp-schema validation, fixes | 3–4 d |
 
@@ -233,7 +233,7 @@ The plugin has no feed yet. These are *proposed* rows for the supplementary data
 | `unit_price` rounding to 2 dp | session-manager.php:374 | derived | Use currency decimals |
 | Rate limits, idempotency retention, IP allow-list | none | Security | New settings |
 | Signature enforcement level, allowed platform profiles | none | Security | New settings |
-| Log level / retention / PII masking | Retention: `log_retention_days` (General, step 12); masking always on | Logs | Move to Logs & debugging tab (step 11) |
+| Log level / retention / PII masking | `debug_logging`, `log_retention_days` in `cucp_logs` (Logs & debugging tab, step 11); masking always on | Logs | Done |
 | Feed URL/format/schedule | none | Merchant Center feed | New settings |
 | Statement descriptor `substr(blogname,0,22)` | payment-handler.php:60 | Payments | Descriptor |
 
@@ -241,9 +241,19 @@ Proposed final structure (option names keep the `cucp_` prefix): the AGENTS.md t
 
 ## 9. Next step
 
-Google MVP steps 1–10 and 12 are done on `feat/google-mvp`. Next: step 11 (settings tabs), then 13 (conformance). Before launch: set the item-id format to match the store's Merchant Center feed plugin, and confirm the open spec points in section 6.
+Google MVP steps 1–12 are done on `feat/google-mvp`. Next: step 13 (conformance, SLO run, ucp-schema validation). Before launch: set the item-id format to match the store's Merchant Center feed plugin, and confirm the open spec points in section 6.
 
 ## 10. Change log
+
+### 2026-12-18: Google MVP step 11, settings tabs (branch `feat/google-mvp`)
+
+- Admin page rebuilt on the WordPress Settings API (https://developer.wordpress.org/plugins/settings/settings-api/) with the AGENTS.md tabs: Overview · General · Capabilities · Products & eligibility · Checkout · Payments · Security · Webhooks · Merchant Center feed · Logs & debugging · Tools.
+- Settings split from the single `cucp_settings` array into one option per tab (`Options`, includes/class-options.php). `Options::maybe_migrate()` copies the old values once (the `sku`/`id` mapping becomes an item-id format) and records `cucp_options_version`; `cucp_settings` is kept for rollback and removed on uninstall.
+- Every field has a typed sanitize callback, a default and help text with its reference URL. Saving one tab can no longer change another. `manage_woocommerce` is required per option group (`option_page_capability_*`).
+- Rules kept on save: Production turns sandbox mode off; an invalid item-id format keeps the previous one; the webhook URL must be HTTPS.
+- Bug fixed: `esc_url_raw` removed `{partner_id}` from saved webhook URLs.
+- Moved: the webhook API key form is now on the Webhooks tab; diagnostics are split into Overview (health checks) and Tools (stuck sessions, rewrite flush, new "Run data retention cleanup now", live profile). Logs & debugging shows recent sessions and webhook deliveries. The old `?tab=diagnostics` link opens Overview.
+- Tests: tests/phpunit/test-settings.php (migration, tab isolation, validation, capability, rendering, no secrets in options or HTML).
 
 ### 2026-12-18: Google MVP step 10, tests for steps 1–9 (branch `feat/google-mvp`)
 

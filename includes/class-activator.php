@@ -96,33 +96,9 @@ class Activator {
 	 * Initialize default settings and generate cryptographic keys if not present.
 	 */
 	public static function init_default_options(): void {
-		if ( false === get_option( 'cucp_settings' ) ) {
-			$defaults = [
-				'environment'         => 'sandbox', // sandbox | production
-				'ucp_version'         => '2026-04-08',
-				'partner_id'          => '',
-				'gpay_merchant_id'    => '',
-				'product_id_mapping'  => 'format', // format (item_id_format template) | custom_meta
-				'item_id_format'      => '{id}',
-				'excluded_product_types' => [ 'grouped', 'external', 'subscription', 'variable-subscription', 'booking', 'accommodation-booking' ],
-				'excluded_categories' => [],
-				'feed_enabled'        => 'no',
-				'feed_format'         => 'tsv',
-				'feed_variant_options' => 'yes',
-				'feed_price'          => 'no',
-				'feed_interval_hours' => 24,
-				'custom_meta_field'   => '',
-				'privacy_policy_url'  => get_privacy_policy_url(),
-				'terms_of_service_url'=> '',
-				'debug_logging'       => 'yes',
-				'log_retention_days'  => 30,
-				'complete_lock_timeout' => 120,
-				'webhook_url'          => '',
-				'webhook_max_attempts' => 5,
-				'sandbox_mode'        => 'no', // 'yes' = simulated payments (TEST ONLY, blocked in production).
-			];
-			add_option( 'cucp_settings', $defaults );
-		}
+		// Settings live in one option per settings tab; older installs are migrated first.
+		Options::maybe_migrate();
+		Options::add_defaults( [ 'privacy_policy_url' => (string) get_privacy_policy_url() ] );
 
 		// Ensure JWK keys exist.
 		if ( class_exists( __NAMESPACE__ . '\\Auth' ) ) {

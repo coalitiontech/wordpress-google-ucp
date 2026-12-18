@@ -94,7 +94,7 @@ class SessionManager {
 			return $resolved_items;
 		}
 
-		$settings   = get_option( 'cucp_settings', [] );
+		$settings   = Options::all();
 		$ttl_hours  = ! empty( $settings['session_ttl_hours'] ) ? absint( $settings['session_ttl_hours'] ) : self::SESSION_TTL_HOURS;
 		$expires_ts = time() + ( $ttl_hours * HOUR_IN_SECONDS );
 		$now_gmt    = current_time( 'mysql', true );
@@ -391,8 +391,8 @@ class SessionManager {
 	 * @return int
 	 */
 	public static function lock_timeout(): int {
-		$settings = get_option( 'cucp_settings', [] );
-		$seconds  = (int) ( is_array( $settings ) ? ( $settings['complete_lock_timeout'] ?? self::DEFAULT_LOCK_TIMEOUT ) : self::DEFAULT_LOCK_TIMEOUT );
+		$settings = Options::all();
+		$seconds  = (int) ( $settings['complete_lock_timeout'] ?? self::DEFAULT_LOCK_TIMEOUT );
 		return max( 30, min( 3600, $seconds ) );
 	}
 

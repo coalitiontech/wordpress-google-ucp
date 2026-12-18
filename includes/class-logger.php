@@ -41,7 +41,7 @@ class Logger {
 	 * @return bool
 	 */
 	public function is_debug_enabled(): bool {
-		$settings = get_option( 'cucp_settings', [] );
+		$settings = Options::all();
 		return isset( $settings['debug_logging'] ) && 'yes' === $settings['debug_logging'];
 	}
 

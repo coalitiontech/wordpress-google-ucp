@@ -224,7 +224,6 @@ final class ProductIds {
 	 * @return array
 	 */
 	private static function settings(): array {
-		$settings = get_option( 'cucp_settings', [] );
-		return is_array( $settings ) ? $settings : [];
+		return Options::all();
 	}
 }

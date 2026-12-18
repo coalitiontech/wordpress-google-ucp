@@ -87,9 +87,9 @@ class Test_Payment_Handler extends Cucp_Test_Case {
 	}
 
 	public function test_missing_sandbox_setting_counts_as_off(): void {
-		$settings = get_option( 'cucp_settings' );
-		unset( $settings['sandbox_mode'] );
-		update_option( 'cucp_settings', $settings );
+		$payments = get_option( 'cucp_payments' );
+		unset( $payments['sandbox_mode'] );
+		update_option( 'cucp_payments', $payments );
 
 		$result = $this->complete( null, $this->session() );
 

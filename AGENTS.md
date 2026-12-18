@@ -126,6 +126,7 @@ docs/                           ucp-status.md, architecture notes
 - `composer install`, then `composer test`. Real WordPress + WooCommerce + the plugin, in the
   dedicated database `ucp_test` (the site database is never used; the suite drops all tables).
 - Create it once: `CREATE DATABASE ucp_test CHARACTER SET utf8mb4;` on the same MySQL server as the site.
+- Run one suite at a time: two runs (e.g. `composer test` and `composer test:coverage`) share `ucp_test` and break each other's tests.
 - Windows (XAMPP/WAMP): if OpenSSL cannot find `openssl.cnf`, key generation fails. The test
   bootstrap finds it automatically; on a real Windows host define `CUCP_OPENSSL_CONFIG` in wp-config.php.
 - Tests extend `Cucp_Test_Case` (helpers: settings, fake gateways, real REST dispatch). Add REST-level

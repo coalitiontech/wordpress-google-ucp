@@ -353,8 +353,7 @@ class OrderWebhooks {
 	 * @return string
 	 */
 	public static function endpoint(): string {
-		$settings   = get_option( 'cucp_settings', [] );
-		$settings   = is_array( $settings ) ? $settings : [];
+		$settings   = Options::all();
 		$partner_id = trim( (string) ( $settings['partner_id'] ?? '' ) );
 		$template   = trim( (string) ( $settings['webhook_url'] ?? '' ) );
 		$template   = '' !== $template ? $template : self::DEFAULT_URL;
@@ -392,8 +391,8 @@ class OrderWebhooks {
 	 * @return int
 	 */
 	public static function max_attempts(): int {
-		$settings = get_option( 'cucp_settings', [] );
-		$value    = is_array( $settings ) ? (int) ( $settings['webhook_max_attempts'] ?? self::DEFAULT_MAX_ATTEMPTS ) : self::DEFAULT_MAX_ATTEMPTS;
+		$settings = Options::all();
+		$value    = (int) ( $settings['webhook_max_attempts'] ?? self::DEFAULT_MAX_ATTEMPTS );
 		return max( 1, min( 10, $value ) );
 	}
 

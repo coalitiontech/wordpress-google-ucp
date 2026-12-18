@@ -294,7 +294,7 @@ class Test_Privacy extends Cucp_Test_Case {
 		include dirname( __DIR__, 2 ) . '/uninstall.php';
 		remove_filter( 'upload_dir', $redirect );
 
-		foreach ( [ 'cucp_settings', 'cucp_security', 'cucp_signing_keys', 'cucp_feed_state', 'cucp_db_version' ] as $option ) {
+		foreach ( array_merge( array_keys( \Coalition\GoogleUCP\Options::GROUPS ), [ 'cucp_settings', 'cucp_options_version', 'cucp_security', 'cucp_signing_keys', 'cucp_feed_state', 'cucp_db_version' ] ) as $option ) {
 			$this->assertFalse( get_option( $option ), $option . ' is removed.' );
 		}
 		$this->assertFalse( get_transient( 'cucp_retention_checked' ) );

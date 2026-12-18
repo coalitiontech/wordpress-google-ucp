@@ -32,7 +32,7 @@ class Auth {
 	 * @return bool
 	 */
 	public function is_https_compliant(): bool {
-		$settings = get_option( 'cucp_settings', [] );
+		$settings = Options::all();
 		$is_production = isset( $settings['environment'] ) && 'production' === $settings['environment'];
 
 		if ( $is_production && ! is_ssl() ) {

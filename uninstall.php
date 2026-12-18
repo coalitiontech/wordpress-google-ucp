@@ -30,8 +30,25 @@ function cucp_uninstall_site(): void {
 	$wpdb->query( "DROP TABLE IF EXISTS {$wpdb->prefix}cucp_sessions" ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.DirectDatabaseQuery.SchemaChange
 	$wpdb->query( "DROP TABLE IF EXISTS {$wpdb->prefix}cucp_webhook_logs" ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.DirectDatabaseQuery.SchemaChange
 
-	// Options (settings, encrypted secrets, signing keys, feed state, schema version).
-	foreach ( [ 'cucp_settings', 'cucp_security', 'cucp_signing_keys', 'cucp_jwk_keys', 'cucp_feed_state', 'cucp_db_version' ] as $option ) {
+	// Options: one per settings tab, the legacy single option, encrypted secrets, signing keys,
+	// feed state, schema and options versions.
+	$options = [
+		'cucp_general',
+		'cucp_products',
+		'cucp_checkout',
+		'cucp_payments',
+		'cucp_webhooks',
+		'cucp_feed',
+		'cucp_logs',
+		'cucp_settings',
+		'cucp_options_version',
+		'cucp_security',
+		'cucp_signing_keys',
+		'cucp_jwk_keys',
+		'cucp_feed_state',
+		'cucp_db_version',
+	];
+	foreach ( $options as $option ) {
 		delete_option( $option );
 	}
 

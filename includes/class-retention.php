@@ -49,8 +49,8 @@ final class Retention {
 	 * @return int
 	 */
 	public static function days(): int {
-		$settings = get_option( 'cucp_settings', [] );
-		$value    = is_array( $settings ) ? (int) ( $settings['log_retention_days'] ?? self::DEFAULT_DAYS ) : self::DEFAULT_DAYS;
+		$settings = Options::all();
+		$value    = (int) ( $settings['log_retention_days'] ?? self::DEFAULT_DAYS );
 		return max( self::MIN_DAYS, min( self::MAX_DAYS, $value ) );
 	}
 

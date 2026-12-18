@@ -158,7 +158,7 @@ class Discovery {
 	 * @return array
 	 */
 	public static function get_payment_handlers(): array {
-		$settings      = get_option( 'cucp_settings', [] );
+		$settings      = Options::all();
 		$is_production = 'production' === ( $settings['environment'] ?? 'sandbox' );
 
 		/**

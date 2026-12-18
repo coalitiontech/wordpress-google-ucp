@@ -365,7 +365,7 @@ class PaymentHandler {
 	 * @return bool
 	 */
 	public static function is_sandbox_mode_active(): bool {
-		$settings = get_option( 'cucp_settings', [] );
+		$settings = Options::all();
 		return isset( $settings['sandbox_mode'] ) && 'yes' === $settings['sandbox_mode']
 			&& 'production' !== ( $settings['environment'] ?? 'sandbox' );
 	}

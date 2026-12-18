@@ -245,7 +245,7 @@ final class Checkout {
 	 * @return array
 	 */
 	public static function links(): array {
-		$settings = get_option( 'cucp_settings', [] );
+		$settings = Options::all();
 		$privacy  = ! empty( $settings['privacy_policy_url'] ) ? $settings['privacy_policy_url'] : get_privacy_policy_url();
 		$terms    = ! empty( $settings['terms_of_service_url'] ) ? $settings['terms_of_service_url'] : wc_get_page_permalink( 'terms' );
 

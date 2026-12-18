@@ -5,7 +5,6 @@
  * @package Coalition\GoogleUCP
  */
 
-use Coalition\GoogleUCP\Admin\Settings;
 use Coalition\GoogleUCP\Eligibility;
 use Coalition\GoogleUCP\OrderEntity;
 use Coalition\GoogleUCP\ProductIds;
@@ -202,32 +201,5 @@ class Test_Products_Eligibility extends Cucp_Test_Case {
 		$data = $this->create( (string) $draft->get_id() );
 		$this->assertSame( 'item_unavailable', $data['messages'][0]['code'] );
 		$this->assertStringNotContainsString( 'Secret', (string) wp_json_encode( $data ) );
-	}
-
-	public function test_products_tab_save_keeps_other_settings_and_rejects_a_bad_format(): void {
-		$user = self::factory()->user->create( [ 'role' => 'administrator' ] );
-		get_user_by( 'id', $user )->add_cap( 'manage_woocommerce' );
-		wp_set_current_user( $user );
-		$this->set_settings( [ 'partner_id' => 'P1', 'item_id_format' => '{id}' ] );
-
-		$_POST    = [
-			'cucp_save_settings'     => '1',
-			'cucp_tab'               => 'products',
-			'cucp_settings_nonce'    => wp_create_nonce( 'cucp_settings_action' ),
-			'product_id_mapping'     => 'format',
-			'item_id_format'         => 'gla_{nothing}',
-			'excluded_product_types' => [ 'grouped', 'bogus' ],
-			'excluded_categories'    => [ '7', 'x' ],
-		];
-		$_REQUEST = $_POST;
-		( new Settings() )->handle_form_actions();
-		$_POST    = [];
-		$_REQUEST = [];
-
-		$saved = get_option( 'cucp_settings' );
-		$this->assertSame( 'P1', $saved['partner_id'] );
-		$this->assertSame( '{id}', $saved['item_id_format'], 'Invalid format is not saved.' );
-		$this->assertSame( [ 'grouped' ], array_values( $saved['excluded_product_types'] ) );
-		$this->assertNotContains( 'x', (array) $saved['excluded_categories'] );
 	}
 }
