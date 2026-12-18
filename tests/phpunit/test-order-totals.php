@@ -8,6 +8,7 @@
  * @package Coalition\GoogleUCP
  */
 
+use Coalition\GoogleUCP\OrderEntity;
 use Coalition\GoogleUCP\Plugin;
 
 class Test_Order_Totals extends Cucp_Test_Case {
@@ -241,5 +242,108 @@ class Test_Order_Totals extends Cucp_Test_Case {
 		$this->assertSame( 'recoverable', $result['payload']['messages'][0]['severity'] );
 		$this->assertCount( 0, WC_Stripe_API::$calls );
 		$this->assertSame( $before, $this->count_orders() );
+	}
+
+	/**
+	 * Tax rate for California.
+	 *
+	 * @param string $rate Rate in percent.
+	 */
+	private function ca_tax( string $rate ): void {
+		update_option( 'woocommerce_calc_taxes', 'yes' );
+		WC_Tax::_insert_tax_rate(
+			[
+				'tax_rate_country'  => 'US',
+				'tax_rate_state'    => 'CA',
+				'tax_rate'          => $rate,
+				'tax_rate_name'     => 'CA',
+				'tax_rate_priority' => 1,
+				'tax_rate_shipping' => 1,
+				'tax_rate_class'    => '',
+			]
+		);
+	}
+
+	/**
+	 * Complete a California session with a taxable fee; return the order entity totals.
+	 *
+	 * @param string $price Product price.
+	 * @param int    $qty   Quantity.
+	 * @return array{0: array, 1: WC_Order, 2: array} Totals by position, the order, the entity.
+	 */
+	private function webhook_totals( string $price, int $qty ): array {
+		$this->zone( [ 'flat_rate' => [ 'title' => 'Flat', 'cost' => '4.99', 'tax_status' => 'taxable' ] ] );
+		$fee = static function ( WC_Cart $cart ): void {
+			$cart->add_fee( 'Handling', 2, true );
+		};
+		add_action( 'woocommerce_cart_calculate_fees', $fee );
+		$data = $this->session( $this->product( $price ), $qty );
+		$done = $this->complete( $data['id'] );
+		remove_action( 'woocommerce_cart_calculate_fees', $fee );
+		$this->assertSame( 'completed', $done['status'] );
+		$order  = wc_get_order( (int) $done['order']['id'] );
+		$entity = OrderEntity::build( $order );
+		return [ $entity['totals'], $order, $entity ];
+	}
+
+	/**
+	 * Assert that every part except the total adds up to the total.
+	 *
+	 * @param array $totals Totals.
+	 */
+	private function assert_parts_add_up( array $totals ): void {
+		$total = 0;
+		$sum   = 0;
+		foreach ( $totals as $line ) {
+			if ( 'total' === $line['type'] ) {
+				$total = $line['amount'];
+			} else {
+				$sum += $line['amount'];
+			}
+		}
+		$this->assertSame( $total, $sum, 'The parts add up to the total.' );
+	}
+
+	public function test_webhook_totals_have_fee_lines_and_add_up(): void {
+		[ $totals, $order ] = $this->webhook_totals( '12.00', 1 );
+
+		$this->assertSame( [ 'subtotal', 'fulfillment', 'fee', 'total' ], array_column( $totals, 'type' ), 'No tax line: taxes are off.' );
+		$fee = array_values( array_filter( $totals, static fn( $t ) => 'fee' === $t['type'] ) )[0];
+		$this->assertSame( 'Handling', $fee['display_text'] );
+		$this->assertSame( 200, $fee['amount'] );
+		$this->assertSame( (int) round( (float) $order->get_total() * 100 ), end( $totals )['amount'] );
+		$this->assert_parts_add_up( $totals );
+	}
+
+	public function test_webhook_totals_for_a_tax_exclusive_store_have_a_tax_line(): void {
+		$this->ca_tax( '10.0000' );
+		[ $totals, $order ] = $this->webhook_totals( '12.00', 1 );
+
+		$this->assertSame( [ 'subtotal', 'fulfillment', 'fee', 'tax', 'total' ], array_column( $totals, 'type' ) );
+		$by_type = array_column( $totals, 'amount', 'type' );
+		$this->assertSame( 1200, $by_type['subtotal'], 'Subtotal before tax.' );
+		$this->assertSame( (int) round( (float) $order->get_total_tax() * 100 ), $by_type['tax'] );
+		$this->assertArrayNotHasKey( 'display_text', $totals[0] );
+		$this->assert_parts_add_up( $totals );
+	}
+
+	public function test_webhook_totals_for_a_tax_inclusive_store_follow_google(): void {
+		update_option( 'woocommerce_prices_include_tax', 'yes' );
+		$this->ca_tax( '7.2500' );
+		[ $totals, $order, $entity ] = $this->webhook_totals( '9.99', 3 );
+
+		$this->assertNotContains( 'tax', array_column( $totals, 'type' ), 'Google: omit separate "tax" entries.' );
+		$this->assertSame( 'subtotal', $totals[0]['type'] );
+		$this->assertSame( 'Subtotal (including taxes)', $totals[0]['display_text'] );
+		$this->assertSame( 2997, $totals[0]['amount'], 'The subtotal includes tax: 3 x 9.99 as entered.' );
+		// Flat-rate costs are entered without tax even in tax-inclusive stores: 4.99 + 7.25 %.
+		$this->assertSame( (int) round( ( (float) $order->get_shipping_total() + (float) $order->get_shipping_tax() ) * 100 ), array_column( $totals, 'amount', 'type' )['fulfillment'], 'Shipping with its tax.' );
+		$this->assertSame( 535, array_column( $totals, 'amount', 'type' )['fulfillment'] );
+		$this->assertSame( (int) round( (float) $order->get_total() * 100 ), end( $totals )['amount'] );
+		$this->assert_parts_add_up( $totals );
+
+		$line = array_column( $entity['line_items'][0]['totals'], 'amount', 'type' );
+		$this->assertSame( 2997, $line['subtotal'], 'Line totals include tax too.' );
+		$this->assertSame( 999, $entity['line_items'][0]['item']['price'] );
 	}
 }

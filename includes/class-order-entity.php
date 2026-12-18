@@ -47,6 +47,8 @@ final class OrderEntity {
 		$canceled  = 'cancelled' === $order->get_status();
 		$events    = self::events( $order );
 		$fulfilled = (bool) array_intersect( self::FULFILLED_TYPES, array_column( $events, 'type' ) );
+		// Tax-inclusive stores show prices with tax everywhere (see totals()).
+		$inclusive = wc_tax_enabled() && $order->get_prices_include_tax();
 
 		$line_items = [];
 		$expected   = [];
@@ -59,13 +61,15 @@ final class OrderEntity {
 			$total = $canceled ? 0 : $original;
 			$done     = $fulfilled ? $total : 0;
 			$line_id  = self::line_id( $item );
+			$line_sub = (float) $item->get_subtotal() + ( $inclusive ? (float) $item->get_subtotal_tax() : 0.0 );
+			$line_tot = (float) $item->get_total() + ( $inclusive ? (float) $item->get_total_tax() : 0.0 );
 
 			$line_items[] = [
 				'id'       => $line_id,
 				'item'     => [
 					'id'    => self::item_id( $item ),
 					'title' => $item->get_name(),
-					'price' => Money::to_minor( $original > 0 ? (float) $item->get_subtotal() / $original : 0.0, $currency ),
+					'price' => Money::to_minor( $original > 0 ? $line_sub / $original : 0.0, $currency ),
 				],
 				'quantity' => [
 					'original'  => $original,
@@ -75,11 +79,11 @@ final class OrderEntity {
 				'totals'   => [
 					[
 						'type'   => 'subtotal',
-						'amount' => Money::to_minor( (float) $item->get_subtotal(), $currency ),
+						'amount' => Money::to_minor( $line_sub, $currency ),
 					],
 					[
 						'type'   => 'total',
-						'amount' => Money::to_minor( (float) $item->get_total(), $currency ),
+						'amount' => Money::to_minor( $line_tot, $currency ),
 					],
 				],
 				'status'   => self::line_status( $total, $done ),
@@ -333,42 +337,84 @@ final class OrderEntity {
 	}
 
 	/**
-	 * Order totals in minor units (same types and signs as the checkout totals).
+	 * Order totals in minor units: subtotal, discount (negative), fulfillment, one fee line per
+	 * WooCommerce fee, tax, total. The parts add up to the total.
+	 *
+	 * Tax-inclusive stores (WooCommerce "prices entered with tax"): Google's "Tax-inclusive
+	 * pricing" rules: the subtotal includes tax ("Subtotal (including taxes)"), and there is no
+	 * separate tax entry; discounts, shipping and fees are shown with their tax too.
+	 * https://developers.google.com/merchant/ucp/guides/overview/order-lifecycle
 	 *
 	 * @param \WC_Order $order Order.
 	 * @return array
 	 */
 	private static function totals( \WC_Order $order ): array {
-		$currency = $order->get_currency();
-		$totals   = [
-			[
-				'type'   => 'subtotal',
-				'amount' => Money::to_minor( (float) $order->get_subtotal(), $currency ),
-			],
-		];
-		if ( (float) $order->get_discount_total() > 0 ) {
-			$totals[] = [
+		$currency  = $order->get_currency();
+		$minor     = static fn( float $amount ): int => Money::to_minor( $amount, $currency );
+		$inclusive = wc_tax_enabled() && $order->get_prices_include_tax();
+
+		$subtotal = (float) $order->get_subtotal();
+		if ( $inclusive ) {
+			foreach ( $order->get_items() as $item ) {
+				$subtotal += $item instanceof \WC_Order_Item_Product ? (float) $item->get_subtotal_tax() : 0.0;
+			}
+		}
+		$discount = (float) $order->get_discount_total() + ( $inclusive ? (float) $order->get_discount_tax() : 0.0 );
+		$shipping = (float) $order->get_shipping_total() + ( $inclusive ? (float) $order->get_shipping_tax() : 0.0 );
+
+		$parts = [];
+		if ( $discount > 0 ) {
+			$parts[] = [
 				'type'   => 'discount',
-				'amount' => -1 * Money::to_minor( (float) $order->get_discount_total(), $currency ),
+				'amount' => -1 * $minor( $discount ),
 			];
 		}
 		if ( ! empty( $order->get_items( 'shipping' ) ) ) {
-			$totals[] = [
+			$parts[] = [
 				'type'   => 'fulfillment',
-				'amount' => Money::to_minor( (float) $order->get_shipping_total(), $currency ),
+				'amount' => $minor( $shipping ),
 			];
 		}
-		if ( wc_tax_enabled() ) {
-			$totals[] = [
+		foreach ( $order->get_fees() as $fee ) {
+			$parts[] = [
+				'type'         => 'fee',
+				'display_text' => (string) $fee->get_name(),
+				'amount'       => $minor( (float) $fee->get_total() + ( $inclusive ? (float) $fee->get_total_tax() : 0.0 ) ),
+			];
+		}
+		if ( wc_tax_enabled() && ! $inclusive ) {
+			$parts[] = [
 				'type'   => 'tax',
-				'amount' => Money::to_minor( (float) $order->get_total_tax(), $currency ),
+				'amount' => $minor( (float) $order->get_total_tax() ),
 			];
 		}
-		$totals[] = [
-			'type'   => 'total',
-			'amount' => Money::to_minor( (float) $order->get_total(), $currency ),
+
+		$total          = $minor( (float) $order->get_total() );
+		$subtotal_minor = $minor( $subtotal );
+		// Each part is rounded on its own: a cent of rounding goes to the subtotal so the parts
+		// add up to the total. A larger gap is real and left visible.
+		$gap = $total - $subtotal_minor - array_sum( array_column( $parts, 'amount' ) );
+		if ( 0 !== $gap && abs( $gap ) <= count( $parts ) + 1 ) {
+			$subtotal_minor += $gap;
+		}
+
+		$first = [
+			'type'   => 'subtotal',
+			'amount' => $subtotal_minor,
 		];
-		return $totals;
+		if ( $inclusive ) {
+			$first['display_text'] = __( 'Subtotal (including taxes)', 'coalition-google-ucp' );
+		}
+		return array_merge(
+			[ $first ],
+			$parts,
+			[
+				[
+					'type'   => 'total',
+					'amount' => $total,
+				],
+			]
+		);
 	}
 
 	/**
