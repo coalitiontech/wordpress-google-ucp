@@ -17,11 +17,13 @@ cart, identity linking, loyalty, MCP and A2A are not offered.
 - **Requirements:** WooCommerce 11.0 or later (was 9.0), because the
   WooCommerce Stripe Gateway used for Google Pay requires 11.x. PHP 8.2 and
   WordPress 6.5 minimums are unchanged.
-- **Database:** schema 1.1.2, applied automatically on the first request after
+- **Database:** schema 1.1.3, applied automatically on the first request after
   updating (no manual step): the table `wp_cucp_idempotency`; delivery state
-  columns on `wp_cucp_webhook_logs` (existing rows are classified); and
-  encrypted session payloads with an email hash column (existing rows are
-  encrypted).
+  columns on `wp_cucp_webhook_logs` (existing rows are classified, and events
+  still being retried are kept and re-queued); encrypted session payloads with
+  an email hash column (existing rows are encrypted in batches of up to 1,000
+  per run, continued by the 5-minute background job); and a `version` column
+  on `wp_cucp_sessions`.
 - **Environment:** there is no default any more. New installs must choose
   Sandbox or Production on the General tab; until then the UCP endpoints answer
   503. The choice must match the WooCommerce Stripe Gateway mode (Sandbox =
@@ -152,6 +154,26 @@ cart, identity linking, loyalty, MCP and A2A are not offered.
     alerts when events fail.
   - **Platform profile fetches** are HTTPS only, from trusted hosts only, with
     `wp_safe_remote_get`, in every environment (SSRF).
+- Second review round fixes:
+  - **Webhooks by row.** Order webhooks are dispatched by their log row, and
+    every queued event gets its own event id, so a reused id (for example a
+    repeated refund id) can no longer block or replace another event. An event
+    waiting behind an older one of the same order still gives up when its
+    24-hour retry window ends.
+  - **`/complete` claims the version it read.** Sessions have a row version;
+    the claim fails if the session changed after it was read (for example a
+    PUT in between). Nothing is charged and the current checkout is returned
+    with a `checkout_changed` warning.
+  - **The claim is re-checked** right before the charge (with at least 90 s
+    left on the lock) and before the order is marked paid. A request whose
+    claim was taken over charges nothing, and a cancelled order is never
+    marked paid: a charge that lands anyway is recorded on the order and
+    linked by the next attempt instead of charging again.
+  - **Stripe `idempotency_error`** is an unknown outcome (reconciled with
+    Stripe), not "nothing charged".
+  - **Upgrades** keep webhook events that were still retrying, and the session
+    encryption migration runs in batches and never writes an empty payload.
+  - **`cucp_session_cancelled`** fires only after the cancel is stored.
 - Every bad line item is reported in one response as `messages[]` with paths,
   instead of failing on the first one.
 - Webhook and lock timestamps are in UTC. `Webhook-Timestamp` uses RFC 3339
@@ -180,11 +202,19 @@ cart, identity linking, loyalty, MCP and A2A are not offered.
 
 ### Verification
 
-- PHPUnit: 209 tests, 1,351 assertions (real WordPress and WooCommerce,
-  database `ucp_test`), including a simulated Stripe timeout and the
-  update/cancel races. PHPStan: no new findings. PHPCS: 0 errors.
+- PHPUnit: 221 tests, 1,454 assertions (real WordPress and WooCommerce,
+  database `ucp_test`), including a simulated Stripe timeout, the
+  update/cancel races, a PUT between the read and the claim, and a claim
+  lost before or during the charge. PHPStan: no new findings. PHPCS: 0 errors.
 - Stripe test mode, on demand (`composer test:stripe-live`): 9 of 9 pass on
   WooCommerce 11.4.1 with Stripe Gateway 11.3.0 (re-run twice after the review fixes).
+  After the second review round: 5 runs; 2 pass 9 of 9. In the other 3, one
+  test (crash after charge) failed only on its own Stripe Search checks:
+  twice the final "no second PaymentIntent" count after every payment
+  assertion had passed (same order, same transaction, no new order), once
+  because Search had not indexed the first PaymentIntent within the test's
+  120 s wait. The test's Search-based checks are sensitive to Stripe Search
+  indexing lag.
 - UCP conformance suite on localhost: 131 tests, 11 failures, 0 errors. After
   the review fixes: 12 failures, 0 errors. The extra one is version negotiation,
   which can't pass with "Platform version check" off; it is off on the local
