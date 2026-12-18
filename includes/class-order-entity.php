@@ -161,8 +161,19 @@ final class OrderEntity {
 	 */
 	public static function add_adjustment( \WC_Order $order, string $type, array $fields = [] ): array {
 		$adjustments = self::adjustments( $order );
-		$adjustment  = [
-			'id'          => (string) ( $fields['id'] ?? sprintf( 'adj_%d_%d', $order->get_id(), count( $adjustments ) + 1 ) ),
+		// Every call appends its own entry: an id the caller reuses (e.g. a status change of the
+		// same dispute) gets a suffix, so ids stay unique in the order and as Webhook-Ids.
+		$id    = (string) ( $fields['id'] ?? sprintf( 'adj_%d_%d', $order->get_id(), count( $adjustments ) + 1 ) );
+		$taken = array_map( 'strval', array_column( $adjustments, 'id' ) );
+		if ( in_array( $id, $taken, true ) ) {
+			$n = 2;
+			while ( in_array( $id . '-' . $n, $taken, true ) ) {
+				++$n;
+			}
+			$id .= '-' . $n;
+		}
+		$adjustment = [
+			'id'          => $id,
 			'type'        => sanitize_key( $type ),
 			'occurred_at' => gmdate( 'Y-m-d\TH:i:s\Z' ),
 			'status'      => (string) ( $fields['status'] ?? 'completed' ),

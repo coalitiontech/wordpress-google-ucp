@@ -383,8 +383,9 @@ class OrderWebhooks {
 	public function enqueue( \WC_Order $order, string $webhook_id, string $event_type ): void {
 		global $wpdb;
 
-		$table = $wpdb->prefix . 'cucp_webhook_logs';
-		$now   = current_time( 'mysql', true );
+		$table      = $wpdb->prefix . 'cucp_webhook_logs';
+		$now        = current_time( 'mysql', true );
+		$webhook_id = self::unique_event_id( $webhook_id );
 		$wpdb->insert(
 			$table,
 			[
@@ -403,11 +404,69 @@ class OrderWebhooks {
 			],
 			[ '%s', '%s', '%s', '%d', '%d', '%d', '%s', '%s', '%s', '%s', '%s' ]
 		);
+		$log_id = (int) $wpdb->insert_id;
 
-		if ( function_exists( 'as_schedule_single_action' ) ) {
-			as_schedule_single_action( time(), self::ACTION_HOOK, [ 'event_id' => $webhook_id, 'attempt' => 1 ], 'cucp' );
+		if ( $log_id > 0 && function_exists( 'as_schedule_single_action' ) ) {
+			as_schedule_single_action( time(), self::ACTION_HOOK, self::action_args( $log_id, 1 ), 'cucp' );
 		}
 		$this->logger->info( 'Order webhook queued', [ 'event_id' => $webhook_id, 'type' => $event_type, 'order_id' => $order->get_id() ] );
+	}
+
+	/**
+	 * A Webhook-Id not used by any earlier event: the id itself, or the id with "-2", "-3", ...
+	 * Each call is its own event (its own Webhook-Id and Idempotency-Key), even when an
+	 * integration reuses an id, e.g. to report a status change of the same dispute.
+	 *
+	 * @param string $base Requested id (event or adjustment id).
+	 * @return string
+	 */
+	public static function unique_event_id( string $base ): string {
+		global $wpdb;
+		$table = $wpdb->prefix . 'cucp_webhook_logs';
+		$base  = substr( $base, 0, 56 ); // Room for the suffix in event_id varchar(64).
+		$taken = (array) $wpdb->get_col( $wpdb->prepare( "SELECT event_id FROM {$table} WHERE event_id = %s OR event_id LIKE %s", $base, $wpdb->esc_like( $base ) . '-%' ) ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		if ( ! in_array( $base, $taken, true ) ) {
+			return $base;
+		}
+		$n = 2;
+		while ( in_array( $base . '-' . $n, $taken, true ) ) {
+			++$n;
+		}
+		return $base . '-' . $n;
+	}
+
+	/**
+	 * Action Scheduler arguments for one delivery attempt: the log row id, never the event id
+	 * (event ids from older versions may repeat; the row id is unique).
+	 *
+	 * @param int $log_id  Log row id.
+	 * @param int $attempt Attempt number.
+	 * @return array{log_id: int, attempt: int}
+	 */
+	public static function action_args( int $log_id, int $attempt ): array {
+		return [
+			'log_id'  => $log_id,
+			'attempt' => $attempt,
+		];
+	}
+
+	/**
+	 * The log row an action or admin request refers to: a row id (int), or an event id (string,
+	 * actions queued by versions before 1.1.3 and the admin link): the oldest pending row with
+	 * that id first, so a duplicate can never hide an older pending row.
+	 *
+	 * @param int|string $ref Row id or event id.
+	 * @return array|null
+	 */
+	private static function find_row( int|string $ref ): ?array {
+		global $wpdb;
+		$table = $wpdb->prefix . 'cucp_webhook_logs';
+		if ( is_int( $ref ) ) {
+			$row = $wpdb->get_row( $wpdb->prepare( "SELECT * FROM {$table} WHERE id = %d", $ref ), ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		} else {
+			$row = $wpdb->get_row( $wpdb->prepare( "SELECT * FROM {$table} WHERE event_id = %s ORDER BY ( state = %s ) DESC, IF( state = %s, id, -id ) LIMIT 1", $ref, self::STATE_PENDING, self::STATE_PENDING ), ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		}
+		return is_array( $row ) ? $row : null;
 	}
 
 	/**
@@ -476,18 +535,20 @@ class OrderWebhooks {
 	 * event of the same order is still pending, and an event older than one already delivered
 	 * is dropped as superseded (each body is a full order snapshot). Undelivered events are
 	 * retried with backoff until retry_hours() after they were queued, including while the
-	 * endpoint or API key is missing or the event cannot be signed.
+	 * endpoint or API key is missing or the event cannot be signed. Waiting behind an older event
+	 * counts against the same window.
 	 *
-	 * @param string $event_id Webhook-Id.
-	 * @param int    $attempt  Attempt number requested by the scheduler (the stored count wins).
+	 * @param int|string $ref     Log row id (actions queued since 1.1.3), or an event id (older
+	 *                            actions and direct calls).
+	 * @param int        $attempt Attempt number requested by the scheduler (the stored count wins).
 	 */
-	public function execute_webhook_dispatch( string $event_id, int $attempt = 1 ): void {
+	public function execute_webhook_dispatch( int|string $ref, int $attempt = 1 ): void {
 		global $wpdb;
 
 		$table = $wpdb->prefix . 'cucp_webhook_logs';
-		$row   = $wpdb->get_row( $wpdb->prepare( "SELECT * FROM {$table} WHERE event_id = %s ORDER BY id DESC LIMIT 1", $event_id ), ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
-		if ( ! is_array( $row ) ) {
-			$this->logger->error( 'Webhook log entry not found', [ 'event_id' => $event_id ] );
+		$row   = self::find_row( $ref );
+		if ( null === $row ) {
+			$this->logger->error( 'Webhook log entry not found', [ 'ref' => $ref ] );
 			return;
 		}
 		if ( self::STATE_PENDING !== (string) $row['state'] ) {
@@ -495,6 +556,7 @@ class OrderWebhooks {
 		}
 		$row_id   = (int) $row['id'];
 		$order_id = (int) $row['wc_order_id'];
+		$event_id = (string) $row['event_id'];
 
 		// Drop a stale snapshot: a newer event of this order already reached Google.
 		$newer_sent = (int) $wpdb->get_var( $wpdb->prepare( "SELECT COUNT(*) FROM {$table} WHERE wc_order_id = %d AND id > %d AND state = %s", $order_id, $row_id, self::STATE_DELIVERED ) ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
@@ -507,8 +569,18 @@ class OrderWebhooks {
 		// Keep the order of events: wait for older pending events of the same order.
 		$older = $wpdb->get_row( $wpdb->prepare( "SELECT id, next_attempt_at FROM {$table} WHERE wc_order_id = %d AND id < %d AND state = %s ORDER BY id LIMIT 1", $order_id, $row_id, self::STATE_PENDING ), ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
 		if ( is_array( $older ) ) {
+			// The wait is part of this event's retry window: past its deadline it gives up too
+			// (and lets the next event of the order go), so a stuck older event cannot hold the
+			// order's events forever.
+			$deadline = self::deadline( $row );
+			if ( time() >= $deadline ) {
+				$this->save_result( $row_id, (int) $row['attempts'], 0, '', 'expired: still waiting for an older event of this order when the retry window ended', self::STATE_FAILED );
+				$this->logger->error( 'Order webhook given up while waiting for an older event', [ 'event_id' => $event_id, 'order_id' => $order_id ] );
+				$this->release_next( $order_id, $row_id );
+				return;
+			}
 			$wait = max( time() + self::HOLD_SECONDS, (int) strtotime( (string) $older['next_attempt_at'] . ' UTC' ) + self::HOLD_SECONDS );
-			$this->schedule( $row_id, $event_id, (int) $row['attempts'] + 1, $wait );
+			$this->schedule( $row_id, (int) $row['attempts'] + 1, min( $wait, $deadline ) );
 			return;
 		}
 
@@ -590,7 +662,7 @@ class OrderWebhooks {
 	 * @param string $error    Error code or message.
 	 */
 	private function retry_or_fail( array $row, int $attempt, int $code, string $response, string $error ): void {
-		$deadline = (int) strtotime( (string) $row['created_at'] . ' UTC' ) + self::retry_hours() * HOUR_IN_SECONDS;
+		$deadline = self::deadline( $row );
 		if ( time() >= $deadline ) {
 			$this->save_result( (int) $row['id'], $attempt, $code, $response, $error, self::STATE_FAILED );
 			$this->logger->error( 'Order webhook given up after the retry window', [ 'event_id' => $row['event_id'], 'attempts' => $attempt, 'hours' => self::retry_hours() ] );
@@ -598,21 +670,30 @@ class OrderWebhooks {
 			return;
 		}
 		$this->save_result( (int) $row['id'], $attempt, $code, $response, $error, self::STATE_PENDING );
-		$this->schedule( (int) $row['id'], (string) $row['event_id'], $attempt + 1, min( time() + self::backoff( $attempt ), $deadline ) );
+		$this->schedule( (int) $row['id'], $attempt + 1, min( time() + self::backoff( $attempt ), $deadline ) );
+	}
+
+	/**
+	 * End of an event's retry window (queued time + retry_hours()).
+	 *
+	 * @param array $row Log row.
+	 * @return int Unix time.
+	 */
+	private static function deadline( array $row ): int {
+		return (int) strtotime( (string) $row['created_at'] . ' UTC' ) + self::retry_hours() * HOUR_IN_SECONDS;
 	}
 
 	/**
 	 * Schedule an attempt and record when it is due (the sweep re-queues lost actions).
 	 *
-	 * @param int    $row_id   Log row id.
-	 * @param string $event_id Webhook-Id.
-	 * @param int    $attempt  Attempt number.
-	 * @param int    $when     Unix time.
+	 * @param int $row_id  Log row id.
+	 * @param int $attempt Attempt number.
+	 * @param int $when    Unix time.
 	 */
-	private function schedule( int $row_id, string $event_id, int $attempt, int $when ): void {
+	private function schedule( int $row_id, int $attempt, int $when ): void {
 		global $wpdb;
 		$wpdb->update( $wpdb->prefix . 'cucp_webhook_logs', [ 'next_attempt_at' => gmdate( 'Y-m-d H:i:s', $when ) ], [ 'id' => $row_id ], [ '%s' ], [ '%d' ] );
-		$args = [ 'event_id' => $event_id, 'attempt' => $attempt ];
+		$args = self::action_args( $row_id, $attempt );
 		if ( function_exists( 'as_schedule_single_action' ) && ! as_has_scheduled_action( self::ACTION_HOOK, $args, 'cucp' ) ) {
 			as_schedule_single_action( $when, self::ACTION_HOOK, $args, 'cucp' );
 		}
@@ -627,27 +708,27 @@ class OrderWebhooks {
 	private function release_next( int $order_id, int $after_id ): void {
 		global $wpdb;
 		$table = $wpdb->prefix . 'cucp_webhook_logs';
-		$next  = $wpdb->get_row( $wpdb->prepare( "SELECT id, event_id, attempts FROM {$table} WHERE wc_order_id = %d AND id > %d AND state = %s ORDER BY id LIMIT 1", $order_id, $after_id, self::STATE_PENDING ), ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		$next  = $wpdb->get_row( $wpdb->prepare( "SELECT id, attempts FROM {$table} WHERE wc_order_id = %d AND id > %d AND state = %s ORDER BY id LIMIT 1", $order_id, $after_id, self::STATE_PENDING ), ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
 		if ( is_array( $next ) ) {
-			$this->schedule( (int) $next['id'], (string) $next['event_id'], (int) $next['attempts'] + 1, time() );
+			$this->schedule( (int) $next['id'], (int) $next['attempts'] + 1, time() );
 		}
 	}
 
 	/**
 	 * Reopen a failed event for one more attempt (admin "Retry now").
 	 *
-	 * @param string $event_id Webhook-Id.
+	 * @param int|string $ref Log row id, or an event id.
 	 * @return bool False when the event is unknown or already delivered.
 	 */
-	public function retry_now( string $event_id ): bool {
+	public function retry_now( int|string $ref ): bool {
 		global $wpdb;
 		$table = $wpdb->prefix . 'cucp_webhook_logs';
-		$row   = $wpdb->get_row( $wpdb->prepare( "SELECT id, state, attempts, wc_order_id FROM {$table} WHERE event_id = %s ORDER BY id DESC LIMIT 1", $event_id ), ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
-		if ( ! is_array( $row ) || self::STATE_DELIVERED === (string) $row['state'] ) {
+		$row   = self::find_row( $ref );
+		if ( null === $row || self::STATE_DELIVERED === (string) $row['state'] ) {
 			return false;
 		}
 		$wpdb->update( $table, [ 'state' => self::STATE_PENDING ], [ 'id' => (int) $row['id'] ], [ '%s' ], [ '%d' ] );
-		$this->schedule( (int) $row['id'], $event_id, (int) $row['attempts'] + 1, time() );
+		$this->schedule( (int) $row['id'], (int) $row['attempts'] + 1, time() );
 		return true;
 	}
 
@@ -660,9 +741,9 @@ class OrderWebhooks {
 		global $wpdb;
 		$table = $wpdb->prefix . 'cucp_webhook_logs';
 		$due   = gmdate( 'Y-m-d H:i:s', time() - self::LOST_AFTER );
-		$rows  = $wpdb->get_results( $wpdb->prepare( "SELECT id, event_id, attempts FROM {$table} WHERE state = %s AND ( next_attempt_at IS NULL OR next_attempt_at < %s ) ORDER BY id LIMIT 100", self::STATE_PENDING, $due ), ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		$rows  = $wpdb->get_results( $wpdb->prepare( "SELECT id, attempts FROM {$table} WHERE state = %s AND ( next_attempt_at IS NULL OR next_attempt_at < %s ) ORDER BY id LIMIT 100", self::STATE_PENDING, $due ), ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
 		foreach ( $rows as $row ) {
-			$this->schedule( (int) $row['id'], (string) $row['event_id'], (int) $row['attempts'] + 1, time() );
+			$this->schedule( (int) $row['id'], (int) $row['attempts'] + 1, time() );
 		}
 		return count( $rows );
 	}

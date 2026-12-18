@@ -46,13 +46,14 @@ class Diagnostics {
 
 		// Manual Retry Action.
 		// Manual resend (B16: continues the attempt count instead of restarting at 1).
-		if ( isset( $_GET['cucp_retry_event'] ) ) {
-			$event_id = sanitize_text_field( wp_unslash( $_GET['cucp_retry_event'] ) );
-			check_admin_referer( 'cucp_retry_' . $event_id );
+		// By log row id: event ids from older versions may repeat.
+		if ( isset( $_GET['cucp_retry_log'] ) ) {
+			$log_id = absint( $_GET['cucp_retry_log'] );
+			check_admin_referer( 'cucp_retry_' . $log_id );
 			$webhooks = \Coalition\GoogleUCP\Plugin::instance()->order_webhooks;
-			if ( null !== $webhooks && $webhooks->retry_now( $event_id ) ) {
-				/* translators: %s: event id. */
-				add_settings_error( 'cucp_messages', 'cucp_retried', sprintf( __( 'Webhook event %s queued for sending.', 'coalition-google-ucp' ), esc_html( $event_id ) ), 'updated' );
+			if ( $log_id > 0 && null !== $webhooks && $webhooks->retry_now( $log_id ) ) {
+				/* translators: %d: webhook log row id. */
+				add_settings_error( 'cucp_messages', 'cucp_retried', sprintf( __( 'Webhook event #%d queued for sending.', 'coalition-google-ucp' ), $log_id ), 'updated' );
 			}
 		}
 
@@ -477,8 +478,8 @@ class Diagnostics {
 				<tbody>
 					<?php foreach ( $logs as $log ) :
 						$retry_url = wp_nonce_url(
-							Settings::tab_url( 'logs' ) . '&cucp_retry_event=' . rawurlencode( $log['event_id'] ),
-							'cucp_retry_' . $log['event_id']
+							Settings::tab_url( 'logs' ) . '&cucp_retry_log=' . (int) $log['id'],
+							'cucp_retry_' . (int) $log['id']
 						);
 						$is_success = ( (int) $log['http_status'] >= 200 && (int) $log['http_status'] < 300 );
 					?>
