@@ -155,11 +155,16 @@ class Test_Stripe_Live extends Cucp_Test_Case {
 		}
 		$this->assertCount( 1, $this->intents_for( $session['id'] ), 'Search sees the earlier PaymentIntent.' );
 
-		$data  = $this->complete( $session['id'], $this->gpay( 'tok_amex' ) );
-		$order = wc_get_order( (int) $data['order']['id'] );
+		// Reconciliation finds the succeeded PaymentIntent and completes the session on the kept
+		// order (review finding 1): no new order, no second charge.
+		$before = $this->count_orders();
+		$data   = $this->complete( $session['id'], $this->gpay( 'tok_amex' ) );
+		$order  = wc_get_order( (int) $data['order']['id'] );
 		$this->assertSame( 'completed', $data['status'] );
+		$this->assertSame( $pending->get_id(), $order->get_id(), 'The charged order is kept.' );
+		$this->assertTrue( $order->is_paid() );
 		$this->assertSame( $first['transaction_id'], $order->get_transaction_id() );
+		$this->assertSame( $before, $this->count_orders() );
 		$this->assertCount( 1, $this->intents_for( $session['id'] ), 'No second PaymentIntent.' );
-		$this->assertSame( 'cancelled', wc_get_order( $pending->get_id() )->get_status() );
 	}
 }

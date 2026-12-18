@@ -21,7 +21,9 @@ abstract class Cucp_Test_Case extends WP_UnitTestCase {
 
 		// The UCP endpoints require HTTPS (the test site is http://example.org, not localhost).
 		$_SERVER['HTTPS'] = 'on';
-		WC_Stripe_API::reset();
+		if ( method_exists( 'WC_Stripe_API', 'reset' ) ) {
+			WC_Stripe_API::reset(); // Offline stubs only; the stripe-live group loads the real plugin.
+		}
 
 		// Never make a real outbound HTTP request (e.g. order webhooks) from a test.
 		add_filter(

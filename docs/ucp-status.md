@@ -251,6 +251,14 @@ Google MVP steps 1–12 and the local part of step 13 are done on `feat/google-m
 
 ## 10. Change log
 
+### 2026-12-18: follow-up to review finding 1: "not paid" is confirmed with the List API (branch `feat/google-mvp`)
+
+- Found by the real Stripe test-mode run: Stripe Search (https://docs.stripe.com/search, eventually consistent) can miss a PaymentIntent on one call after returning it on another. Reconciliation then judged "not paid" and cancelled the charged order. No second charge happened: the next attempt's pre-charge check found the PaymentIntent and linked it to a new order. But the session should have completed on the kept order.
+- Now, when Search finds no succeeded PaymentIntent and there was an earlier attempt, the List API (https://docs.stripe.com/api/payment_intents/list, strongly consistent) is read for every PaymentIntent created since 5 minutes before the session's first order, and matched on the `cucp_session_id` metadata. Up to 10 pages of 100. A failed call, or more than that, leaves the outcome unknown: the session stays locked and is never released as "not paid" or charged again.
+- Same check before a new charge after an earlier attempt (`lookup_since`).
+- This also removes the residual risk noted for review finding 1 (Search lag longer than the lock timeout).
+- Tests: test-payment-outcomes.php (+2: Search lag covered by the List API with matching on metadata; List failure stays unknown). The live crash-recovery test now expects completion on the kept order.
+
 ### 2026-12-18: review finding 12: tracker contradictions fixed (branch `feat/google-mvp`)
 
 - Rows that still said Idempotency-Key was deferred (Checkout idempotency, Security replay protection, Testing) now say it was built before launch, as section 5 does. `UCP-Agent` parsing and version negotiation (Discovery and Security rows) are marked done; only the platform signing-key fetch and rotation stay deferred with inbound RFC 9421.

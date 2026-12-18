@@ -127,7 +127,8 @@ cart, identity linking, loyalty, MCP and A2A are not offered.
     or a `processing` PaymentIntent is treated as unknown, not failed. The
     order stays pending, the session stays `complete_in_progress`, and the
     payment is reconciled through Stripe (PaymentIntent search by session
-    metadata) before any retry. The Stripe idempotency key depends on the
+    metadata, and "nothing charged" confirmed with Stripe's strongly
+    consistent List API) before any retry. The Stripe idempotency key depends on the
     session and the payment attempt (it advances only after Stripe confirmed
     nothing was charged), not on the token.
   - **Status guards.** Update, cancel, completion and revalidation write with

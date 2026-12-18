@@ -146,6 +146,38 @@ class Test_Payment_Outcomes extends Cucp_Test_Case {
 		$this->assertStringContainsString( '-a2-', WC_Stripe_API::$calls[1][2], 'Attempt advanced only after Stripe confirmed no charge.' );
 	}
 
+	public function test_search_lag_is_covered_by_the_list_api(): void {
+		[ $session ] = $this->timed_out_session();
+		$order_id    = $this->unpaid( $session['id'] )[0]->get_id();
+		$this->expire_lock( $session['id'] );
+		// Search does not show the PaymentIntent yet; the List API does.
+		WC_Stripe_API::$listed = [
+			(object) [ 'id' => 'pi_other', 'status' => 'succeeded', 'latest_charge' => 'ch_other', 'metadata' => (object) [ 'cucp_session_id' => 'another-session' ] ],
+			(object) [ 'id' => 'pi_first', 'status' => 'succeeded', 'latest_charge' => 'ch_first', 'metadata' => (object) [ 'cucp_session_id' => $session['id'] ] ],
+		];
+
+		$data = $this->complete( $session['id'], 'tok_mastercard' )->get_data();
+
+		$this->assertSame( 'completed', $data['status'] );
+		$this->assertSame( (string) $order_id, (string) $data['order']['id'] );
+		$this->assertSame( 'pi_first', wc_get_order( $order_id )->get_meta( '_stripe_intent_id' ), 'Matched on the session metadata.' );
+		$this->assertCount( 1, WC_Stripe_API::$calls, 'No second charge.' );
+		$list = array_values( array_filter( WC_Stripe_API::$paths, static fn( $p ) => str_starts_with( $p, 'payment_intents?' ) ) );
+		$this->assertNotEmpty( $list );
+		$since = (int) preg_replace( '/.*created\[gte\]=(\d+).*/', '$1', $list[0] );
+		$this->assertLessThanOrEqual( wc_get_order( $order_id )->get_date_created()->getTimestamp() - 300, $since, 'Window starts before the first order.' );
+	}
+
+	public function test_when_search_finds_nothing_and_the_list_fails_the_outcome_stays_unknown(): void {
+		[ $session ]             = $this->timed_out_session();
+		WC_Stripe_API::$list_fail = true;
+		$this->expire_lock( $session['id'] );
+
+		$this->assertSame( 'unknown', Plugin::instance()->session_manager->recover_stuck_session( $session['id'] ) );
+		$this->assertSame( 'complete_in_progress', $this->status( $session['id'] ) );
+		$this->assertCount( 1, WC_Stripe_API::$calls, 'Not released, not charged again.' );
+	}
+
 	public function test_when_stripe_cannot_be_checked_the_session_stays_locked(): void {
 		[ $session ]               = $this->timed_out_session();
 		WC_Stripe_API::$search_fail = true;

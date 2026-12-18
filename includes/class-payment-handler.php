@@ -64,6 +64,16 @@ class StripePaymentAdapter implements PaymentAdapterInterface {
 	 */
 	public const GPAY_STRIPE_VERSION = '2018-10-31';
 
+	/**
+	 * Pages of 100 PaymentIntents read from the List API before giving up (outcome unknown).
+	 */
+	public const LIST_PAGES = 10;
+
+	/**
+	 * Seconds before the session's first order that the List API check starts from.
+	 */
+	public const LIST_MARGIN = 300;
+
 	public function get_id(): string {
 		return 'stripe';
 	}
@@ -135,22 +145,83 @@ class StripePaymentAdapter implements PaymentAdapterInterface {
 	 * @return array{state: string, intent?: object} state: succeeded (intent set), processing,
 	 *               none, or lookup_failed.
 	 */
-	public static function lookup_session_payment( string $session_id ): array {
+	public static function lookup_session_payment( string $session_id, int $since = 0 ): array {
 		if ( ! class_exists( '\WC_Stripe_API' ) || ! preg_match( '/^[A-Za-z0-9-]+$/', $session_id ) ) {
 			return [ 'state' => 'lookup_failed' ];
 		}
-		$query = "metadata['cucp_session_id']:'" . $session_id . "'";
+		// 1. Search (fast, but eventually consistent: a new PaymentIntent can be missing for a while,
+		// and one call can miss what an earlier call returned).
+		$query  = "metadata['cucp_session_id']:'" . $session_id . "'";
+		$search = self::stripe_get( 'payment_intents/search?limit=20&query=' . rawurlencode( $query ) );
+		$found  = null === $search ? [ 'state' => 'lookup_failed' ] : self::scan_intents( $search['data'], $session_id, false );
+		if ( 'succeeded' === $found['state'] || $since <= 0 ) {
+			return $found;
+		}
+
+		// 2. "Not found" is only trusted from the List API (strongly consistent): every
+		// PaymentIntent created since $since, matched on the session metadata.
+		$listed = [];
+		$after  = '';
+		for ( $page = 0; $page < self::LIST_PAGES; $page++ ) {
+			$result = self::stripe_get( 'payment_intents?limit=100&created[gte]=' . $since . ( '' !== $after ? '&starting_after=' . rawurlencode( $after ) : '' ) );
+			if ( null === $result ) {
+				return [ 'state' => 'lookup_failed' ];
+			}
+			$listed = array_merge( $listed, $result['data'] );
+			$last   = end( $result['data'] );
+			if ( ! $result['has_more'] || ! is_object( $last ) || empty( $last->id ) ) {
+				$list = self::scan_intents( $listed, $session_id, true );
+				return 'none' === $list['state'] && 'processing' === $found['state'] ? $found : $list;
+			}
+			$after = (string) $last->id;
+		}
+		// Too many PaymentIntents in the window to be sure: unknown, never "not paid".
+		return [ 'state' => 'lookup_failed' ];
+	}
+
+	/**
+	 * GET a Stripe list or search endpoint through the Stripe plugin.
+	 *
+	 * @param string $path API path with query string.
+	 * @return array{data: array, has_more: bool}|null Null when the call failed.
+	 */
+	private static function stripe_get( string $path ): ?array {
+		if ( ! class_exists( '\WC_Stripe_API' ) ) {
+			return null;
+		}
 		try {
-			$result = \WC_Stripe_API::retrieve( 'payment_intents/search?limit=20&query=' . rawurlencode( $query ) );
+			$result = \WC_Stripe_API::retrieve( $path );
 		} catch ( \Exception $e ) {
-			return [ 'state' => 'lookup_failed' ];
+			return null;
 		}
 		if ( ! is_object( $result ) || ! empty( $result->error ) || ! isset( $result->data ) || ! is_array( $result->data ) ) {
-			return [ 'state' => 'lookup_failed' ];
+			return null;
 		}
+		return [
+			'data'     => $result->data,
+			'has_more' => ! empty( $result->has_more ),
+		];
+	}
+
+	/**
+	 * The session's payment state among PaymentIntents.
+	 *
+	 * @param array  $intents          PaymentIntents.
+	 * @param string $session_id       Session id.
+	 * @param bool   $match_metadata   Keep only intents whose metadata names the session (List API).
+	 * @return array{state: string, intent?: object}
+	 */
+	private static function scan_intents( array $intents, string $session_id, bool $match_metadata ): array {
 		$processing = false;
-		foreach ( $result->data as $intent ) {
-			$status = is_object( $intent ) ? (string) ( $intent->status ?? '' ) : '';
+		foreach ( $intents as $intent ) {
+			if ( ! is_object( $intent ) ) {
+				continue;
+			}
+			$owner = (string) ( $intent->metadata->cucp_session_id ?? '' );
+			if ( $match_metadata && $owner !== $session_id ) {
+				continue;
+			}
+			$status = (string) ( $intent->status ?? '' );
 			if ( 'succeeded' === $status ) {
 				return [
 					'state'  => 'succeeded',
@@ -221,7 +292,7 @@ class StripePaymentAdapter implements PaymentAdapterInterface {
 
 		// Never charge a session twice: if an earlier attempt already took the money (e.g. it
 		// crashed before the order was marked paid), link that PaymentIntent instead.
-		$existing = self::lookup_session_payment( $session_id );
+		$existing = self::lookup_session_payment( $session_id, (int) ( $extra_params['lookup_since'] ?? 0 ) );
 		if ( 'succeeded' === $existing['state'] && isset( $existing['intent'] ) ) {
 			return self::success( $existing['intent'], $currency, true );
 		}
@@ -589,6 +660,8 @@ class PaymentHandler {
 			'session_id'      => (string) ( $session['id'] ?? '' ),
 			'attempt'         => $attempt,
 			'prior_attempt'   => ! empty( $prior_orders ),
+			// After an earlier attempt, "nothing charged" must be confirmed by the List API.
+			'lookup_since'    => self::lookup_since( $prior_orders ),
 		] );
 
 		// Unknown outcome (timeout, Stripe outage): the money may have moved. Keep the order and the
@@ -666,6 +739,22 @@ class PaymentHandler {
 	}
 
 	/**
+	 * Start of the List API check: the oldest of these orders' creation times, minus a margin
+	 * (the order is created before the charge). 0 when there are none (Search only).
+	 *
+	 * @param \WC_Order[] $orders Orders of the session.
+	 * @return int Unix time.
+	 */
+	public static function lookup_since( array $orders ): int {
+		$oldest = 0;
+		foreach ( $orders as $order ) {
+			$created = $order->get_date_created() ? $order->get_date_created()->getTimestamp() : 0;
+			$oldest  = $created > 0 && ( 0 === $oldest || $created < $oldest ) ? $created : $oldest;
+		}
+		return $oldest > 0 ? $oldest - StripePaymentAdapter::LIST_MARGIN : 0;
+	}
+
+	/**
 	 * Unpaid orders created for a session (pending, failed or on hold), newest first.
 	 *
 	 * @param string $session_id Session UUID.
@@ -720,7 +809,7 @@ class PaymentHandler {
 		$adapter_id = '' === $adapter_id ? 'stripe' : $adapter_id; // Orders from before this meta existed.
 		$intent     = null;
 		if ( 'stripe' === $adapter_id ) {
-			$lookup  = StripePaymentAdapter::lookup_session_payment( $session_id );
+			$lookup  = StripePaymentAdapter::lookup_session_payment( $session_id, self::lookup_since( $unpaid ) );
 			$outcome = [
 				'succeeded'     => 'paid',
 				'none'          => 'not_paid',

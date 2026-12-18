@@ -51,6 +51,15 @@ class WC_Stripe_API {
 	public static bool $search_fail = false;
 	public static int $searches = 0;
 
+	/** PaymentIntents the List API returns (it is consistent; Search may lag). */
+	public static array $listed = [];
+
+	/** Make the List API fail. */
+	public static bool $list_fail = false;
+
+	/** Paths retrieved. */
+	public static array $paths = [];
+
 	public static function reset(): void {
 		self::$calls       = [];
 		self::$next        = null;
@@ -58,11 +67,22 @@ class WC_Stripe_API {
 		self::$found       = null;
 		self::$search_fail = false;
 		self::$searches    = 0;
+		self::$listed                = [];
+		self::$list_fail             = false;
+		self::$paths                 = [];
 		WC_Stripe_Helper::$connected = false;
 		WC_Stripe_Mode::$test        = true;
 	}
 
 	public static function retrieve( $api ) {
+		self::$paths[] = (string) $api;
+		if ( ! str_starts_with( (string) $api, 'payment_intents/search' ) ) {
+			// List API (strongly consistent).
+			if ( self::$search_fail || self::$list_fail ) {
+				return new WP_Error( 'stripe_outage', 'List unavailable' );
+			}
+			return (object) [ 'data' => self::$listed, 'has_more' => false ];
+		}
 		++self::$searches;
 		if ( self::$search_fail ) {
 			return new WP_Error( 'stripe_outage', 'Search unavailable' );
