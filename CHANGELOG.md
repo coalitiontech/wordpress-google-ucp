@@ -180,11 +180,11 @@ cart, identity linking, loyalty, MCP and A2A are not offered.
 
 ### Verification
 
-- PHPUnit: 207 tests, 1,339 assertions (real WordPress and WooCommerce,
+- PHPUnit: 209 tests, 1,351 assertions (real WordPress and WooCommerce,
   database `ucp_test`), including a simulated Stripe timeout and the
   update/cancel races. PHPStan: no new findings. PHPCS: 0 errors.
 - Stripe test mode, on demand (`composer test:stripe-live`): 9 of 9 pass on
-  WooCommerce 11.4.1 with Stripe Gateway 11.3.0.
+  WooCommerce 11.4.1 with Stripe Gateway 11.3.0 (re-run twice after the review fixes).
 - UCP conformance suite on localhost: 131 tests, 11 failures, 0 errors.
   - 9 are order-webhook tests that need a public HTTPS staging site and
     Google's sandbox.
