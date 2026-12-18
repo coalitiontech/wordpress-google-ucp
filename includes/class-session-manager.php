@@ -87,6 +87,7 @@ class SessionManager {
 	public function __construct( Logger $logger ) {
 		$this->logger = $logger;
 		add_action( self::SWEEP_HOOK, [ $this, 'run_sweep' ] );
+		add_action( self::SWEEP_HOOK, [ Activator::class, 'continue_payload_encryption' ] );
 		add_action( 'init', [ $this, 'ensure_sweep_schedule' ] );
 	}
 

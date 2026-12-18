@@ -492,16 +492,24 @@ class Test_Order_Webhooks extends Cucp_Test_Case {
 		global $wpdb;
 		$table = $wpdb->prefix . 'cucp_webhook_logs';
 		$now   = current_time( 'mysql', true );
-		foreach ( [ [ 'old_ok', 200, 1 ], [ 'old_fail', 500, 5 ], [ 'old_new', 0, 0 ] ] as [ $id, $code, $attempts ] ) {
-			$wpdb->insert( $table, [ 'event_id' => $id, 'idempotency_key' => 'cucp-' . $id, 'event_type' => 'order_created', 'wc_order_id' => 1, 'http_status' => $code, 'attempts' => $attempts, 'state' => 'pending', 'created_at' => $now, 'updated_at' => $now ] );
+		$old   = gmdate( 'Y-m-d H:i:s', time() - ( OrderWebhooks::retry_hours() + 1 ) * HOUR_IN_SECONDS );
+		foreach ( [ [ 'old_ok', 200, 1, $now ], [ 'old_fail', 500, 5, $old ], [ 'old_retrying', 500, 3, $now ], [ 'old_new', 0, 0, $now ] ] as [ $id, $code, $attempts, $created ] ) {
+			$wpdb->insert( $table, [ 'event_id' => $id, 'idempotency_key' => 'cucp-' . $id, 'event_type' => 'order_created', 'wc_order_id' => 1, 'http_status' => $code, 'attempts' => $attempts, 'state' => 'pending', 'created_at' => $created, 'updated_at' => $created ] );
 		}
 		update_option( 'cucp_db_version', '1.1.0' );
 		\Coalition\GoogleUCP\Activator::maybe_upgrade();
-		$states = $wpdb->get_results( "SELECT event_id, state FROM {$table} WHERE event_id LIKE 'old_%'", OBJECT_K ); // phpcs:ignore
+		$states = $wpdb->get_results( "SELECT event_id, state, next_attempt_at FROM {$table} WHERE event_id LIKE 'old_%'", OBJECT_K ); // phpcs:ignore
 		$this->assertSame( 'delivered', $states['old_ok']->state );
-		$this->assertSame( 'failed', $states['old_fail']->state );
+		$this->assertSame( 'failed', $states['old_fail']->state, 'Past its retry window.' );
+		$this->assertSame( 'pending', $states['old_retrying']->state, 'Still retrying at the update: kept (review round 2, E).' );
+		$this->assertNull( $states['old_retrying']->next_attempt_at );
 		$this->assertSame( 'pending', $states['old_new']->state );
 		$this->assertSame( \Coalition\GoogleUCP\Activator::DB_VERSION, get_option( 'cucp_db_version' ) );
+
+		// The sweep re-queues the kept rows.
+		Plugin::instance()->order_webhooks->sweep();
+		$queued = $wpdb->get_var( $wpdb->prepare( "SELECT next_attempt_at FROM {$table} WHERE event_id = %s", 'old_retrying' ) ); // phpcs:ignore
+		$this->assertNotNull( $queued );
 	}
 
 	public function test_retry_window_and_endpoint_settings(): void {

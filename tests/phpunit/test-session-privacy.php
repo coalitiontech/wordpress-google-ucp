@@ -101,6 +101,30 @@ class Test_Session_Privacy extends Cucp_Test_Case {
 		$this->assertSame( Activator::DB_VERSION, get_option( 'cucp_db_version' ) );
 	}
 
+	public function test_payload_encryption_is_batch_limited_and_never_writes_an_empty_payload(): void {
+		global $wpdb;
+		$now  = current_time( 'mysql', true );
+		$rows = [ 'legacy-a', 'legacy-bad', 'legacy-b', 'legacy-c' ];
+		foreach ( $rows as $id ) {
+			$payload = 'legacy-bad' === $id ? '{not json' : wp_json_encode( [ 'id' => $id, 'buyer' => [ 'email' => $id . '@example.org' ], 'status' => 'incomplete' ] );
+			$wpdb->insert( $wpdb->prefix . 'cucp_sessions', [ 'session_id' => $id, 'status' => 'incomplete', 'payload' => $payload, 'created_at' => $now, 'updated_at' => $now, 'expires_at' => gmdate( 'Y-m-d H:i:s', time() + HOUR_IN_SECONDS ) ] );
+		}
+		update_option( Activator::ENCRYPT_CURSOR, 0, false );
+
+		$this->assertSame( 1, Activator::encrypt_session_payloads( 2 ), 'Two rows looked at; the undecodable one is skipped.' );
+		$this->assertSame( '{not json', $this->raw( 'legacy-bad' )['payload'], 'Never replaced by an empty payload.' );
+		$this->assertStringStartsWith( '{', (string) $this->raw( 'legacy-b' )['payload'], 'Not reached yet in this call.' );
+		$this->assertNotFalse( get_option( Activator::ENCRYPT_CURSOR ), 'More to do: progress kept.' );
+
+		Activator::continue_payload_encryption();
+		foreach ( [ 'legacy-a', 'legacy-b', 'legacy-c' ] as $id ) {
+			$this->assertSame( $id . '@example.org', SessionManager::decode_payload( (string) $this->raw( $id )['payload'] )['buyer']['email'] );
+			$this->assertStringNotContainsString( '@example.org', (string) $this->raw( $id )['payload'] );
+		}
+		$this->assertFalse( get_option( Activator::ENCRYPT_CURSOR ), 'Done: progress removed.' );
+		$this->assertSame( '{not json', $this->raw( 'legacy-bad' )['payload'] );
+	}
+
 	public function test_exporter_returns_the_persons_sessions_only(): void {
 		$this->assertArrayHasKey( Privacy::EXPORTER_ID, apply_filters( 'wp_privacy_personal_data_exporters', [] ) );
 		$mine = $this->session_with_pii();

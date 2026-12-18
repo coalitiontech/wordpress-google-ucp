@@ -16,6 +16,11 @@ class Activator {
 	 */
 	public const DB_VERSION = '1.1.3';
 
+	/** Payload encryption migration: rows per query, rows per call, progress option. */
+	public const ENCRYPT_BATCH   = 200;
+	public const ENCRYPT_PER_RUN = 1000;
+	public const ENCRYPT_CURSOR  = 'cucp_payload_encryption_cursor';
+
 	/**
 	 * Run plugin activation routines.
 	 */
@@ -108,17 +113,23 @@ class Activator {
 		dbDelta( $sql_logs );
 		dbDelta( $sql_idem );
 
-		// 1.1.1: delivery state per webhook event. Older rows: 2xx delivered; rows that were tried
-		// and gave up are failed; never-tried rows stay pending and are picked up by the sweep.
+		// 1.1.1: delivery state per webhook event. Older rows: 2xx delivered; rows tried and past
+		// their retry window are failed. Every other row stays pending with no due time, so the
+		// sweep re-queues it (still retrying when the plugin was updated: never dropped, review
+		// round 2, E); the dispatcher fails it once its retry window ends.
 		if ( '0' !== $previous && version_compare( $previous, '1.1.1', '<' ) ) {
+			$window_start = gmdate( 'Y-m-d H:i:s', time() - OrderWebhooks::retry_hours() * HOUR_IN_SECONDS );
 			// phpcs:disable WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.DirectDatabaseQuery
 			$wpdb->query( "UPDATE {$table_logs} SET state = 'delivered' WHERE http_status BETWEEN 200 AND 299" );
-			$wpdb->query( "UPDATE {$table_logs} SET state = 'failed' WHERE state = 'pending' AND attempts > 0" );
+			$wpdb->query( $wpdb->prepare( "UPDATE {$table_logs} SET state = 'failed' WHERE state = 'pending' AND attempts > 0 AND created_at < %s", $window_start ) );
+			$wpdb->query( "UPDATE {$table_logs} SET next_attempt_at = NULL WHERE state = 'pending'" );
 			// phpcs:enable WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.DirectDatabaseQuery
 		}
 
 		// 1.1.2: session payloads are encrypted at rest, with a keyed email hash for privacy requests.
+		// Batch-limited: the rest continues in the 5-minute sweep (continue_payload_encryption).
 		if ( '0' !== $previous && version_compare( $previous, '1.1.2', '<' ) ) {
+			update_option( self::ENCRYPT_CURSOR, 0, false );
 			self::encrypt_session_payloads();
 		}
 
@@ -126,25 +137,65 @@ class Activator {
 	}
 
 	/**
-	 * Encrypt session payloads still stored as plain JSON (rows from before 1.1.2).
+	 * Encrypt session payloads still stored as plain JSON (rows from before 1.1.2), at most
+	 * $max_rows per call (review round 2, E). Progress is kept in the ENCRYPT_CURSOR option (last
+	 * row id done); the option is removed when every row was seen. A row that cannot be decoded
+	 * or encrypted is left as it is: an empty payload is never written.
 	 *
+	 * @param int $max_rows Most rows to look at in this call.
 	 * @return int Rows encrypted.
 	 */
-	public static function encrypt_session_payloads(): int {
+	public static function encrypt_session_payloads( int $max_rows = self::ENCRYPT_PER_RUN ): int {
 		global $wpdb;
-		$table = $wpdb->prefix . 'cucp_sessions';
-		$done  = 0;
-		do {
-			$rows = $wpdb->get_results( $wpdb->prepare( "SELECT id, payload FROM {$table} WHERE payload LIKE %s ORDER BY id LIMIT 200", '{%' ), ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		$table   = $wpdb->prefix . 'cucp_sessions';
+		$after   = (int) get_option( self::ENCRYPT_CURSOR, 0 );
+		$done    = 0;
+		$skipped = 0;
+		$seen    = 0;
+		while ( $seen < $max_rows ) {
+			$limit = min( self::ENCRYPT_BATCH, $max_rows - $seen );
+			$rows  = $wpdb->get_results( $wpdb->prepare( "SELECT id, payload FROM {$table} WHERE id > %d AND payload LIKE %s ORDER BY id LIMIT %d", $after, '{%', $limit ), ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
 			foreach ( $rows as $row ) {
+				$after = (int) $row['id'];
+				++$seen;
 				$session = SessionManager::decode_payload( (string) $row['payload'] );
-				$session = is_array( $session ) ? $session : [];
-				$wpdb->update( $table, [ 'payload' => SessionManager::encode_payload( $session ), 'email_hash' => SessionManager::email_hash( $session ) ], [ 'id' => (int) $row['id'] ], [ '%s', '%s' ], [ '%d' ] );
+				$encoded = is_array( $session ) && [] !== $session ? SessionManager::encode_payload( $session ) : '';
+				if ( '' === $encoded ) {
+					++$skipped;
+					continue;
+				}
+				$wpdb->update( $table, [ 'payload' => $encoded, 'email_hash' => SessionManager::email_hash( $session ) ], [ 'id' => $after ], [ '%s', '%s' ], [ '%d' ] );
 				++$done;
 			}
-			$batch = count( $rows );
-		} while ( 200 === $batch );
+			if ( count( $rows ) < $limit ) {
+				delete_option( self::ENCRYPT_CURSOR );
+				self::log_skipped_payloads( $skipped );
+				return $done;
+			}
+		}
+		update_option( self::ENCRYPT_CURSOR, $after, false );
+		self::log_skipped_payloads( $skipped );
 		return $done;
+	}
+
+	/**
+	 * Continue the payload encryption started by the 1.1.2 migration (5-minute sweep).
+	 */
+	public static function continue_payload_encryption(): void {
+		if ( false !== get_option( self::ENCRYPT_CURSOR ) ) {
+			self::encrypt_session_payloads();
+		}
+	}
+
+	/**
+	 * Log rows the encryption migration left as they were (count only, no payload data).
+	 *
+	 * @param int $skipped Rows skipped.
+	 */
+	private static function log_skipped_payloads( int $skipped ): void {
+		if ( $skipped > 0 ) {
+			( new Logger() )->warning( 'Session payloads left unencrypted: they could not be decoded or encrypted', [ 'rows' => $skipped ] );
+		}
 	}
 
 	/**
