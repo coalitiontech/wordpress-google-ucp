@@ -21,7 +21,8 @@ Protocol (UCP) with WooCommerce for AI-driven checkout and order management.
 
 - PHP 8.2+ (developed and tested on 8.4)
 - WordPress 6.5+
-- WooCommerce 9.0+
+- WooCommerce 11.0+ (required by the WooCommerce Stripe Gateway, which charges Google Pay)
+- WooCommerce Stripe Gateway (connected; test or live keys)
 - WooCommerce Stripe Payment Gateway
 - OpenSSL, JSON and mbstring PHP extensions
 - HTTPS for production

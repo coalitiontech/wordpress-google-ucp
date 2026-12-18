@@ -361,7 +361,9 @@ final class OrderEntity {
 	}
 
 	/**
-	 * Link to the order on the store (customer order view; guests land on the login form).
+	 * Link to the order on the store: WooCommerce's order-received page with the order key, which
+	 * guests can open without logging in (WooCommerce may ask for the billing email first).
+	 * https://developers.google.com/merchant/ucp/implementation/2026-04-08/order-lifecycle (permalink_url)
 	 *
 	 * @param \WC_Order $order Order.
 	 * @return string
@@ -373,6 +375,6 @@ final class OrderEntity {
 		 * @param string    $url   URL.
 		 * @param \WC_Order $order Order.
 		 */
-		return (string) apply_filters( 'cucp_order_permalink', $order->get_view_order_url(), $order );
+		return (string) apply_filters( 'cucp_order_permalink', $order->get_checkout_order_received_url(), $order );
 	}
 }

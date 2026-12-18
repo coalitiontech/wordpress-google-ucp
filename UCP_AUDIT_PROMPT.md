@@ -19,7 +19,7 @@ Scope: Google UCP only (Gemini / Google AI Mode via Merchant Center). Follow
 ucp.dev only where Google's docs require it. Out of scope: catalog, AP2, MCP, A2A,
 identity linking, loyalty, cart (mark "Out of scope", don't audit or build) unless
 Google's docs say one is required for checkout.
-Minimums: PHP 8.2, WordPress 6.5, WooCommerce 9.0.
+Minimums: PHP 8.2, WordPress 6.5, WooCommerce 11.0.
 Target UCP spec version: 2026-04-08 (flag differences vs 2026-08-25 / latest)
 
 Before you start: read AGENTS.md and follow its rules and development flow.

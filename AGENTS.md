@@ -13,7 +13,8 @@ WooCommerce.
 
 - Plugin: `wordpress-google-ucp/` (main file `coalition-google-ucp.php`)
 - Target UCP version: `2026-04-08` (also track `2026-08-25` / latest for differences)
-- Minimum PHP / WP / WC: PHP 8.2 · WordPress 6.5 · WooCommerce 9.0
+- Minimum PHP / WP / WC: PHP 8.2 · WordPress 6.5 · WooCommerce 11.0
+  (WooCommerce 11.0 because the WooCommerce Stripe Gateway used for Google Pay requires 11.x)
   (develop and test on PHP 8.4; the minimum is planned to rise to PHP 8.3 in early 2027)
 - Prefix: `cucp` (tables `wp_cucp_*`, e.g. `wp_cucp_sessions`; options, hooks and
   transients `cucp_*`; constants `CUCP_*`; namespace `Coalition\GoogleUCP`)

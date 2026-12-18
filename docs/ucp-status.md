@@ -105,7 +105,7 @@ just additions.
 | 8 Admin | Settings save handler resets keys missing from POST | Wrong | admin/class-settings.php (handle_form_actions) | https://developer.wordpress.org/plugins/settings/settings-api/ | Fragile. The handler rebuilds *every* key from `$_POST`, so any form that omits a field silently resets it to its default (checkboxes become `no`). The Feed tab works around it with hidden inputs, and `sandbox_mode` had to be added there too. Fix in the settings rework (rank 14): per-tab option groups via the Settings API. |
 | 7 Testing | Old baseline: 3 of 5 tests failed | Done | tests/bootstrap.php, includes/class-auth.php | n/a | Cause was the environment (Windows CLI PHP cannot find `openssl.cnf`), not the plugin. Fixed 2026-12-18 through config: `Auth::openssl_options()` adds `config` when the `CUCP_OPENSSL_CONFIG` constant is defined; the test bootstrap finds `openssl.cnf` automatically. (A runtime `putenv('OPENSSL_CONF')` does not work: OpenSSL reads it at PHP start.) The old standalone script is deleted; all its tests were ported. |
 | 3 Order | Webhooks for simulated orders | Done | class-order-webhooks.php (is_ucp_order) | https://developers.google.com/merchant/ucp/implementation/2026-04-08/order-lifecycle | Step 7: orders with `_cucp_simulated_payment` are never queued. |
-| Hygiene | Naming and layout vs AGENTS.md | Done | all | AGENTS.md | `cucp` prefix and `includes/` + `admin/` layout kept; AGENTS.md now matches. Header minimums aligned 2026-12-18: PHP 8.2, WP 6.5, WC 9.0 (header and runtime check). Remaining: `Requires Plugins` header absent, `languages/` folder absent, runtime check does not enforce the WooCommerce minimum (only that WooCommerce is active). |
+| Hygiene | Naming and layout vs AGENTS.md | Done | all | AGENTS.md | `cucp` prefix and `includes/` + `admin/` layout kept; AGENTS.md now matches. Minimums 2026-12-18: PHP 8.2, WP 6.5, WooCommerce 11.0 (raised from 9.0 because the WooCommerce Stripe Gateway needs 11.x); header (`Requires Plugins: woocommerce`, `WC requires at least: 11.0`) and runtime check enforce them. Remaining: `languages/` folder absent. |
 
 ## 3. Bugs and spec violations (most severe first)
 
@@ -262,11 +262,11 @@ Google MVP steps 1–9 are done on `feat/google-mvp` (not pushed). Next: step 10
 ### 2026-12-18: Google MVP step 7, order webhooks (branch `feat/google-mvp`)
 
 - New `OrderEntity` (full UCP order from a WooCommerce order; append-only fulfillment events and adjustments in order meta) and `MessageSigner` (RFC 9421 + RFC 9530 Content-Digest, ES256 raw r‖s).
-- `OrderWebhooks` rewritten: Google endpoint with `{partner_id}` (setting `webhook_url`), `X-Goog-Api-Key` (Security tab, encrypted, or `CUCP_WEBHOOK_API_KEY`), `UCP-Agent`, `Idempotency-Key`, `Webhook-Id`, `Webhook-Timestamp` (RFC 3339, as in Google's example; ucp.dev says unix time: confirm with Google), signature.
+- `OrderWebhooks` rewritten: Google endpoint with `{partner_id}` (setting `webhook_url`), `X-Goog-Api-Key` (Security tab, encrypted, or `CUCP_WEBHOOK_API_KEY`), `UCP-Agent`, `Idempotency-Key`, `Webhook-Id`, `Webhook-Timestamp` (RFC 3339 per Google's docs; decided 2026-12-18 to follow Google where ucp.dev differs), signature.
 - Events: order created (payment complete, once), shipped, delivered (order action "Google UCP: send delivered"), canceled + cancellation, refund, return/dispute hooks. Simulated orders never sent. Unconfigured endpoint/key: event logged as `not_configured`, resend from Diagnostics later.
 - Retries: setting `webhook_max_attempts` (default 5), 429/5xx/timeouts only, frozen body. B16 fixed. Diagnostics shows errors and a webhook health check; log times are UTC.
 - Order items now keep the checkout line id and item id (`_cucp_line_item_id`, `_cucp_item_id`); simulated-order meta is set before `payment_complete()`.
-- Open: `permalink_url` is the My Account order view (login needed; filter `cucp_order_permalink`); no sandbox endpoint is documented by Google; webhook logs still hold full payloads (PII masking is step 12).
+- `permalink_url`: WooCommerce's guest-accessible order-received page with the order key (decided 2026-12-18; filter `cucp_order_permalink`). Open: no sandbox endpoint is documented by Google; webhook logs still hold full payloads (PII masking is step 12).
 
 ### 2026-12-18: Google MVP step 6, payments (branch `feat/google-mvp`)
 

@@ -10,8 +10,9 @@
  * Domain Path: /languages
  * Requires at least: 6.5
  * Requires PHP: 8.2
- * WC requires at least: 9.0
- * WC tested up to: 9.3
+ * Requires Plugins: woocommerce
+ * WC requires at least: 11.0
+ * WC tested up to: 11.4
  *
  * @package Coalition\GoogleUCP
  */
@@ -191,12 +192,12 @@ final class Plugin {
 			return false;
 		}
 
-		// 3. WooCommerce active check.
-		if ( ! class_exists( 'WooCommerce' ) ) {
+		// 3. WooCommerce active and 11.0+ (the WooCommerce Stripe Gateway used for Google Pay requires it).
+		if ( ! class_exists( 'WooCommerce' ) || ! defined( 'WC_VERSION' ) || version_compare( (string) constant( 'WC_VERSION' ), '11.0', '<' ) ) {
 			add_action( 'admin_notices', function() {
 				?>
 				<div class="notice notice-error">
-					<p><?php esc_html_e( 'Coalition Google UCP requires WooCommerce to be installed and active.', 'coalition-google-ucp' ); ?></p>
+					<p><?php esc_html_e( 'Coalition Google UCP requires WooCommerce 11.0 or higher to be installed and active.', 'coalition-google-ucp' ); ?></p>
 				</div>
 				<?php
 			} );
