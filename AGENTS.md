@@ -175,6 +175,14 @@ and help text linking to its reference URL.
 - Don't mark an item done in `docs/ucp-status.md` without passing tests.
 - Don't push, deploy, or run destructive commands unless asked.
 
+## Commits
+
+- Every commit is authored by the repo owner's own git account only (the configured
+  `git config user.name` / `user.email`). Don't change the author or committer.
+- No AI attribution anywhere: no `Co-Authored-By: Claude` (or any AI co-author) trailer,
+  no "Generated with Claude Code" line, and no similar note in commit messages, PR
+  bodies or docs.
+
 ## Status tracker format (`docs/ucp-status.md`)
 
 | Area | Requirement | Status | Evidence (file:line) | Reference URL | Notes |
