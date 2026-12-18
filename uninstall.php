@@ -46,6 +46,8 @@ function cucp_uninstall_site(): void {
 		'cucp_settings',
 		'cucp_options_version',
 		'cucp_security',
+		'cucp_auth',
+		'cucp_needs_merchant',
 		'cucp_signing_keys',
 		'cucp_jwk_keys',
 		'cucp_feed_state',

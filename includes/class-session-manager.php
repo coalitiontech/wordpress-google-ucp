@@ -22,6 +22,11 @@ class SessionManager {
 	public const STATUS_REQUIRES_ESCALATION  = 'requires_escalation';
 	public const STATUS_READY_FOR_COMPLETE   = 'ready_for_complete';
 	public const STATUS_COMPLETE_IN_PROGRESS = 'complete_in_progress';
+
+	/**
+	 * Option: sessions waiting for the merchant (session id => reason), see needs_merchant().
+	 */
+	public const NEEDS_MERCHANT_OPTION = 'cucp_needs_merchant';
 	public const STATUS_COMPLETED            = 'completed';
 	public const STATUS_CANCELED             = 'canceled';
 
@@ -119,10 +124,16 @@ class SessionManager {
 	 * @return array<string, int> Outcome => count.
 	 */
 	public function sweep(): array {
-		$counts = [];
-		$cutoff = gmdate( 'Y-m-d H:i:s', time() - self::lock_timeout() );
+		$counts  = [];
+		$cutoff  = gmdate( 'Y-m-d H:i:s', time() - self::lock_timeout() );
+		$waiting = self::needs_merchant();
 		foreach ( self::in_progress_sessions() as $row ) {
 			if ( (string) $row['updated_at'] > $cutoff ) {
+				continue;
+			}
+			if ( isset( $waiting[ (string) $row['session_id'] ] ) ) {
+				// A partly refunded or disputed payment: only the merchant can settle it (Tools tab).
+				$counts['needs_merchant'] = ( $counts['needs_merchant'] ?? 0 ) + 1;
 				continue;
 			}
 			$outcome            = $this->recover_stuck_session( (string) $row['session_id'] );
@@ -132,6 +143,45 @@ class SessionManager {
 			$this->logger->info( 'Stuck /complete sweep', $counts );
 		}
 		return $counts;
+	}
+
+	/**
+	 * Sessions waiting for the merchant: a payment that is partly refunded or disputed (session id
+	 * => reason). The sweep skips them; the Tools tab lists them with a release action.
+	 *
+	 * @return array<string, string>
+	 */
+	public static function needs_merchant(): array {
+		$all = get_option( self::NEEDS_MERCHANT_OPTION, [] );
+		return is_array( $all ) ? $all : [];
+	}
+
+	/**
+	 * Record that a session waits for the merchant.
+	 *
+	 * @param string $session_id Session UUID.
+	 * @param string $reason     partly_refunded or disputed.
+	 */
+	public static function flag_needs_merchant( string $session_id, string $reason ): void {
+		if ( '' === $session_id ) {
+			return;
+		}
+		$all                = self::needs_merchant();
+		$all[ $session_id ] = $reason;
+		update_option( self::NEEDS_MERCHANT_OPTION, $all, false );
+	}
+
+	/**
+	 * The session no longer waits for the merchant.
+	 *
+	 * @param string $session_id Session UUID.
+	 */
+	public static function clear_needs_merchant( string $session_id ): void {
+		$all = self::needs_merchant();
+		if ( isset( $all[ $session_id ] ) ) {
+			unset( $all[ $session_id ] );
+			update_option( self::NEEDS_MERCHANT_OPTION, $all, false );
+		}
 	}
 
 	/**
@@ -655,7 +705,8 @@ class SessionManager {
 	 *
 	 * @param string $session_id Session UUID.
 	 * @param bool   $force      Ignore the lock timeout (admin action).
-	 * @return string 'completed', 'released', 'unknown', 'too_recent' or 'not_stuck'.
+	 * @return string 'completed', 'released', 'unknown', 'needs_merchant' (a partly refunded or
+	 *                disputed payment: Tools tab), 'too_recent' or 'not_stuck'.
 	 */
 	public function recover_stuck_session( string $session_id, bool $force = false ): string {
 		global $wpdb;
@@ -699,6 +750,12 @@ class SessionManager {
 			$paid   = self::find_paid_order( $session_id );
 			$result = $paid ? [ 'outcome' => 'paid', 'order_id' => $paid->get_id() ] : [ 'outcome' => 'not_paid' ];
 		}
+
+		if ( 'needs_merchant' === ( $result['outcome'] ?? '' ) ) {
+			self::flag_needs_merchant( $session_id, (string) ( $result['reason'] ?? '' ) );
+			return 'needs_merchant';
+		}
+		self::clear_needs_merchant( $session_id );
 
 		if ( 'paid' === ( $result['outcome'] ?? '' ) && ! empty( $result['order_id'] ) ) {
 			$this->mark_completed( $session_id, (int) $result['order_id'] );

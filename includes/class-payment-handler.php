@@ -96,6 +96,13 @@ class StripePaymentAdapter implements PaymentAdapterInterface {
 	public const FLOW_VERSION = '2';
 
 	/**
+	 * Order meta (one row per PaymentIntent id): a partly refunded or disputed payment of this
+	 * checkout that the merchant handled in Stripe and accepted with the Tools action. It no longer
+	 * blocks the checkout (review round 4, B).
+	 */
+	public const ACCEPTED_META = '_cucp_accepted_payment_intent';
+
+	/**
 	 * Default cap, in seconds, on all Stripe lookups of one check (filter cucp_stripe_lookup_seconds).
 	 */
 	public const LOOKUP_SECONDS = 20;
@@ -228,25 +235,34 @@ class StripePaymentAdapter implements PaymentAdapterInterface {
 	 * @param \WC_Order[] $orders       Earlier orders of the session (unpaid and cancelled).
 	 * @param int|null    $amount_minor Expected amount in minor units (null = not checked).
 	 * @param string      $currency     Expected currency ('' = not checked).
-	 * @return array{state: string, intent?: object, order_id?: int, reason?: string} state:
+	 * @return array{state: string, intent?: object, order_id?: int, reason?: string, intent_id?: string} state:
 	 *               succeeded (intent set; order_id = the order that carries it), processing,
 	 *               unconfirmed (reason: amount, refunded, disputed...), none, or lookup_failed.
 	 */
 	public static function lookup_orders_payment( string $session_id, array $orders, ?int $amount_minor = null, string $currency = '' ): array {
 		return self::within_deadline(
 			static function () use ( $session_id, $orders, $amount_minor, $currency ): array {
-				$states = [];
-				$legacy = [];
-				$reason = '';
+				$states   = [];
+				$legacy   = [];
+				$held     = null;
+				$accepted = self::accepted_intents( $orders );
 				foreach ( $orders as $order ) {
 					$intent_id = (string) $order->get_meta( self::INTENT_META );
 					if ( '' !== $intent_id ) {
+						if ( in_array( $intent_id, $accepted, true ) ) {
+							continue; // Handled by the merchant in Stripe: no longer blocks the checkout.
+						}
 						$result = self::settle_intent( $intent_id, $session_id, $amount_minor, $currency );
 						if ( 'succeeded' === $result['state'] ) {
 							return $result + [ 'order_id' => $order->get_id() ];
 						}
+						if ( 'none' === $result['state'] && 'refunded' === ( $result['reason'] ?? '' ) ) {
+							self::mark_refunded( $order );
+						}
+						if ( 'unconfirmed' === $result['state'] && null === $held ) {
+							$held = $result + [ 'order_id' => $order->get_id() ];
+						}
 						$states[] = $result['state'];
-						$reason   = '' !== $reason ? $reason : (string) ( $result['reason'] ?? '' );
 					} elseif ( self::FLOW_VERSION !== (string) $order->get_meta( self::FLOW_META ) ) {
 						$legacy[] = $order;
 					}
@@ -254,24 +270,58 @@ class StripePaymentAdapter implements PaymentAdapterInterface {
 				}
 				if ( [] !== $legacy ) {
 					$since = PaymentHandler::lookup_since( $legacy );
-					$found = $since > 0 ? self::lookup_session_payment( $session_id, $since, $amount_minor, $currency ) : [ 'state' => 'lookup_failed' ];
+					$found = $since > 0 ? self::lookup_session_payment( $session_id, $since, $amount_minor, $currency, $accepted ) : [ 'state' => 'lookup_failed' ];
 					if ( 'succeeded' === $found['state'] ) {
 						return $found;
 					}
+					if ( 'unconfirmed' === $found['state'] && null === $held ) {
+						$held = $found + [ 'order_id' => $legacy[0]->get_id() ];
+					}
 					$states[] = $found['state'];
-					$reason   = '' !== $reason ? $reason : (string) ( $found['reason'] ?? '' );
 				}
-				foreach ( [ 'unconfirmed', 'processing', 'lookup_failed' ] as $state ) {
+				if ( null !== $held ) {
+					// A payment exists that cannot be linked (partly refunded, disputed, other amount...).
+					unset( $held['intent'] );
+					return $held;
+				}
+				foreach ( [ 'processing', 'lookup_failed' ] as $state ) {
 					if ( in_array( $state, $states, true ) ) {
-						return 'unconfirmed' === $state ? [
-							'state'  => $state,
-							'reason' => $reason,
-						] : [ 'state' => $state ];
+						return [ 'state' => $state ];
 					}
 				}
 				return [ 'state' => 'none' ];
 			}
 		);
+	}
+
+	/**
+	 * PaymentIntent ids the merchant accepted (handled in Stripe) on any of these orders.
+	 *
+	 * @param \WC_Order[] $orders Orders.
+	 * @return string[]
+	 */
+	private static function accepted_intents( array $orders ): array {
+		$ids = [];
+		foreach ( $orders as $order ) {
+			foreach ( $order->get_meta( self::ACCEPTED_META, false ) as $meta ) {
+				$ids[] = (string) ( $meta instanceof \WC_Meta_Data ? $meta->value : $meta );
+			}
+		}
+		return array_values( array_filter( array_unique( $ids ) ) );
+	}
+
+	/**
+	 * A payment that succeeded after its checkout was released and was then fully refunded: the
+	 * Overview alert for it is cleared (nothing is kept, nothing to link).
+	 *
+	 * @param \WC_Order $order Order.
+	 */
+	private static function mark_refunded( \WC_Order $order ): void {
+		if ( '' !== (string) $order->get_meta( PaymentHandler::CHARGED_AFTER_RELEASE_META ) && '' === (string) $order->get_meta( PaymentHandler::CHARGE_LINKED_META ) ) {
+			$order->update_meta_data( PaymentHandler::CHARGE_LINKED_META, 'refunded' );
+			$order->add_order_note( __( 'Google UCP: the payment taken after this checkout attempt was released has been fully refunded in Stripe.', 'coalition-google-ucp' ) );
+			$order->save();
+		}
 	}
 
 	/**
@@ -283,7 +333,7 @@ class StripePaymentAdapter implements PaymentAdapterInterface {
 	 * @param string   $session_id   Session UUID.
 	 * @param int|null $amount_minor Expected amount in minor units (null = not checked).
 	 * @param string   $currency     Expected currency ('' = not checked).
-	 * @return array{state: string, intent?: object, reason?: string}
+	 * @return array{state: string, intent?: object, reason?: string, intent_id?: string}
 	 */
 	private static function settle_intent( string $intent_id, string $session_id, ?int $amount_minor, string $currency ): array {
 		$intent = self::fetch_intent( $intent_id );
@@ -357,11 +407,12 @@ class StripePaymentAdapter implements PaymentAdapterInterface {
 	 * @param int      $since        Start of the List API window (Unix time); 0 = Search only.
 	 * @param int|null $amount_minor Expected amount in minor units (null = not checked).
 	 * @param string   $currency     Expected currency ('' = not checked).
-	 * @return array{state: string, intent?: object, reason?: string} state: succeeded (intent set), processing,
+	 * @param string[] $ignore       PaymentIntent ids the merchant accepted (skipped).
+	 * @return array{state: string, intent?: object, reason?: string, intent_id?: string} state: succeeded (intent set), processing,
 	 *               unconfirmed, none, or lookup_failed.
 	 */
-	public static function lookup_session_payment( string $session_id, int $since = 0, ?int $amount_minor = null, string $currency = '' ): array {
-		return self::within_deadline( static fn(): array => self::search_and_list( $session_id, $since, $amount_minor, $currency ) );
+	public static function lookup_session_payment( string $session_id, int $since = 0, ?int $amount_minor = null, string $currency = '', array $ignore = [] ): array {
+		return self::within_deadline( static fn(): array => self::search_and_list( $session_id, $since, $amount_minor, $currency, $ignore ) );
 	}
 
 	/**
@@ -371,9 +422,10 @@ class StripePaymentAdapter implements PaymentAdapterInterface {
 	 * @param int      $since        Start of the List API window (Unix time); 0 = Search only.
 	 * @param int|null $amount_minor Expected amount in minor units (null = not checked).
 	 * @param string   $currency     Expected currency ('' = not checked).
-	 * @return array{state: string, intent?: object, reason?: string}
+	 * @param string[] $ignore       PaymentIntent ids the merchant accepted (skipped).
+	 * @return array{state: string, intent?: object, reason?: string, intent_id?: string}
 	 */
-	private static function search_and_list( string $session_id, int $since, ?int $amount_minor, string $currency ): array {
+	private static function search_and_list( string $session_id, int $since, ?int $amount_minor, string $currency, array $ignore ): array {
 		if ( ! class_exists( '\WC_Stripe_API' ) || ! preg_match( '/^[A-Za-z0-9-]+$/', $session_id ) ) {
 			return [ 'state' => 'lookup_failed' ];
 		}
@@ -381,21 +433,37 @@ class StripePaymentAdapter implements PaymentAdapterInterface {
 		// and one call can miss what an earlier call returned).
 		$query  = "metadata['cucp_session_id']:'" . $session_id . "'";
 		$search = self::stripe_get( 'payment_intents/search?limit=20&query=' . rawurlencode( $query ) );
-		$found  = null === $search ? [ 'state' => 'lookup_failed' ] : self::scan_intents( $search['data'], $session_id, false );
-		if ( 'succeeded' === $found['state'] && isset( $found['intent'] ) ) {
-			// Search can be stale: link only what a by-id fetch (strongly consistent) confirms.
-			$fresh = self::fetch_intent( (string) ( $found['intent']->id ?? '' ) );
-			if ( null === $fresh ) {
-				return [ 'state' => 'unconfirmed' ];
-			}
-			if ( (string) ( $fresh->metadata->cucp_session_id ?? '' ) === $session_id ) {
-				if ( 'succeeded' !== (string) ( $fresh->status ?? '' ) ) {
-					return [ 'state' => 'unconfirmed' ];
+		$found  = [ 'state' => 'lookup_failed' ];
+		if ( null !== $search ) {
+			$scan = self::scan_intents( $search['data'], $session_id, false, $ignore );
+			foreach ( $scan['succeeded'] as $hit ) {
+				// Search can be stale: link only what a by-id fetch (strongly consistent) confirms.
+				$hit_id = (string) ( $hit->id ?? '' );
+				$fresh  = self::fetch_intent( $hit_id );
+				if ( null === $fresh ) {
+					return [
+						'state'     => 'unconfirmed',
+						'reason'    => 'charge_unreadable',
+						'intent_id' => $hit_id,
+					];
 				}
-				return self::checked_link( $fresh, $amount_minor, $currency );
+				if ( (string) ( $fresh->metadata->cucp_session_id ?? '' ) !== $session_id ) {
+					continue; // Not this session's PaymentIntent after all.
+				}
+				if ( 'succeeded' !== (string) ( $fresh->status ?? '' ) ) {
+					return [
+						'state'     => 'unconfirmed',
+						'reason'    => 'status',
+						'intent_id' => $hit_id,
+					];
+				}
+				$linked = self::checked_link( $fresh, $amount_minor, $currency );
+				if ( 'none' !== $linked['state'] ) {
+					return $linked;
+				}
+				// Fully refunded: nothing kept. Keep looking.
 			}
-			// Not this session's PaymentIntent after all: ignore it and keep looking.
-			$found = [ 'state' => 'none' ];
+			$found = [ 'state' => $scan['processing'] ? 'processing' : 'none' ];
 		}
 		if ( $since <= 0 ) {
 			return $found;
@@ -413,11 +481,19 @@ class StripePaymentAdapter implements PaymentAdapterInterface {
 			$listed = array_merge( $listed, $result['data'] );
 			$last   = end( $result['data'] );
 			if ( ! $result['has_more'] || ! is_object( $last ) || empty( $last->id ) ) {
-				$list = self::scan_intents( $listed, $session_id, true );
-				if ( 'succeeded' === $list['state'] && isset( $list['intent'] ) ) {
-					return self::checked_link( $list['intent'], $amount_minor, $currency );
+				$list = self::scan_intents( $listed, $session_id, true, $ignore );
+				$held = null;
+				foreach ( $list['succeeded'] as $intent ) {
+					$linked = self::checked_link( $intent, $amount_minor, $currency );
+					if ( 'succeeded' === $linked['state'] ) {
+						return $linked;
+					}
+					$held = 'unconfirmed' === $linked['state'] && null === $held ? $linked : $held;
 				}
-				return 'none' === $list['state'] && 'processing' === $found['state'] ? $found : $list;
+				if ( null !== $held ) {
+					return $held;
+				}
+				return [ 'state' => $list['processing'] || 'processing' === $found['state'] ? 'processing' : 'none' ];
 			}
 			$after = (string) $last->id;
 		}
@@ -436,58 +512,72 @@ class StripePaymentAdapter implements PaymentAdapterInterface {
 	}
 
 	/**
-	 * A succeeded PaymentIntent of the session, linked only if its amount and currency are the
-	 * expected ones and its charge kept the money: a refunded (even partly) or disputed charge is
-	 * never linked, since a refunded PaymentIntent still says "succeeded" (review round 3,
-	 * finding 2). Otherwise unconfirmed: nothing is linked and nothing is charged again.
+	 * A succeeded PaymentIntent of the session, linked only if its charge kept the money and its
+	 * amount and currency are the expected ones (a refunded PaymentIntent still says "succeeded":
+	 * review round 3, finding 2):
+	 * - fully refunded: nothing is kept, so it counts as no payment (none, reason refunded) and
+	 *   no longer blocks the checkout (review round 4, B);
+	 * - disputed, partly refunded, another amount or currency, or a charge that cannot be read:
+	 *   unconfirmed (with the reason and the PaymentIntent id). Nothing is linked and nothing is
+	 *   charged again; partly refunded and disputed payments wait for the merchant (Tools tab).
 	 *
 	 * @param object   $intent       Succeeded PaymentIntent.
 	 * @param int|null $amount_minor Expected amount in minor units (null = not checked).
 	 * @param string   $currency     Expected currency ('' = not checked).
-	 * @return array{state: string, intent?: object, reason?: string}
+	 * @return array{state: string, intent?: object, reason?: string, intent_id?: string}
 	 */
 	private static function checked_link( object $intent, ?int $amount_minor, string $currency ): array {
-		$amount_ok   = null === $amount_minor || (int) ( $intent->amount ?? -1 ) === $amount_minor;
-		$currency_ok = '' === $currency || strtolower( (string) ( $intent->currency ?? '' ) ) === strtolower( $currency );
-		if ( ! $amount_ok || ! $currency_ok ) {
-			return [
-				'state'  => 'unconfirmed',
-				'reason' => 'amount',
-			];
-		}
 		if ( ! is_object( $intent->latest_charge ?? null ) ) {
 			// From Search, List or a create replay: fetch it again with the charge expanded.
 			$full = self::fetch_intent( (string) ( $intent->id ?? '' ) );
 			if ( null === $full || 'succeeded' !== (string) ( $full->status ?? '' ) || ! is_object( $full->latest_charge ?? null ) ) {
-				return [
-					'state'  => 'unconfirmed',
-					'reason' => 'charge_unreadable',
-				];
+				return self::held( $intent, 'charge_unreadable' );
 			}
 			$intent = $full;
 		}
-		$charge = $intent->latest_charge;
-		if ( ! empty( $charge->refunded ) || (int) ( $charge->amount_refunded ?? 0 ) > 0 ) {
+		$charge   = $intent->latest_charge;
+		$refunded = (int) ( $charge->amount_refunded ?? 0 );
+		$charged  = (int) ( $charge->amount ?? $intent->amount ?? 0 );
+		if ( ! empty( $charge->disputed ) ) {
+			return self::held( $intent, 'disputed' );
+		}
+		// Charge.refunded is true only for a full refund: https://docs.stripe.com/api/charges/object
+		if ( ! empty( $charge->refunded ) || ( $charged > 0 && $refunded >= $charged ) ) {
 			return [
-				'state'  => 'unconfirmed',
-				'reason' => 'refunded',
+				'state'     => 'none',
+				'reason'    => 'refunded',
+				'intent_id' => (string) ( $intent->id ?? '' ),
 			];
 		}
-		if ( ! empty( $charge->disputed ) ) {
-			return [
-				'state'  => 'unconfirmed',
-				'reason' => 'disputed',
-			];
+		if ( $refunded > 0 ) {
+			return self::held( $intent, 'partly_refunded' );
 		}
 		if ( 'succeeded' !== (string) ( $charge->status ?? '' ) ) {
-			return [
-				'state'  => 'unconfirmed',
-				'reason' => 'charge_status',
-			];
+			return self::held( $intent, 'charge_status' );
+		}
+		$amount_ok   = null === $amount_minor || (int) ( $intent->amount ?? -1 ) === $amount_minor;
+		$currency_ok = '' === $currency || strtolower( (string) ( $intent->currency ?? '' ) ) === strtolower( $currency );
+		if ( ! $amount_ok || ! $currency_ok ) {
+			return self::held( $intent, 'amount' );
 		}
 		return [
 			'state'  => 'succeeded',
 			'intent' => $intent,
+		];
+	}
+
+	/**
+	 * Unconfirmed: a payment of this checkout that is neither linked nor ignored.
+	 *
+	 * @param object $intent PaymentIntent.
+	 * @param string $reason Why it cannot be linked.
+	 * @return array{state: string, reason: string, intent_id: string}
+	 */
+	private static function held( object $intent, string $reason ): array {
+		return [
+			'state'     => 'unconfirmed',
+			'reason'    => $reason,
+			'intent_id' => (string) ( $intent->id ?? '' ),
 		];
 	}
 
@@ -534,17 +624,19 @@ class StripePaymentAdapter implements PaymentAdapterInterface {
 	}
 
 	/**
-	 * The session's payment state among PaymentIntents.
+	 * The session's PaymentIntents that succeeded, and whether one is still being processed.
 	 *
-	 * @param array  $intents          PaymentIntents.
-	 * @param string $session_id       Session id.
-	 * @param bool   $match_metadata   Keep only intents whose metadata names the session (List API).
-	 * @return array{state: string, intent?: object, reason?: string}
+	 * @param array    $intents        PaymentIntents.
+	 * @param string   $session_id     Session id.
+	 * @param bool     $match_metadata Keep only intents whose metadata names the session (List API).
+	 * @param string[] $ignore         PaymentIntent ids the merchant accepted (skipped).
+	 * @return array{succeeded: object[], processing: bool}
 	 */
-	private static function scan_intents( array $intents, string $session_id, bool $match_metadata ): array {
+	private static function scan_intents( array $intents, string $session_id, bool $match_metadata, array $ignore ): array {
+		$succeeded  = [];
 		$processing = false;
 		foreach ( $intents as $intent ) {
-			if ( ! is_object( $intent ) ) {
+			if ( ! is_object( $intent ) || in_array( (string) ( $intent->id ?? '' ), $ignore, true ) ) {
 				continue;
 			}
 			$owner = (string) ( $intent->metadata->cucp_session_id ?? '' );
@@ -553,15 +645,16 @@ class StripePaymentAdapter implements PaymentAdapterInterface {
 			}
 			$status = (string) ( $intent->status ?? '' );
 			if ( 'succeeded' === $status ) {
-				return [
-					'state'  => 'succeeded',
-					'intent' => $intent,
-				];
+				$succeeded[] = $intent;
+				continue;
 			}
 			// Still being processed (or authorized, not captured): the money may yet move.
 			$processing = $processing || in_array( $status, [ 'processing', 'requires_capture' ], true );
 		}
-		return [ 'state' => $processing ? 'processing' : 'none' ];
+		return [
+			'succeeded'  => $succeeded,
+			'processing' => $processing,
+		];
 	}
 
 	/**
@@ -633,7 +726,7 @@ class StripePaymentAdapter implements PaymentAdapterInterface {
 			if ( 'unconfirmed' === $existing['state'] ) {
 				// A payment for this session exists but could not be confirmed for this order: neither
 				// link it nor charge again. Unknown: kept for reconciliation and the merchant.
-				return self::failure( 'intent_unconfirmed', __( 'An earlier payment for this checkout could not be confirmed.', 'coalition-google-ucp' ), false, true );
+				return self::failure( 'intent_unconfirmed', __( 'An earlier payment for this checkout could not be confirmed.', 'coalition-google-ucp' ), false, true ) + [ 'reason' => (string) ( $existing['reason'] ?? '' ) ];
 			}
 			if ( 'processing' === $existing['state'] ) {
 				// An earlier payment is still being processed: its outcome decides, not a new charge.
@@ -899,6 +992,13 @@ class PaymentHandler {
 	 * Order meta: that payment was linked to this order id (or "dismissed" by the merchant).
 	 */
 	public const CHARGE_LINKED_META = '_cucp_charge_linked_to';
+
+	/**
+	 * Why a payment cannot be linked that only the merchant can settle (refund the rest, answer
+	 * the dispute), then accept with the Tools action. Until then the session is not retried by
+	 * the sweep (review round 4, B).
+	 */
+	public const MERCHANT_REASONS = [ 'partly_refunded', 'disputed' ];
 
 	private Logger $logger;
 
@@ -1182,6 +1282,10 @@ class PaymentHandler {
 			$order->update_meta_data( '_cucp_payment_unknown', 'yes' );
 			$order->add_order_note( __( 'Google UCP: payment outcome unknown (gateway timeout or error). The checkout stays locked and is checked with Stripe before any retry; do not charge or cancel by hand.', 'coalition-google-ucp' ) );
 			$order->save();
+			$reason = (string) ( $charge_result['reason'] ?? '' );
+			if ( in_array( $reason, self::MERCHANT_REASONS, true ) ) {
+				SessionManager::flag_needs_merchant( (string) ( $session['id'] ?? '' ), $reason );
+			}
 			$this->logger->warning( 'Payment outcome unknown; order kept, session stays locked for reconciliation', [
 				'session_id' => $session['id'] ?? '',
 				'order_id'   => $order->get_id(),
@@ -1415,6 +1519,39 @@ class PaymentHandler {
 	}
 
 	/**
+	 * Merchant action (Tools tab): the partly refunded or disputed payments of a checkout were
+	 * handled in Stripe, so they stop blocking it. Each one is recorded on its order (accepted
+	 * PaymentIntent id, order note) and skipped from then on; any other payment of the checkout is
+	 * still checked as usual, so nothing that succeeded is ever ignored.
+	 *
+	 * @param string $session_id Session UUID.
+	 * @return int Payments accepted.
+	 */
+	public static function accept_payment_issues( string $session_id ): int {
+		$accepted = 0;
+		$orders   = self::session_orders( $session_id );
+		for ( $i = 0; $i < 10 && [] !== $orders; $i++ ) {
+			$lookup    = StripePaymentAdapter::lookup_orders_payment( $session_id, $orders );
+			$intent_id = (string) ( $lookup['intent_id'] ?? '' );
+			$reason    = (string) ( $lookup['reason'] ?? '' );
+			if ( 'unconfirmed' !== $lookup['state'] || '' === $intent_id || ! in_array( $reason, self::MERCHANT_REASONS, true ) ) {
+				break;
+			}
+			$owner = $orders[0];
+			foreach ( $orders as $order ) {
+				$owner = $order->get_id() === (int) ( $lookup['order_id'] ?? 0 ) ? $order : $owner;
+			}
+			$owner->add_meta_data( StripePaymentAdapter::ACCEPTED_META, $intent_id );
+			/* translators: 1: PaymentIntent id, 2: reason (partly_refunded or disputed). */
+			$owner->add_order_note( sprintf( __( 'Google UCP: payment %1$s (%2$s) marked as handled in Stripe by the merchant; it no longer blocks this checkout.', 'coalition-google-ucp' ), $intent_id, $reason ) );
+			$owner->save();
+			++$accepted;
+			$orders = self::session_orders( $session_id );
+		}
+		return $accepted;
+	}
+
+	/**
 	 * Settle a session whose payment outcome is unknown (left in complete_in_progress).
 	 *
 	 * - A paid order exists: paid.
@@ -1426,7 +1563,8 @@ class PaymentHandler {
 	 * - Simulated payments: not paid. Other adapters: filter cucp_reconcile_payment (default unknown).
 	 *
 	 * @param array $session Internal session.
-	 * @return array{outcome: string, order_id?: int} outcome: paid, not_paid or unknown.
+	 * @return array{outcome: string, order_id?: int, reason?: string} outcome: paid, not_paid,
+	 *         unknown, or needs_merchant (a partly refunded or disputed payment: Tools tab).
 	 */
 	public function reconcile_session( array $session ): array {
 		$session_id = (string) ( $session['id'] ?? '' );
@@ -1465,6 +1603,14 @@ class PaymentHandler {
 				'unconfirmed'   => 'unknown',
 				'lookup_failed' => 'unknown',
 			][ $lookup['state'] ] ?? 'unknown';
+			$reason = (string) ( $lookup['reason'] ?? '' );
+			if ( 'unconfirmed' === $lookup['state'] && in_array( $reason, self::MERCHANT_REASONS, true ) ) {
+				$this->logger->error( 'A Stripe payment for this checkout is partly refunded or disputed; the merchant must settle it (Tools tab)', [ 'session_id' => $session_id, 'reason' => $reason ] );
+				return [
+					'outcome' => 'needs_merchant',
+					'reason'  => $reason,
+				];
+			}
 			if ( 'unconfirmed' === $lookup['state'] ) {
 				$this->logger->error( 'A Stripe payment for this checkout could not be confirmed (amount, currency, refund, dispute or status); not linked', [ 'session_id' => $session_id, 'order_id' => $order->get_id(), 'reason' => (string) ( $lookup['reason'] ?? '' ) ] );
 			}

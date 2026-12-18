@@ -63,13 +63,19 @@ class Diagnostics {
 			$session_id = sanitize_text_field( wp_unslash( $_POST['cucp_release_session'] ) );
 			$manager    = Plugin::instance()->session_manager;
 			$outcome    = $manager ? $manager->recover_stuck_session( $session_id, true ) : 'not_stuck';
-			$messages   = [
-				'completed' => __( 'The payment was confirmed (paid order, or a succeeded payment in Stripe), so the session was marked completed.', 'coalition-google-ucp' ),
-				'released'  => __( 'Session released: Stripe confirmed that no payment was taken. The buyer can complete it again.', 'coalition-google-ucp' ),
-				'unknown'   => __( 'Not released: the payment could not be confirmed with Stripe (unreachable, or a payment is still processing). Try again later; nothing was changed.', 'coalition-google-ucp' ),
-				'not_stuck' => __( 'This session is no longer in progress.', 'coalition-google-ucp' ),
-			];
-			add_settings_error( 'cucp_messages', 'cucp_release_session', $messages[ $outcome ] ?? $messages['not_stuck'], in_array( $outcome, [ 'not_stuck', 'unknown' ], true ) ? 'warning' : 'updated' );
+			add_settings_error( 'cucp_messages', 'cucp_release_session', self::release_message( $outcome ), in_array( $outcome, [ 'not_stuck', 'unknown', 'needs_merchant' ], true ) ? 'warning' : 'updated' );
+		}
+
+		// A partly refunded or disputed payment was handled in Stripe: stop it blocking the session.
+		if ( isset( $_POST['cucp_accept_payment_issue'] ) ) {
+			check_admin_referer( 'cucp_release_session_action', 'cucp_release_session_nonce' );
+			$session_id = sanitize_text_field( wp_unslash( $_POST['cucp_accept_payment_issue'] ) );
+			$accepted   = PaymentHandler::accept_payment_issues( $session_id );
+			$manager    = Plugin::instance()->session_manager;
+			$outcome    = $manager ? $manager->recover_stuck_session( $session_id, true ) : 'not_stuck';
+			/* translators: %d: number of payments. */
+			$message = sprintf( _n( '%d payment marked as handled.', '%d payments marked as handled.', $accepted, 'coalition-google-ucp' ), $accepted ) . ' ' . self::release_message( $outcome );
+			add_settings_error( 'cucp_messages', 'cucp_accept_payment_issue', $message, in_array( $outcome, [ 'not_stuck', 'unknown', 'needs_merchant' ], true ) ? 'warning' : 'updated' );
 		}
 
 		// Flush Rewrite Rules Action.
@@ -86,6 +92,23 @@ class Diagnostics {
 			/* translators: 1: days, 2: webhook log rows, 3: sessions, 4: expired idempotency keys. */
 			add_settings_error( 'cucp_messages', 'cucp_retention', sprintf( __( 'Retention cleanup (%1$d days): %2$d webhook log rows, %3$d sessions and %4$d expired idempotency keys deleted.', 'coalition-google-ucp' ), Retention::days(), $result['webhook_logs'], $result['sessions'], $result['idempotency_keys'] ), 'updated' );
 		}
+	}
+
+	/**
+	 * Admin message for a release outcome.
+	 *
+	 * @param string $outcome recover_stuck_session() outcome.
+	 * @return string
+	 */
+	private static function release_message( string $outcome ): string {
+		$messages = [
+			'completed'      => __( 'The payment was confirmed (paid order, or a succeeded payment in Stripe), so the session was marked completed.', 'coalition-google-ucp' ),
+			'released'       => __( 'Session released: Stripe confirmed that no payment was taken. The buyer can complete it again.', 'coalition-google-ucp' ),
+			'unknown'        => __( 'Not released: the payment could not be confirmed with Stripe (unreachable, or a payment is still processing). Try again later; nothing was changed.', 'coalition-google-ucp' ),
+			'needs_merchant' => __( 'Not released: a payment for this checkout is partly refunded or disputed. Settle it in Stripe (refund the rest, or answer the dispute), then use "Payment handled in Stripe, release".', 'coalition-google-ucp' ),
+			'not_stuck'      => __( 'This session is no longer in progress.', 'coalition-google-ucp' ),
+		];
+		return $messages[ $outcome ] ?? $messages['not_stuck'];
 	}
 
 	/**
@@ -276,11 +299,12 @@ class Diagnostics {
 				: ( $feed_ok ? sprintf( __( 'Built: %1$d items, %2$d eligible.', 'coalition-google-ucp' ), (int) ( $feed_state['rows'] ?? 0 ), (int) ( $feed_state['eligible'] ?? 0 ) ) : __( 'Enabled but not built recently. Check Action Scheduler (WooCommerce > Status > Scheduled Actions, group cucp).', 'coalition-google-ucp' ) ),
 		];
 		$stuck    = count( SessionManager::in_progress_sessions() );
+		$waiting  = count( SessionManager::needs_merchant() );
 		$checks[] = [
 			'label'   => __( 'Stuck /complete sessions', 'coalition-google-ucp' ),
-			'status'  => 0 === $stuck ? 'ok' : 'warning',
-			/* translators: %d: number of sessions. */
-			'message' => 0 === $stuck ? __( 'None.', 'coalition-google-ucp' ) : sprintf( __( '%d session(s) in complete_in_progress. See the Tools tab.', 'coalition-google-ucp' ), $stuck ),
+			'status'  => 0 === $stuck ? 'ok' : ( $waiting > 0 ? 'error' : 'warning' ),
+			/* translators: 1: number of sessions, 2: sessions with a partly refunded or disputed payment. */
+			'message' => 0 === $stuck ? __( 'None.', 'coalition-google-ucp' ) : sprintf( __( '%1$d session(s) in complete_in_progress, %2$d waiting for you (partly refunded or disputed payment). See the Tools tab.', 'coalition-google-ucp' ), $stuck, $waiting ),
 		];
 
 		// 6. Sandbox mode (simulated payments).
@@ -335,6 +359,7 @@ class Diagnostics {
 	 */
 	private function render_stuck_sessions(): void {
 		$sessions = SessionManager::in_progress_sessions();
+		$waiting  = SessionManager::needs_merchant();
 		if ( empty( $sessions ) ) {
 			echo '<p>' . esc_html__( 'None.', 'coalition-google-ucp' ) . '</p>';
 			return;
@@ -347,6 +372,7 @@ class Diagnostics {
 				<tr>
 					<th><?php esc_html_e( 'Session ID', 'coalition-google-ucp' ); ?></th>
 					<th><?php esc_html_e( 'Locked since (UTC)', 'coalition-google-ucp' ); ?></th>
+					<th><?php esc_html_e( 'Waiting for you', 'coalition-google-ucp' ); ?></th>
 					<th></th>
 				</tr>
 			</thead>
@@ -356,9 +382,22 @@ class Diagnostics {
 						<td><code><?php echo esc_html( $sess['session_id'] ); ?></code></td>
 						<td><?php echo esc_html( $sess['updated_at'] ); ?></td>
 						<td>
+							<?php
+							$reason = $waiting[ $sess['session_id'] ] ?? '';
+							if ( 'disputed' === $reason ) {
+								esc_html_e( 'A payment for this checkout is disputed.', 'coalition-google-ucp' );
+							} elseif ( '' !== $reason ) {
+								esc_html_e( 'A payment for this checkout is partly refunded.', 'coalition-google-ucp' );
+							}
+							?>
+						</td>
+						<td>
 							<form method="post" action="">
 								<?php wp_nonce_field( 'cucp_release_session_action', 'cucp_release_session_nonce' ); ?>
 								<button type="submit" class="button" name="cucp_release_session" value="<?php echo esc_attr( $sess['session_id'] ); ?>" onclick="return confirm('<?php echo esc_js( __( 'Release this session? Only do this if the payment request is no longer running.', 'coalition-google-ucp' ) ); ?>');"><?php esc_html_e( 'Release stuck session', 'coalition-google-ucp' ); ?></button>
+								<?php if ( '' !== $reason ) : ?>
+									<button type="submit" class="button" name="cucp_accept_payment_issue" value="<?php echo esc_attr( $sess['session_id'] ); ?>" onclick="return confirm('<?php echo esc_js( __( 'Only if you refunded the rest of the payment or settled the dispute in Stripe. The buyer can then pay again for this checkout. Continue?', 'coalition-google-ucp' ) ); ?>');"><?php esc_html_e( 'Payment handled in Stripe, release', 'coalition-google-ucp' ); ?></button>
+								<?php endif; ?>
 							</form>
 						</td>
 					</tr>
