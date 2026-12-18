@@ -311,7 +311,7 @@ class Diagnostics {
 			return;
 		}
 		/* translators: %d: lock timeout in seconds. */
-		echo '<p class="description">' . esc_html( sprintf( __( 'A /complete request locks its session while the payment runs. Locks older than %d seconds are checked with Stripe automatically. Release does the same check now: a confirmed payment completes the session, a confirmed non-payment returns it to ready_for_complete, and an unconfirmed outcome leaves it locked.', 'coalition-google-ucp' ), SessionManager::lock_timeout() ) ) . '</p>';
+		echo '<p class="description">' . esc_html( sprintf( __( 'A /complete request locks its session while the payment runs. Locks older than %d seconds are checked with Stripe automatically (every 5 minutes, and on the next /complete). Release does the same check now: a confirmed payment completes the session, a confirmed non-payment returns it to ready_for_complete, and an unconfirmed outcome leaves it locked.', 'coalition-google-ucp' ), SessionManager::lock_timeout() ) ) . '</p>';
 		?>
 		<table class="widefat striped" style="max-width: 900px;">
 			<thead>

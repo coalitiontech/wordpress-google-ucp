@@ -45,6 +45,14 @@ class SessionManager {
 	public const OPEN_STATUSES = [ self::STATUS_INCOMPLETE, self::STATUS_REQUIRES_ESCALATION, self::STATUS_READY_FOR_COMPLETE ];
 
 	/**
+	 * Action Scheduler job that reconciles stuck complete_in_progress sessions, and its interval.
+	 * Without it a session whose /complete crashed would stay in progress until the platform
+	 * called /complete again, and platforms must not poll with /complete (they use GET).
+	 */
+	public const SWEEP_HOOK     = 'cucp_recover_stuck_sessions';
+	public const SWEEP_INTERVAL = 300;
+
+	/**
 	 * Fixed ids for the single shipping method / group this store offers.
 	 */
 	public const FULFILLMENT_METHOD_ID = 'fm_shipping';
@@ -78,6 +86,51 @@ class SessionManager {
 	 */
 	public function __construct( Logger $logger ) {
 		$this->logger = $logger;
+		add_action( self::SWEEP_HOOK, [ $this, 'run_sweep' ] );
+		add_action( 'init', [ $this, 'ensure_sweep_schedule' ] );
+	}
+
+	/**
+	 * Schedule the stuck-session sweep every SWEEP_INTERVAL seconds (checked at most hourly).
+	 */
+	public function ensure_sweep_schedule(): void {
+		if ( get_transient( 'cucp_sweep_checked' ) || ! function_exists( 'as_has_scheduled_action' ) ) {
+			return;
+		}
+		set_transient( 'cucp_sweep_checked', 1, HOUR_IN_SECONDS );
+		if ( ! as_has_scheduled_action( self::SWEEP_HOOK, [], 'cucp' ) ) {
+			as_schedule_recurring_action( time() + self::SWEEP_INTERVAL, self::SWEEP_INTERVAL, self::SWEEP_HOOK, [], 'cucp' );
+		}
+	}
+
+	/**
+	 * Action Scheduler callback for the sweep.
+	 */
+	public function run_sweep(): void {
+		$this->sweep();
+	}
+
+	/**
+	 * Reconcile every complete_in_progress session older than the lock timeout (cron sweep):
+	 * the same reconciliation as recover_stuck_session() (paid: completed; confirmed unpaid:
+	 * released; unknown: kept for the next run).
+	 *
+	 * @return array<string, int> Outcome => count.
+	 */
+	public function sweep(): array {
+		$counts = [];
+		$cutoff = gmdate( 'Y-m-d H:i:s', time() - self::lock_timeout() );
+		foreach ( self::in_progress_sessions() as $row ) {
+			if ( (string) $row['updated_at'] > $cutoff ) {
+				continue;
+			}
+			$outcome            = $this->recover_stuck_session( (string) $row['session_id'] );
+			$counts[ $outcome ] = ( $counts[ $outcome ] ?? 0 ) + 1;
+		}
+		if ( $counts ) {
+			$this->logger->info( 'Stuck /complete sweep', $counts );
+		}
+		return $counts;
 	}
 
 	/**

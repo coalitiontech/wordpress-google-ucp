@@ -56,13 +56,13 @@ function cucp_uninstall_site(): void {
 	}
 
 	// Transients.
-	foreach ( [ 'cucp_feed_schedule_checked', 'cucp_retention_checked' ] as $transient ) {
+	foreach ( [ 'cucp_feed_schedule_checked', 'cucp_retention_checked', 'cucp_sweep_checked' ] as $transient ) {
 		delete_transient( $transient );
 	}
 
 	// Background jobs (Action Scheduler ships with WooCommerce; skip if it is not loaded).
 	if ( function_exists( 'as_unschedule_all_actions' ) ) {
-		foreach ( [ 'cucp_dispatch_order_webhook', 'cucp_feed_schedule', 'cucp_feed_build', 'cucp_retention_cleanup' ] as $hook ) {
+		foreach ( [ 'cucp_dispatch_order_webhook', 'cucp_feed_schedule', 'cucp_feed_build', 'cucp_retention_cleanup', 'cucp_recover_stuck_sessions' ] as $hook ) {
 			as_unschedule_all_actions( $hook, [], 'cucp' );
 		}
 	}

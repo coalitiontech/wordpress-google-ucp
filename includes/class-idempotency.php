@@ -78,9 +78,12 @@ final class Idempotency {
 		$hash   = self::body_hash( $request );
 		$now    = current_time( 'mysql', true );
 
-		// An expired key counts as new.
+		// An expired key counts as new. So does a key whose request never finished (status 0) for
+		// longer than the /complete lock timeout: the process died (PHP fatal, timeout) without
+		// storing a result, and the platform's retry with the same key must run, not get 409.
 		$cutoff = gmdate( 'Y-m-d H:i:s', time() - self::retention_hours() * HOUR_IN_SECONDS );
 		$wpdb->query( $wpdb->prepare( "DELETE FROM {$table} WHERE lookup = %s AND created_at < %s", $lookup, $cutoff ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		$wpdb->query( $wpdb->prepare( "DELETE FROM {$table} WHERE lookup = %s AND status_code = 0 AND created_at < %s", $lookup, self::abandoned_cutoff() ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
 
 		// Claim the key atomically (unique index); a duplicate insert means the key was seen.
 		$claimed = $wpdb->query( $wpdb->prepare( "INSERT IGNORE INTO {$table} (lookup, request_hash, status_code, created_at) VALUES (%s, %s, 0, %s)", $lookup, $hash, $now ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
@@ -184,7 +187,16 @@ final class Idempotency {
 	}
 
 	/**
-	 * Delete keys older than the retention time.
+	 * Unfinished (status 0) keys created before this time are abandoned.
+	 *
+	 * @return string MySQL UTC datetime.
+	 */
+	private static function abandoned_cutoff(): string {
+		return gmdate( 'Y-m-d H:i:s', time() - SessionManager::lock_timeout() );
+	}
+
+	/**
+	 * Delete keys older than the retention time, and abandoned unfinished keys.
 	 *
 	 * @return int Rows deleted.
 	 */
@@ -192,6 +204,7 @@ final class Idempotency {
 		global $wpdb;
 		$table  = $wpdb->prefix . self::TABLE;
 		$cutoff = gmdate( 'Y-m-d H:i:s', time() - self::retention_hours() * HOUR_IN_SECONDS );
-		return (int) $wpdb->query( $wpdb->prepare( "DELETE FROM {$table} WHERE created_at < %s", $cutoff ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		$old    = (int) $wpdb->query( $wpdb->prepare( "DELETE FROM {$table} WHERE created_at < %s", $cutoff ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		return $old + (int) $wpdb->query( $wpdb->prepare( "DELETE FROM {$table} WHERE status_code = 0 AND created_at < %s", self::abandoned_cutoff() ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
 	}
 }

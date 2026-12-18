@@ -249,6 +249,13 @@ Google MVP steps 1–12 and the local part of step 13 are done on `feat/google-m
 
 ## 10. Change log
 
+### 2026-12-18: review finding 5: stuck sessions recover by themselves (branch `feat/google-mvp`)
+
+- Action Scheduler job `cucp_recover_stuck_sessions`, every 5 minutes (`SessionManager::sweep`). It runs the reconciliation of `recover_stuck_session()` on every `complete_in_progress` session older than the lock timeout: paid sessions complete, confirmed unpaid ones are released, unknown ones wait for the next run. A platform following with GET sees the outcome without calling `/complete` again (the spec forbids polling with Complete).
+- Idempotency: a key whose request never finished (`status_code` 0, e.g. a PHP fatal error) is treated as abandoned after the lock timeout. The retry with the same key runs instead of getting `409 idempotency_in_progress` for 48 h. The daily cleanup also removes such rows.
+- Uninstall unschedules the job.
+- Tests: tests/phpunit/test-stuck-sweep.php (5).
+
 ### 2026-12-18: review finding 3: the order is the approved checkout (branch `feat/google-mvp`)
 
 - The order is built from the same calculation as the session.
