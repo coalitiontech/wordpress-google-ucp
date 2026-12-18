@@ -229,6 +229,18 @@ class Diagnostics {
 			'status'  => $webhook_ready ? 'ok' : ( $is_production ? 'fail' : 'warning' ),
 			'message' => $webhook_ready ? __( 'Endpoint and Google API key configured; events are signed with the ES256 key.', 'coalition-google-ucp' ) : __( 'Set the Merchant Center Partner ID (General) and the Google webhook API key (Security). Until then events are logged but not sent.', 'coalition-google-ucp' ),
 		];
+		$feed_settings = \Coalition\GoogleUCP\SupplementaryFeed::settings();
+		$feed_state    = \Coalition\GoogleUCP\SupplementaryFeed::state();
+		$feed_age      = time() - (int) ( $feed_state['built_at'] ?? 0 );
+		$feed_ok       = $feed_settings['enabled'] && ! empty( $feed_state['built_at'] ) && $feed_age < 2 * $feed_settings['interval_hours'] * HOUR_IN_SECONDS;
+		$checks[]      = [
+			'label'   => __( 'Supplementary feed', 'coalition-google-ucp' ),
+			'status'  => $feed_ok ? 'ok' : 'warning',
+			'message' => ! $feed_settings['enabled']
+				? __( 'Off. Without native_commerce(checkout_eligibility) no product is eligible for Google checkout (Products & feed tab).', 'coalition-google-ucp' )
+				/* translators: 1: rows, 2: eligible. */
+				: ( $feed_ok ? sprintf( __( 'Built: %1$d items, %2$d eligible.', 'coalition-google-ucp' ), (int) ( $feed_state['rows'] ?? 0 ), (int) ( $feed_state['eligible'] ?? 0 ) ) : __( 'Enabled but not built recently. Check Action Scheduler (WooCommerce > Status > Scheduled Actions, group cucp).', 'coalition-google-ucp' ) ),
+		];
 		$stuck    = count( SessionManager::in_progress_sessions() );
 		$checks[] = [
 			'label'   => __( 'Stuck /complete sessions', 'coalition-google-ucp' ),

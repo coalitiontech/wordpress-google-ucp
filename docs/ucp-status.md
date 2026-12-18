@@ -85,8 +85,8 @@ just additions.
 | 5 Security | No PII in logs | Partial | class-logger.php:52-65 | same | No masking layer. Current log calls carry IDs only, but webhook table stores full payloads and `response_body` unredacted. No retention. |
 | 5 Security | Rate limiting; WAF notes | Missing | none | https://developers.google.com/merchant/ucp/guides/overview/network-and-waf | Failed-auth rate limit **deferred post-launch**. |
 | 5 Security | PCI scope | Partial | class-payment-handler.php | same | Raw card not handled (token only). Tokens are not logged. Good. Sandbox mock accepts anything. |
-| 6 Merchant Center | Supplementary feed (generator, URL, schedule) | Missing | none; settings.php:306 "Feed" tab is ID mapping only | https://developers.google.com/merchant/ucp/guides/overview/merchant-center | No feed generator at all. |
-| 6 Merchant Center | `native_commerce(checkout_eligibility)`, `merchant_item_id`, `consumer_notice`, `variant_option` | Missing | none | https://support.google.com/merchants/answer/17251586 | Attribute confirmed on Google's help page (`native_commerce` group with `checkout_eligibility` boolean). Others not opened. |
+| 6 Merchant Center | Supplementary feed (generator, URL, schedule) | Done | class-supplementary-feed.php; settings.php (Products & feed tab) | https://developers.google.com/merchant/ucp/guides/overview/merchant-center ; https://support.google.com/merchants/answer/17251586 | Step 9: TSV or XML, one row per simple product/variation (variable parents and unpublished items skipped), built in batches of 200 through Action Scheduler every N hours (default 24) into a protected uploads folder, served at a secret-token URL (`/?cucp_feed=…`, rotatable). Diagnostics shows the last build. |
+| 6 Merchant Center | `native_commerce(checkout_eligibility)`, `merchant_item_id`, `consumer_notice`, `variant_option` | Partial | class-supplementary-feed.php | https://developers.google.com/merchant/ucp/guides/overview/merchant-center | `native_commerce(checkout_eligibility)` true/false for every row (Google overwrites the whole group per upload); `variant_option` for variations (none for "any" variations); optional `price`/`sale_price`/`availability`. Not sent: `merchant_item_id` (checkout and feed ids are the same by design), `consumer_notice` (Google's two pages disagree on the XML element names), `cart_eligibility` (cart out of scope). |
 | 6 Merchant Center | ID mapping (feed ID to checkout ID) | Done | class-product-ids.php; settings.php (Products & feed tab) | https://developers.google.com/merchant/ucp/guides/overview/merchant-center | Step 8: one id template for checkout and feed (`{id}`, `{parent_id}`, `{sku}`, `{parent_sku}` with any prefix/suffix, e.g. `woocommerce_gpf_{id}`, `gla_{id}`), or a custom meta key. Reverse lookup is confirmed by rebuilding the id. Old `id`/`sku` settings map to `{id}`/`{sku}`. Preview table of latest products. Feed plugin still unknown: set the template to match it. |
 | 6 Merchant Center | Per-product / category eligibility | Done | class-eligibility.php; admin/class-product-fields.php | https://developers.google.com/merchant/ucp/guides/overview/error-codes | Step 8: excluded product types (default grouped, external, subscriptions, bookings), excluded categories, per-product checkbox (applies to variations), unpurchasable products; filter `cucp_product_ineligible_reason`. Checkout returns `item_ineligible`; drafts/private look like `item_unavailable`. |
 | 6 Merchant Center | SLOs (p95 create ≤4 s, update ≤5 s, complete ≤10 s) | Not measured | none | same | No timing, no metrics. Tax/shipping cached 10 min via transient. |
@@ -175,7 +175,7 @@ Order is by launch risk: money safety first, then what Google needs to call you 
 | 6 | ~~Google Pay charge via the WooCommerce Stripe Gateway; tokenization config; `payment_ineligible`; B13; lock timeout + admin release~~ | Done |
 | 7 | ~~Order webhooks: Google endpoint, RFC 9421 signing, `Webhook-Id`/`Webhook-Timestamp`, full order entity, retries as settings (B6, B16)~~ | Done |
 | 8 | ~~Variations + product eligibility (type/category/product); shared item-id format~~ | Done |
-| 9 | Merchant Center supplementary feed (`native_commerce`, scheduled, protected URL); needs the feed plugin name | 4–5 d |
+| 9 | ~~Merchant Center supplementary feed (`native_commerce`, scheduled, protected URL); configurable item-id format~~ | Done |
 | 10 | Tests for steps 1–9 (deferred by decision: functionality first) | 4–5 d |
 | 11 | Admin restructure to the AGENTS.md tabs on the Settings API (fixes the save handler) | 4–5 d |
 | 12 | Log PII masking, retention cron, uninstall cleanup | 1–2 d |
@@ -193,7 +193,7 @@ Dropped from the earlier plan (out of scope): cart, identity linking, loyalty, c
 
 ## 6. Open questions
 
-1. Which existing Google feed plugin is on the store, and what ID format does it emit (product ID, SKU, `woocommerce_gpf_`-style, variation IDs)? Required before the feed and the ID mapping can be finished.
+1. Which existing Google feed plugin is on the store? Still unknown. Step 8/9 made the item-id format configurable (template or meta key, with a preview), so only the setting has to be matched once the plugin is known.
 2. ~~Which Google auth method?~~ Decided 2026-12-18: `X-API-Key` for launch, OAuth 2.0 post-launch. (It decided the auth step.)
 3. ~~Which PSP?~~ Decided 2026-12-18: WooCommerce Stripe Gateway. The dev site was updated to WooCommerce 11.4.1 + Stripe Gateway 11.3.0 (Stripe 11.x refuses to start on WooCommerce < 11.1). Production needs the same.
 4. Are subscription, bookable or personalised products sold? Subscriptions, bookings, grouped and external products are excluded by default (step 8); personalised products need the per-product exclude checkbox or a category exclusion.
@@ -241,9 +241,16 @@ Proposed final structure (option names keep the `cucp_` prefix): the AGENTS.md t
 
 ## 9. Next step
 
-Steps 6, 7 and 8 done. Next: step 9 (supplementary feed).
+Google MVP steps 1–9 are done on `feat/google-mvp` (not pushed). Next: step 10 (tests for steps 1–9), then 11–13. Before launch: set the item-id format to match the store's Merchant Center feed plugin, and confirm the open spec points in section 6.
 
 ## 10. Change log
+
+### 2026-12-18: Google MVP step 9, supplementary feed (branch `feat/google-mvp`)
+
+- `SupplementaryFeed`: `id` + `native_commerce(checkout_eligibility)` (lowercase true/false, from `Eligibility` and stock) for every published simple product and variation, same ids as checkout (`ProductIds`); optional `variant_option` (default on; skipped for "any" variations so a group shares one set of option names) and `price`/`sale_price`/`availability` (default off).
+- TSV (default) or XML (RSS 2.0, `g:` namespace). Built in batches of 200 by Action Scheduler (`cucp_feed_build`), recurring every `feed_interval_hours` (default 24), plus "Generate feed now" and on settings save. Written to `uploads/cucp-feed/` (deny-all `.htaccess`, file name derived from the token) and served only at `/?cucp_feed=<40-char token>` with `hash_equals`; "New feed URL" rotates the token.
+- Settings on the Products & feed tab (feed on/off, format, columns, interval, URL, last build stats); Diagnostics warns when the feed is off or stale.
+- Open: Google documents both `true/false` and `TRUE/FALSE` (lowercase used, per the attribute help page); no documented way to clear values in a supplemental source.
 
 ### 2026-12-18: Google MVP step 8, variations and eligibility (branch `feat/google-mvp`)
 

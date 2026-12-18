@@ -10,6 +10,8 @@ namespace Coalition\GoogleUCP\Admin;
 use Coalition\GoogleUCP\Auth;
 use Coalition\GoogleUCP\Eligibility;
 use Coalition\GoogleUCP\ProductIds;
+use Coalition\GoogleUCP\SupplementaryFeed;
+use Coalition\GoogleUCP\Plugin;
 use Coalition\GoogleUCP\PaymentHandler;
 use Coalition\GoogleUCP\Secrets;
 
@@ -94,7 +96,20 @@ class Settings {
 			check_admin_referer( 'cucp_settings_action', 'cucp_settings_nonce' );
 			$current = get_option( self::OPTION_NAME, [] );
 			update_option( self::OPTION_NAME, array_merge( is_array( $current ) ? $current : [], $this->sanitize_products_tab( is_array( $current ) ? $current : [] ) ) );
+			SupplementaryFeed::reschedule();
+			$this->start_feed_build();
 			add_settings_error( 'cucp_messages', 'cucp_saved', __( 'Google UCP settings updated successfully.', 'coalition-google-ucp' ), 'updated' );
+		}
+
+		// Supplementary feed: generate now / new secret URL.
+		if ( isset( $_POST['cucp_feed_action'] ) ) {
+			check_admin_referer( 'cucp_feed_action', 'cucp_feed_nonce' );
+			if ( 'rotate' === sanitize_key( wp_unslash( $_POST['cucp_feed_action'] ) ) ) {
+				SupplementaryFeed::rotate_token();
+				add_settings_error( 'cucp_messages', 'cucp_feed_rotated', __( 'New feed URL created. Update the fetch URL in Merchant Center; the old URL no longer works.', 'coalition-google-ucp' ), 'warning' );
+			}
+			$this->start_feed_build();
+			add_settings_error( 'cucp_messages', 'cucp_feed_build', __( 'Feed generation started (runs in the background through Action Scheduler).', 'coalition-google-ucp' ), 'updated' );
 		} elseif ( isset( $_POST['cucp_save_settings'] ) && check_admin_referer( 'cucp_settings_action', 'cucp_settings_nonce' ) ) {
 			$current = get_option( self::OPTION_NAME, [] );
 
@@ -526,6 +541,11 @@ class Settings {
 			'excluded_product_types' => array_values( array_intersect( $types, $known_types ) ),
 			'excluded_categories'    => array_values( array_filter( $categories ) ),
 		];
+		$values['feed_enabled']         = ! empty( $_POST['feed_enabled'] ) ? 'yes' : 'no';
+		$values['feed_format']          = 'xml' === sanitize_key( wp_unslash( $_POST['feed_format'] ?? '' ) ) ? 'xml' : 'tsv';
+		$values['feed_variant_options'] = ! empty( $_POST['feed_variant_options'] ) ? 'yes' : 'no';
+		$values['feed_price']           = ! empty( $_POST['feed_price'] ) ? 'yes' : 'no';
+		$values['feed_interval_hours']  = max( 1, min( 168, absint( $_POST['feed_interval_hours'] ?? 24 ) ) );
 		// phpcs:enable WordPress.Security.NonceVerification.Missing
 		if ( 'custom_meta' === $values['product_id_mapping'] && '' === $values['custom_meta_field'] ) {
 			add_settings_error( 'cucp_messages', 'cucp_no_meta', __( 'Custom meta mode needs a meta key; the ID format is used until one is set.', 'coalition-google-ucp' ), 'warning' );
@@ -624,12 +644,97 @@ class Settings {
 				</tr>
 			</table>
 
+			<?php $this->render_feed_section(); ?>
+
 			<?php do_action( 'cucp_render_products_tab', $settings ); ?>
 
 			<?php submit_button( __( 'Save', 'coalition-google-ucp' ), 'primary', 'cucp_save_settings' ); ?>
 		</form>
 
+		<?php if ( SupplementaryFeed::settings()['enabled'] ) : ?>
+			<form method="post" action="" style="display: inline-block; margin-right: 8px;">
+				<?php wp_nonce_field( 'cucp_feed_action', 'cucp_feed_nonce' ); ?>
+				<button type="submit" class="button" name="cucp_feed_action" value="build"><?php esc_html_e( 'Generate feed now', 'coalition-google-ucp' ); ?></button>
+			</form>
+			<form method="post" action="" style="display: inline-block;">
+				<?php wp_nonce_field( 'cucp_feed_action', 'cucp_feed_nonce' ); ?>
+				<button type="submit" class="button" name="cucp_feed_action" value="rotate" onclick="return confirm('<?php echo esc_js( __( 'Create a new secret feed URL? The current URL stops working.', 'coalition-google-ucp' ) ); ?>');"><?php esc_html_e( 'New feed URL', 'coalition-google-ucp' ); ?></button>
+			</form>
+		<?php endif; ?>
+
 		<?php $this->render_id_preview(); ?>
+		<?php
+	}
+
+	/**
+	 * Start a feed build through the plugin's feed instance.
+	 */
+	private function start_feed_build(): void {
+		$feed = Plugin::instance()->feed;
+		if ( $feed ) {
+			$feed->start_build();
+		}
+	}
+
+	/**
+	 * Supplementary feed settings and status (inside the Products & feed form).
+	 */
+	private function render_feed_section(): void {
+		$feed  = SupplementaryFeed::settings();
+		$state = SupplementaryFeed::state();
+		?>
+		<h2><?php esc_html_e( 'Merchant Center supplementary feed', 'coalition-google-ucp' ); ?></h2>
+		<p class="description">
+			<?php esc_html_e( 'Marks each product and variation as eligible or not for Google checkout with native_commerce(checkout_eligibility), keyed by the item ids above. In Merchant Center: turn on the "Advanced data source management" add-on, add a supplemental data source, choose scheduled fetch with the URL below, and link it to your main product data source (same feed label and language).', 'coalition-google-ucp' ); ?>
+			<a href="https://developers.google.com/merchant/ucp/guides/overview/merchant-center" target="_blank" rel="noopener noreferrer"><?php esc_html_e( 'Google: Merchant Center setup', 'coalition-google-ucp' ); ?></a>
+		</p>
+		<table class="form-table" role="presentation">
+			<tr>
+				<th scope="row"><?php esc_html_e( 'Feed', 'coalition-google-ucp' ); ?></th>
+				<td><label><input type="checkbox" name="feed_enabled" value="1" <?php checked( $feed['enabled'] ); ?> /> <?php esc_html_e( 'Generate the supplementary feed', 'coalition-google-ucp' ); ?></label></td>
+			</tr>
+			<tr>
+				<th scope="row"><label for="feed_format"><?php esc_html_e( 'Format', 'coalition-google-ucp' ); ?></label></th>
+				<td>
+					<select name="feed_format" id="feed_format">
+						<option value="tsv" <?php selected( $feed['format'], 'tsv' ); ?>>TSV</option>
+						<option value="xml" <?php selected( $feed['format'], 'xml' ); ?>>XML</option>
+					</select>
+				</td>
+			</tr>
+			<tr>
+				<th scope="row"><?php esc_html_e( 'Columns', 'coalition-google-ucp' ); ?></th>
+				<td>
+					<label><input type="checkbox" name="feed_variant_options" value="1" <?php checked( $feed['variant_options'] ); ?> /> <?php esc_html_e( 'variant_option for variations (recommended by Google with item_group_id from your main feed)', 'coalition-google-ucp' ); ?></label><br />
+					<label><input type="checkbox" name="feed_price" value="1" <?php checked( $feed['price'] ); ?> /> <?php esc_html_e( 'price, sale_price and availability (only if your main feed does not send fresh prices; values here override it)', 'coalition-google-ucp' ); ?></label>
+				</td>
+			</tr>
+			<tr>
+				<th scope="row"><label for="feed_interval_hours"><?php esc_html_e( 'Rebuild every (hours)', 'coalition-google-ucp' ); ?></label></th>
+				<td>
+					<input type="number" min="1" max="168" name="feed_interval_hours" id="feed_interval_hours" value="<?php echo esc_attr( (string) $feed['interval_hours'] ); ?>" class="small-text" />
+					<span class="description"><?php esc_html_e( 'Merchant Center fetches once a day by default; set its fetch time after a rebuild.', 'coalition-google-ucp' ); ?></span>
+				</td>
+			</tr>
+			<?php if ( $feed['enabled'] ) : ?>
+				<tr>
+					<th scope="row"><?php esc_html_e( 'Fetch URL (secret)', 'coalition-google-ucp' ); ?></th>
+					<td>
+						<input type="text" readonly class="large-text code" value="<?php echo esc_attr( SupplementaryFeed::url() ); ?>" onclick="this.select();" />
+						<p class="description">
+							<?php
+							if ( ! empty( $state['built_at'] ) ) {
+								/* translators: 1: date, 2: rows, 3: eligible rows. */
+								echo esc_html( sprintf( __( 'Last built %1$s: %2$d items, %3$d eligible.', 'coalition-google-ucp' ), wp_date( 'Y-m-d H:i', (int) $state['built_at'] ), (int) ( $state['rows'] ?? 0 ), (int) ( $state['eligible'] ?? 0 ) ) );
+							} else {
+								esc_html_e( 'Not built yet.', 'coalition-google-ucp' );
+							}
+							?>
+						</p>
+					</td>
+				</tr>
+			<?php endif; ?>
+		</table>
 		<?php
 	}
 
