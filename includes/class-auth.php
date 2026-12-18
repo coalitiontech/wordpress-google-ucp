@@ -92,7 +92,8 @@ class Auth {
 			);
 		}
 
-		return true;
+		// Version negotiation: the platform profile in UCP-Agent must declare a supported version.
+		return AgentProfile::validate( $request );
 	}
 
 	/**

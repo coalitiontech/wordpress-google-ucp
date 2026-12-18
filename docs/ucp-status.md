@@ -184,7 +184,7 @@ Order is by launch risk: money safety first, then what Google needs to call you 
 **Post-launch (deferred 2026-12-18 by decision):**
 - OAuth 2.0 bearer tokens (client credentials; Google's recommended method). Needs a token endpoint and token table.
 - Failed-auth rate limiting (429 + `Retry-After`).
-- Inbound RFC 9421 signature verification (Content-Digest, `UCP-Agent` parsing, trusted-host allowlist, profile/key fetch and cache, ES256 verify).
+- Inbound RFC 9421 signature verification (Content-Digest, trusted-host allowlist, signing-key fetch from the platform profile, ES256 verify). `UCP-Agent` parsing, profile fetch/cache and version negotiation were done 2026-12-18.
 - ~~`Idempotency-Key` table for POST/PUT~~ Done 2026-12-18 (moved before launch: the conformance suite tests it).
 
 **Phase 2: nice to have:** settings export/import, multisite, health/analytics dashboard, tax-inclusive edge cases.
@@ -199,6 +199,8 @@ Dropped from the earlier plan (out of scope): cart, identity linking, loyalty, c
 4. Are subscription, bookable or personalised products sold? Subscriptions, bookings, grouped and external products are excluded by default (step 8); personalised products need the per-product exclude checkbox or a category exclusion.
 5. 2026-04-08 vs 2026-08-25: not compared (latest page unavailable at audit time). Google's updates page mentions a grocery guide for 2026-08-25 and mandatory `Webhook-Id`/`Webhook-Timestamp` headers on the order webhook since June 2026. Re-check the schema diff before coding.
 6. Spec still moving: Google's updates page shows changes in each month of 2026 (promo codes, risk signals, loyalty, webhook ack/retry rules). Pin the version and re-audit before launch.
+7. **Confirm with Google: Google Pay handler id.** We keep `gpay` (decision 2026-12-18). Google's example profile uses a business-chosen id (a UUID) under `com.google.pay` and echoes it as `handler_id` in `/complete`; the conformance suite's `platforms/google.yaml` expects `google_pay`. Ask Google which value its platform expects before go-live; changing it is one constant (`Discovery::GPAY_HANDLER_ID`) plus `cucp_payment_handler_map`.
+8. **Confirm with Google: UCP-Agent.** Google's docs do not say which `UCP-Agent` profile URL Google sends (its profiles are listed at https://ucp.goog/.well-known/ucp.json). Version negotiation runs when the header is sent; keep "Platform version check" on the default until this is confirmed.
 
 ## 7. Sample supplementary feed rows
 
@@ -244,6 +246,14 @@ Proposed final structure (option names keep the `cucp_` prefix): the AGENTS.md t
 Google MVP steps 1–12 are done on `feat/google-mvp`. Next: step 13 (conformance, SLO run, ucp-schema validation). Before launch: set the item-id format to match the store's Merchant Center feed plugin, and confirm the open spec points in section 6.
 
 ## 10. Change log
+
+### 2026-12-18: version negotiation (branch `feat/google-mvp`)
+
+- Per https://ucp.dev/2026-04-08/specification/overview/ (Negotiation, Request-Time Validation): the `UCP-Agent` header (`profile="..."`, RFC 8941) names the platform profile; it is fetched (no redirects, 5 s timeout, `wp_safe_remote_get` in Production, HTTPS only in Production) and cached for its `max-age` (floor 60 s, cap 1 day). Its `ucp.version` must be ours or in `cucp_supported_versions`, else `422 version_unsupported`. Unfetchable: `424 profile_unreachable`; bad URL: `400 invalid_profile_url`; no valid `ucp.version`: `422 profile_malformed`.
+- Setting "Platform version check" (General): check when the header is sent (default), require the header, or off. Google does not document its `UCP-Agent` value (open question 8), so the header is not required by default.
+- Runs after the API key check (`Auth::validate_rest_request` → `AgentProfile::validate`).
+- Conformance round 5: 11 failures, 0 errors (was 15): the idempotency (3) and version-negotiation (1) tests pass. Left: order webhooks to the platform (9, need staging and Google's sandbox) and raw card / mock handler (2, refused by design).
+- Tests: tests/phpunit/test-agent-profile.php (6).
 
 ### 2026-12-18: Idempotency-Key (branch `feat/google-mvp`, schema 1.1.0)
 

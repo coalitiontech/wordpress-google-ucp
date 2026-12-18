@@ -150,6 +150,17 @@ class Settings {
 					'help'  => __( 'Cache-Control max-age of /.well-known/ucp. Platforms may keep the profile this long, so capability changes and key rotations reach them after at most this time. UCP requires at least 60. Default 3600.', 'coalition-google-ucp' ),
 					'ref'   => 'https://ucp.dev/2026-04-08/specification/overview/',
 				],
+				'agent_profile_check'   => [
+					'label'   => __( 'Platform version check', 'coalition-google-ucp' ),
+					'type'    => 'select',
+					'options' => [
+						'when_sent' => __( 'Check the platform profile when the UCP-Agent header is sent (recommended)', 'coalition-google-ucp' ),
+						'required'  => __( 'Require the UCP-Agent header on every request', 'coalition-google-ucp' ),
+						'off'       => __( 'Off (do not fetch platform profiles)', 'coalition-google-ucp' ),
+					],
+					'help'    => __( 'The platform profile named in UCP-Agent is fetched (cached for its max-age, at least 60 s) and its ucp.version must be one this store supports; otherwise the request gets 422 version_unsupported. HTTPS only in Production. Google does not document the UCP-Agent value it sends, so "Require" may block Google: test in Sandbox first.', 'coalition-google-ucp' ),
+					'ref'     => 'https://ucp.dev/2026-04-08/specification/overview/',
+				],
 			],
 			'cucp_capabilities' => [
 				'cap_fulfillment' => [
