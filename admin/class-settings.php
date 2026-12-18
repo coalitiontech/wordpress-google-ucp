@@ -1015,6 +1015,18 @@ class Settings {
 			</div>
 			<?php
 		endif;
+		$unlinked = array_keys( array_filter( SessionManager::needs_merchant(), static fn( $reason ) => 'paid_without_order' === $reason ) );
+		if ( [] !== $unlinked ) :
+			?>
+			<div class="notice notice-error inline">
+				<p>
+					<strong><?php esc_html_e( 'A buyer was charged and has no order.', 'coalition-google-ucp' ); ?></strong>
+					<?php esc_html_e( 'A payment for these checkouts went through, but their order was deleted and could not be re-created safely. The checkouts stay locked until you act: re-create the order and link the payment, or refund it in Stripe, then release the session on the Tools tab. Checkouts:', 'coalition-google-ucp' ); ?>
+					<code><?php echo esc_html( implode( ', ', $unlinked ) ); ?></code>
+				</p>
+			</div>
+			<?php
+		endif;
 		$untracked = OrderWebhooks::shipped_without_tracking();
 		if ( [] !== $untracked ) :
 			?>

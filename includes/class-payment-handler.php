@@ -1634,20 +1634,18 @@ class PaymentHandler {
 	/**
 	 * Reconcile a session whose PaymentIntents are recorded but whose unpaid order is gone (the
 	 * merchant deleted or trashed it). Each recorded PaymentIntent is fetched by id; "not paid" is
-	 * only decided once Stripe says so. A payment that went through cannot be completed without
-	 * an order: the session is released (outcome release_to_link) so that the buyer's next
-	 * /complete creates the order and links that payment instead of charging again.
+	 * only decided once Stripe says so. A payment that went through gets its order back right
+	 * here (link_without_order), never a second charge.
 	 *
 	 * @param array $session Internal session.
-	 * @return array{outcome: string, reason?: string}
+	 * @return array{outcome: string, order_id?: int, reason?: string}
 	 */
 	private function reconcile_without_order( array $session ): array {
 		$session_id = (string) ( $session['id'] ?? '' );
 		$lookup     = StripePaymentAdapter::lookup_orders_payment( $session_id, self::session_orders( $session_id ) );
 		$reason     = (string) ( $lookup['reason'] ?? '' );
-		if ( 'succeeded' === $lookup['state'] ) {
-			$this->logger->error( 'A Stripe payment for this checkout succeeded but its order was deleted; the session is released so the next attempt links it (no second charge)', [ 'session_id' => $session_id ] );
-			return [ 'outcome' => 'release_to_link' ];
+		if ( 'succeeded' === $lookup['state'] && isset( $lookup['intent'] ) ) {
+			return $this->link_without_order( $session, $lookup['intent'] );
 		}
 		if ( 'unconfirmed' === $lookup['state'] && in_array( $reason, self::MERCHANT_REASONS, true ) ) {
 			return [
@@ -1661,6 +1659,66 @@ class PaymentHandler {
 		}
 		$this->logger->warning( 'Payment outcome still unknown (order deleted); session stays locked', [ 'session_id' => $session_id, 'state' => $lookup['state'] ] );
 		return [ 'outcome' => 'unknown' ];
+	}
+
+	/**
+	 * A payment of this checkout went through but its order is gone (review round 5, finding 1).
+	 * Recovery creates the order from the approved session itself (same calculation as /complete),
+	 * links the payment and marks it paid, which sends the order-created webhook; the session is
+	 * then completed. Nothing waits for the buyer to call /complete again.
+	 *
+	 * If that cannot be done safely (the order would not match the approved checkout, or its total
+	 * is not the amount paid), the session stays locked (so it cannot be cancelled, expire or be
+	 * deleted by retention), is flagged paid_without_order for the merchant (Overview alert, Tools
+	 * tab) and is no longer retried by the sweep.
+	 *
+	 * @param array  $session Internal session (holding the recovery's claim).
+	 * @param object $intent  Succeeded PaymentIntent (charge checked).
+	 * @return array{outcome: string, order_id?: int, reason?: string}
+	 */
+	private function link_without_order( array $session, object $intent ): array {
+		$session_id = (string) ( $session['id'] ?? '' );
+		$currency   = (string) ( $session['currency'] ?? '' );
+		$order      = $this->create_wc_order_from_session( $session, [] );
+		if ( is_wp_error( $order ) ) {
+			return $this->paid_without_order( $session_id, 'order: ' . $order->get_error_code() );
+		}
+		$expected = class_exists( '\WC_Stripe_Helper' ) ? (int) \WC_Stripe_Helper::get_stripe_amount( (float) $order->get_total( 'edit' ), strtolower( $currency ) ) : -1;
+		if ( (int) ( $intent->amount ?? -2 ) !== $expected || strtolower( (string) ( $intent->currency ?? '' ) ) !== strtolower( $currency ) ) {
+			$order->delete( true );
+			return $this->paid_without_order( $session_id, 'amount' );
+		}
+		$order->update_meta_data( '_cucp_payment_adapter', 'stripe' );
+		$order->update_meta_data( '_cucp_payment_attempt', (string) max( 1, (int) ( $session['payment_attempt'] ?? 1 ) ) );
+		$order->update_meta_data( StripePaymentAdapter::INTENT_META, (string) ( $intent->id ?? '' ) );
+		/* translators: %s: PaymentIntent id. */
+		$order->add_order_note( sprintf( __( 'Google UCP: created by payment recovery. Payment %s succeeded but the order of that checkout attempt had been deleted; this order carries that payment (no second charge).', 'coalition-google-ucp' ), (string) ( $intent->id ?? '' ) ) );
+		$order->save();
+
+		if ( ! $this->finalize_paid_order( $order, StripePaymentAdapter::linked_result( $intent, $currency ), 'stripe', $session, [] ) ) {
+			return [ 'outcome' => 'unknown' ]; // Claim lost meanwhile: recorded on the order, alert shown.
+		}
+		$this->logger->warning( 'Paid checkout whose order was deleted: order re-created and linked to the payment', [ 'session_id' => $session_id, 'order_id' => $order->get_id() ] );
+		return [
+			'outcome'  => 'paid',
+			'order_id' => $order->get_id(),
+		];
+	}
+
+	/**
+	 * The buyer paid but no order could be created safely: keep the session locked and alert the
+	 * merchant (needs_merchant, reason paid_without_order).
+	 *
+	 * @param string $session_id Session UUID.
+	 * @param string $why        Logged cause.
+	 * @return array{outcome: string, reason: string}
+	 */
+	private function paid_without_order( string $session_id, string $why ): array {
+		$this->logger->error( 'A Stripe payment for this checkout succeeded but no order could be created safely; session kept locked, merchant alerted', [ 'session_id' => $session_id, 'cause' => $why ] );
+		return [
+			'outcome' => 'needs_merchant',
+			'reason'  => 'paid_without_order',
+		];
 	}
 
 	/**

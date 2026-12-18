@@ -95,6 +95,24 @@ class Diagnostics {
 	}
 
 	/**
+	 * Why a session waits for the merchant, in words.
+	 *
+	 * @param string $reason Reason (SessionManager::needs_merchant()).
+	 * @return string
+	 */
+	public static function reason_label( string $reason ): string {
+		$labels = [
+			'paid_without_order' => __( 'The buyer paid, but the order was deleted and could not be re-created safely (the checkout no longer matches the payment). Re-create the order by hand and link the payment, or refund it in Stripe; then release.', 'coalition-google-ucp' ),
+			'partly_refunded'    => __( 'A payment for this checkout is partly refunded.', 'coalition-google-ucp' ),
+			'disputed'           => __( 'A payment for this checkout is disputed.', 'coalition-google-ucp' ),
+			'amount'             => __( 'A payment for this checkout has another amount or currency than the order.', 'coalition-google-ucp' ),
+			'charge_status'      => __( 'A payment for this checkout has a charge that did not succeed.', 'coalition-google-ucp' ),
+			'other_session'      => __( 'An order of this checkout carries a payment of another checkout.', 'coalition-google-ucp' ),
+		];
+		return '' === $reason ? '' : ( $labels[ $reason ] ?? $reason );
+	}
+
+	/**
 	 * Admin message for a release outcome.
 	 *
 	 * @param string $outcome recover_stuck_session() outcome.
@@ -105,8 +123,7 @@ class Diagnostics {
 			'completed'      => __( 'The payment was confirmed (paid order, or a succeeded payment in Stripe), so the session was marked completed.', 'coalition-google-ucp' ),
 			'released'       => __( 'Session released: Stripe confirmed that no payment was taken. The buyer can complete it again.', 'coalition-google-ucp' ),
 			'unknown'        => __( 'Not released: the payment could not be confirmed with Stripe (unreachable, or a payment is still processing). Try again later; nothing was changed.', 'coalition-google-ucp' ),
-			'released_to_link' => __( 'Session released: a payment for this checkout went through but its order was deleted. The buyer\'s next completion creates the order and uses that payment; no second charge.', 'coalition-google-ucp' ),
-			'needs_merchant' => __( 'Not released: a payment for this checkout is partly refunded or disputed. Settle it in Stripe (refund the rest, or answer the dispute), then use "Payment handled in Stripe, release".', 'coalition-google-ucp' ),
+			'needs_merchant' => __( 'Not released: a payment for this checkout needs you (see "Waiting for you" on the Tools tab). Settle it in Stripe, then release again.', 'coalition-google-ucp' ),
 			'not_stuck'      => __( 'This session is no longer in progress.', 'coalition-google-ucp' ),
 		];
 		return $messages[ $outcome ] ?? $messages['not_stuck'];
@@ -385,18 +402,14 @@ class Diagnostics {
 						<td>
 							<?php
 							$reason = $waiting[ $sess['session_id'] ] ?? '';
-							if ( 'disputed' === $reason ) {
-								esc_html_e( 'A payment for this checkout is disputed.', 'coalition-google-ucp' );
-							} elseif ( '' !== $reason ) {
-								esc_html_e( 'A payment for this checkout is partly refunded.', 'coalition-google-ucp' );
-							}
+							echo esc_html( self::reason_label( $reason ) );
 							?>
 						</td>
 						<td>
 							<form method="post" action="">
 								<?php wp_nonce_field( 'cucp_release_session_action', 'cucp_release_session_nonce' ); ?>
 								<button type="submit" class="button" name="cucp_release_session" value="<?php echo esc_attr( $sess['session_id'] ); ?>" onclick="return confirm('<?php echo esc_js( __( 'Release this session? Only do this if the payment request is no longer running.', 'coalition-google-ucp' ) ); ?>');"><?php esc_html_e( 'Release stuck session', 'coalition-google-ucp' ); ?></button>
-								<?php if ( '' !== $reason ) : ?>
+								<?php if ( in_array( $reason, PaymentHandler::MERCHANT_REASONS, true ) ) : ?>
 									<button type="submit" class="button" name="cucp_accept_payment_issue" value="<?php echo esc_attr( $sess['session_id'] ); ?>" onclick="return confirm('<?php echo esc_js( __( 'Only if you refunded the rest of the payment or settled the dispute in Stripe. The buyer can then pay again for this checkout. Continue?', 'coalition-google-ucp' ) ); ?>');"><?php esc_html_e( 'Payment handled in Stripe, release', 'coalition-google-ucp' ); ?></button>
 								<?php endif; ?>
 							</form>

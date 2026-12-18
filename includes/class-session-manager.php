@@ -128,12 +128,12 @@ class SessionManager {
 		$cutoff  = gmdate( 'Y-m-d H:i:s', time() - self::lock_timeout() );
 		$waiting = self::needs_merchant();
 		foreach ( self::in_progress_sessions() as $row ) {
-			if ( (string) $row['updated_at'] > $cutoff ) {
+			if ( isset( $waiting[ (string) $row['session_id'] ] ) ) {
+				// A payment only the merchant can settle (Tools tab), whatever the session's age.
+				$counts['needs_merchant'] = ( $counts['needs_merchant'] ?? 0 ) + 1;
 				continue;
 			}
-			if ( isset( $waiting[ (string) $row['session_id'] ] ) ) {
-				// A partly refunded or disputed payment: only the merchant can settle it (Tools tab).
-				$counts['needs_merchant'] = ( $counts['needs_merchant'] ?? 0 ) + 1;
+			if ( (string) $row['updated_at'] > $cutoff ) {
 				continue;
 			}
 			$outcome            = $this->recover_stuck_session( (string) $row['session_id'] );
@@ -743,9 +743,8 @@ class SessionManager {
 	 *
 	 * @param string $session_id Session UUID.
 	 * @param bool   $force      Ignore the lock timeout (admin action).
-	 * @return string 'completed', 'released', 'released_to_link' (paid, but its order was deleted:
-	 *                the next /complete links the payment), 'unknown', 'needs_merchant' (a partly
-	 *                refunded or disputed payment: Tools tab), 'too_recent' or 'not_stuck'.
+	 * @return string 'completed', 'released', 'unknown', 'needs_merchant' (a payment only the
+	 *                merchant can settle: Tools tab and Overview), 'too_recent' or 'not_stuck'.
 	 */
 	public function recover_stuck_session( string $session_id, bool $force = false ): string {
 		global $wpdb;
@@ -795,22 +794,6 @@ class SessionManager {
 			return 'needs_merchant';
 		}
 		self::clear_needs_merchant( $session_id );
-
-		if ( 'release_to_link' === ( $result['outcome'] ?? '' ) ) {
-			// Paid, but the order was deleted: back to ready_for_complete with the same attempt, so
-			// the next /complete creates the order and links the recorded payment (no new charge).
-			$released = $wpdb->query(
-				$wpdb->prepare(
-					"UPDATE {$table_name} SET status = %s, updated_at = %s, version = version + 1 WHERE session_id = %s AND status = %s AND updated_at = %s", // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
-					self::STATUS_READY_FOR_COMPLETE,
-					current_time( 'mysql', true ),
-					$session_id,
-					self::STATUS_COMPLETE_IN_PROGRESS,
-					$now
-				)
-			);
-			return 1 === $released ? 'released_to_link' : 'not_stuck';
-		}
 
 		if ( 'paid' === ( $result['outcome'] ?? '' ) && ! empty( $result['order_id'] ) ) {
 			$this->mark_completed( $session_id, (int) $result['order_id'] );
