@@ -162,6 +162,13 @@ class Settings {
 					'help'    => __( 'The platform profile named in UCP-Agent is fetched (cached for its max-age, at least 60 s) and its ucp.version must be one this store supports; otherwise the request gets 422 version_unsupported. HTTPS only in Production. Google does not document the UCP-Agent value it sends, so "Require" may block Google: test in Sandbox first.', 'coalition-google-ucp' ),
 					'ref'     => 'https://ucp.dev/2026-04-08/specification/overview/',
 				],
+				'idempotency_required'  => [
+					'label'    => __( 'Require Idempotency-Key', 'coalition-google-ucp' ),
+					'type'     => 'checkbox',
+					'checkbox' => __( 'Reject create, update, complete and cancel requests without an Idempotency-Key header (400)', 'coalition-google-ucp' ),
+					'help'     => __( 'The UCP spec requires the header on POST and PUT. Requests without it are always logged; while this is off they still run. Turn it on once the logs show Google always sends it.', 'coalition-google-ucp' ),
+					'ref'      => 'https://ucp.dev/2026-04-08/specification/checkout-rest/',
+				],
 			],
 			'cucp_capabilities' => [
 				'cap_fulfillment' => [

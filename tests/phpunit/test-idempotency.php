@@ -139,4 +139,81 @@ class Test_Idempotency extends Cucp_Test_Case {
 		$this->assertSame( 201, $again->get_status() );
 		$this->assertNotSame( $first['id'], $again->get_data()['id'] );
 	}
+
+	/**
+	 * Make the next idempotency INSERT fail as a broken database would.
+	 *
+	 * @return callable The filter (remove it after use).
+	 */
+	private function break_inserts(): callable {
+		global $wpdb;
+		$wpdb->suppress_errors( true );
+		$filter = static function ( string $query ) use ( $wpdb ): string {
+			return str_starts_with( $query, 'INSERT IGNORE INTO ' . $wpdb->prefix . Idempotency::TABLE ) ? 'SELECT * FROM cucp_table_that_does_not_exist' : $query;
+		};
+		add_filter( 'query', $filter );
+		return $filter;
+	}
+
+	public function test_a_storage_failure_is_503_and_nothing_runs(): void {
+		global $wpdb;
+		$before = $this->sessions();
+		$filter = $this->break_inserts();
+		$response = $this->create( 'key-503', $this->body() );
+		remove_filter( 'query', $filter );
+		$wpdb->suppress_errors( false );
+
+		$this->assertSame( 503, $response->get_status() );
+		$this->assertSame( 'idempotency_unavailable', $response->get_data()['code'] );
+		$this->assertSame( $before, $this->sessions(), 'Fail closed: the request did not run.' );
+
+		$this->assertSame( 201, $this->create( 'key-503', $this->body() )->get_status(), 'Once storage works the same key runs.' );
+	}
+
+	public function test_an_unreadable_stored_result_is_503_not_409(): void {
+		global $wpdb;
+		$this->create( 'key-tamper', $this->body() );
+		$wpdb->query( "UPDATE {$wpdb->prefix}cucp_idempotency SET response = 'not-decryptable'" );
+
+		$response = $this->create( 'key-tamper', $this->body() );
+		$this->assertSame( 503, $response->get_status() );
+	}
+
+	public function test_a_409_is_not_stored_so_the_retry_sees_the_final_state(): void {
+		$this->use_adapter( new Cucp_Fake_Real_Adapter() );
+		$session = $this->create_ready_session();
+		$manager = \Coalition\GoogleUCP\Plugin::instance()->session_manager;
+		$route   = '/ucp/v1/checkout-sessions/' . $session['id'] . '/complete';
+		$headers = [ 'idempotency-key' => 'key-complete' ];
+
+		// Another request holds the claim: this one gets 409 "already being completed".
+		$manager->claim_for_completion( $session['id'], 'ready_for_complete' );
+		$this->assertSame( 409, $this->rest( 'POST', $route, $this->complete_body(), self::API_KEY, $headers )->get_status() );
+
+		// The other request ends without paying; the retry with the same key now completes.
+		$manager->release_completion_claim( $session['id'], 'ready_for_complete' );
+		$retry = $this->rest( 'POST', $route, $this->complete_body(), self::API_KEY, $headers );
+		$this->assertSame( 200, $retry->get_status() );
+		$this->assertSame( 'completed', $retry->get_data()['status'] );
+	}
+
+	public function test_a_missing_key_is_logged_and_rejected_only_when_required(): void {
+		$logger = new Cucp_Recording_Logger();
+		$plugin = \Coalition\GoogleUCP\Plugin::instance();
+		$old    = $plugin->logger;
+		$plugin->logger = $logger;
+
+		$before = $this->sessions();
+		$this->assertSame( 201, $this->rest( 'POST', '/ucp/v1/checkout-sessions', $this->body() )->get_status(), 'Default: still runs.' );
+		$this->set_settings( [ 'idempotency_required' => 'yes' ] );
+		$rejected = $this->rest( 'POST', '/ucp/v1/checkout-sessions', $this->body() );
+		$plugin->logger = $old;
+
+		$this->assertSame( 400, $rejected->get_status() );
+		$this->assertSame( 'idempotency_key_required', $rejected->get_data()['code'] );
+		$this->assertSame( $before + 1, $this->sessions(), 'The rejected request did not run.' );
+		$logged = array_filter( $logger->entries, static fn( $e ) => 'Idempotency-Key missing on a state-changing request' === $e[1] );
+		$this->assertCount( 2, $logged );
+		$this->assertSame( 201, $this->create( 'key-ok', $this->body() )->get_status(), 'With a key it runs.' );
+	}
 }

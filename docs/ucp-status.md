@@ -249,6 +249,13 @@ Google MVP steps 1–12 and the local part of step 13 are done on `feat/google-m
 
 ## 10. Change log
 
+### 2026-12-18: review finding 6: idempotency per 2026-04-08 (branch `feat/google-mvp`)
+
+- Storage failure answers `503 idempotency_unavailable` (fail closed) and the request does not run. That covers a failed claim, a claimed key that cannot be read back, and a stored result that cannot be decrypted (these were 409). If the result cannot be stored after the request ran, the key is freed so a retry runs again.
+- Not stored, so a retry runs again: 409 (e.g. "already being completed"; the retry must see the completed checkout), 429, 5xx and `complete_in_progress`.
+- Missing `Idempotency-Key` on POST/PUT is always logged. New General setting "Require Idempotency-Key" (`idempotency_required`, default off) rejects such requests with `400 idempotency_key_required`. It stays off until the logs show that Google always sends the header.
+- Tests: test-idempotency.php (+4: storage failure 503 and not run, unreadable result 503, 409 not stored, missing key logged / rejected when required).
+
 ### 2026-12-18: review finding 5: stuck sessions recover by themselves (branch `feat/google-mvp`)
 
 - Action Scheduler job `cucp_recover_stuck_sessions`, every 5 minutes (`SessionManager::sweep`). It runs the reconciliation of `recover_stuck_session()` on every `complete_in_progress` session older than the lock timeout: paid sessions complete, confirmed unpaid ones are released, unknown ones wait for the next run. A platform following with GET sees the outcome without calling `/complete` again (the spec forbids polling with Complete).

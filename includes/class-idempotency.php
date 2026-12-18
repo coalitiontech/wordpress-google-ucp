@@ -5,9 +5,12 @@
  * With a key, the server stores the result and:
  *  - returns the stored result for a repeat with the same key and the same body,
  *  - answers 409 Conflict, without running the request, for the same key with a different body.
- * Keys are kept RETENTION_HOURS (the spec asks for at least 24 h). Requests without the header
- * run normally (the binding says SHOULD support). Results of server errors (5xx) are not stored,
- * so a retry runs again. Stored responses contain buyer data, so they are encrypted at rest.
+ * Keys are kept RETENTION_HOURS (the spec asks for at least 24 h). If the key cannot be claimed
+ * or read back (storage failure) the request is not run: 503 (fail closed). Transient results are
+ * not stored, so a retry runs again: 409, 429, 5xx, and a checkout still complete_in_progress.
+ * Stored responses contain buyer data, so they are encrypted at rest.
+ * Requests without the header are logged; they run normally unless the "Require Idempotency-Key"
+ * setting is on (then 400). Google's docs do not say whether Google always sends the header.
  * https://ucp.dev/2026-04-08/specification/checkout-rest/ (Specific Header Requirements)
  *
  * @package Coalition\GoogleUCP
@@ -66,7 +69,15 @@ final class Idempotency {
 		global $wpdb;
 
 		$key = trim( (string) $request->get_header( 'idempotency_key' ) );
-		if ( '' === $key || ! in_array( $request->get_method(), [ 'POST', 'PUT' ], true ) ) {
+		if ( ! in_array( $request->get_method(), [ 'POST', 'PUT' ], true ) ) {
+			return $handler( $request );
+		}
+		if ( '' === $key ) {
+			$required = Options::enabled( 'idempotency_required' );
+			self::log( 'warning', 'Idempotency-Key missing on a state-changing request', [ 'route' => $request->get_route(), 'rejected' => $required ] );
+			if ( $required ) {
+				return new \WP_Error( 'idempotency_key_required', __( 'The Idempotency-Key header is required for this request.', 'coalition-google-ucp' ), [ 'status' => 400 ] );
+			}
 			return $handler( $request );
 		}
 		if ( strlen( $key ) > self::MAX_KEY_LENGTH ) {
@@ -85,8 +96,13 @@ final class Idempotency {
 		$wpdb->query( $wpdb->prepare( "DELETE FROM {$table} WHERE lookup = %s AND created_at < %s", $lookup, $cutoff ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
 		$wpdb->query( $wpdb->prepare( "DELETE FROM {$table} WHERE lookup = %s AND status_code = 0 AND created_at < %s", $lookup, self::abandoned_cutoff() ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
 
-		// Claim the key atomically (unique index); a duplicate insert means the key was seen.
+		// Claim the key atomically (unique index); a duplicate insert means the key was seen. A
+		// failed query means the key cannot be checked: fail closed, do not run the request.
 		$claimed = $wpdb->query( $wpdb->prepare( "INSERT IGNORE INTO {$table} (lookup, request_hash, status_code, created_at) VALUES (%s, %s, 0, %s)", $lookup, $hash, $now ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		if ( false === $claimed ) {
+			self::log( 'error', 'Idempotency storage unavailable; request refused (503)', [ 'route' => $request->get_route() ] );
+			return self::unavailable();
+		}
 		if ( 1 !== (int) $claimed ) {
 			return self::replay( $lookup, $hash );
 		}
@@ -103,7 +119,7 @@ final class Idempotency {
 			$wpdb->delete( $table, [ 'lookup' => $lookup ] ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery
 			return $result;
 		}
-		$wpdb->update( // phpcs:ignore WordPress.DB.DirectDatabaseQuery
+		$stored = $wpdb->update( // phpcs:ignore WordPress.DB.DirectDatabaseQuery
 			$table,
 			[
 				'status_code' => $response->get_status(),
@@ -111,13 +127,19 @@ final class Idempotency {
 			],
 			[ 'lookup' => $lookup ]
 		);
+		if ( false === $stored ) {
+			// The request ran but its result could not be kept: free the key so a retry runs
+			// again (every handler is safe to re-run: /complete is guarded by its claim).
+			$wpdb->delete( $table, [ 'lookup' => $lookup ] ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery
+			self::log( 'error', 'Idempotency result could not be stored', [ 'route' => $request->get_route() ] );
+		}
 		return $result;
 	}
 
 	/**
-	 * Whether a result is final and may be replayed. Not stored (a retry runs again): server
-	 * errors, and a checkout still complete_in_progress (its payment outcome is being reconciled;
-	 * a retry must see the final state).
+	 * Whether a result is final and may be replayed. Not stored (a retry runs again): 409
+	 * (e.g. "already being completed": the retry must see the completed checkout), 429, server
+	 * errors, and a checkout still complete_in_progress (its payment outcome is being reconciled).
 	 *
 	 * @param \WP_REST_Response $response Response.
 	 * @return bool
@@ -127,7 +149,31 @@ final class Idempotency {
 		if ( is_array( $data ) && SessionManager::STATUS_COMPLETE_IN_PROGRESS === ( $data['status'] ?? '' ) ) {
 			return false;
 		}
-		return $response->get_status() < 500;
+		$status = $response->get_status();
+		return $status < 500 && ! in_array( $status, [ 409, 429 ], true );
+	}
+
+	/**
+	 * 503 for a storage failure (the spec's fail-closed answer).
+	 *
+	 * @return \WP_Error
+	 */
+	private static function unavailable(): \WP_Error {
+		return new \WP_Error( 'idempotency_unavailable', __( 'The request cannot be processed safely right now. Retry with the same Idempotency-Key.', 'coalition-google-ucp' ), [ 'status' => 503 ] );
+	}
+
+	/**
+	 * Log through the plugin logger (masked), if loaded.
+	 *
+	 * @param string $level   Level.
+	 * @param string $message Message.
+	 * @param array  $context Context.
+	 */
+	private static function log( string $level, string $message, array $context ): void {
+		$logger = Plugin::instance()->logger;
+		if ( $logger ) {
+			$logger->log( $level, $message, $context );
+		}
 	}
 
 	/**
@@ -142,7 +188,11 @@ final class Idempotency {
 		$table = $wpdb->prefix . self::TABLE;
 		$row   = $wpdb->get_row( $wpdb->prepare( "SELECT request_hash, status_code, response FROM {$table} WHERE lookup = %s", $lookup ), ARRAY_A ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
 
-		if ( ! is_array( $row ) || ! hash_equals( (string) $row['request_hash'], $hash ) ) {
+		if ( ! is_array( $row ) ) {
+			// Seen by the insert but not readable now (query failure or a concurrent delete).
+			return self::unavailable();
+		}
+		if ( ! hash_equals( (string) $row['request_hash'], $hash ) ) {
 			return new \WP_Error( 'idempotency_conflict', __( 'This Idempotency-Key was already used with a different request.', 'coalition-google-ucp' ), [ 'status' => 409 ] );
 		}
 		if ( 0 === (int) $row['status_code'] ) {
@@ -151,7 +201,8 @@ final class Idempotency {
 		$json = Secrets::decrypt( (string) $row['response'] );
 		$data = null !== $json ? json_decode( $json, true ) : null;
 		if ( null === $data ) {
-			return new \WP_Error( 'idempotency_conflict', __( 'The stored result for this Idempotency-Key cannot be read.', 'coalition-google-ucp' ), [ 'status' => 409 ] );
+			// Stored result cannot be decrypted (e.g. the encryption key changed): storage failure.
+			return self::unavailable();
 		}
 		return new \WP_REST_Response( $data, (int) $row['status_code'] );
 	}
