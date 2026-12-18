@@ -94,7 +94,7 @@ final class OrderEntity {
 			'ucp'           => [
 				'version'      => Discovery::UCP_VERSION,
 				'capabilities' => [
-					'dev.ucp.shopping.order' => [ [ 'version' => Discovery::UCP_VERSION ] ],
+					'dev.ucp.shopping.order' => [ Discovery::capability_entry( 'order' ) ],
 				],
 			],
 			'id'            => (string) $order->get_id(),

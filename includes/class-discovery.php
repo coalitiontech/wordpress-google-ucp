@@ -102,20 +102,8 @@ class Discovery {
 	 */
 	public function get_profile_data(): array {
 		$version = self::UCP_VERSION;
-		$spec    = 'https://ucp.dev/' . $version . '/specification/';
-		$schema  = 'https://ucp.dev/' . $version . '/schemas/shopping/';
 
-		$capability = static function ( string $name, ?string $extends = null ) use ( $version, $spec, $schema ): array {
-			$entry = [
-				'version' => $version,
-				'spec'    => $spec . $name,
-				'schema'  => $schema . $name . '.json',
-			];
-			if ( null !== $extends ) {
-				$entry['extends'] = $extends;
-			}
-			return [ $entry ];
-		};
+		$capability = static fn( string $name, ?string $extends = null ): array => [ self::capability_entry( $name, $extends ) ];
 
 		$profile = [
 			'ucp'          => [
@@ -150,6 +138,26 @@ class Discovery {
 		 * @param array $profile Profile.
 		 */
 		return apply_filters( 'cucp_discovery_profile', $profile );
+	}
+
+	/**
+	 * One capability entry (version, spec, schema, extends), as in the profile. Responses carry the
+	 * same entries so they are self-describing (ucp-schema composes the schemas from them).
+	 *
+	 * @param string      $name    Short name: checkout, fulfillment, discount, order.
+	 * @param string|null $extends Parent capability for extensions.
+	 * @return array
+	 */
+	public static function capability_entry( string $name, ?string $extends = null ): array {
+		$entry = [
+			'version' => self::UCP_VERSION,
+			'spec'    => 'https://ucp.dev/' . self::UCP_VERSION . '/specification/' . $name,
+			'schema'  => 'https://ucp.dev/' . self::UCP_VERSION . '/schemas/shopping/' . $name . '.json',
+		];
+		if ( null !== $extends ) {
+			$entry['extends'] = $extends;
+		}
+		return $entry;
 	}
 
 	/**

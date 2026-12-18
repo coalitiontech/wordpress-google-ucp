@@ -245,6 +245,13 @@ Google MVP steps 1–12 are done on `feat/google-mvp`. Next: step 13 (conformanc
 
 ## 10. Change log
 
+### 2026-12-18: ucp-schema validation (branch `feat/google-mvp`)
+
+- Tool: ucp-schema 2.2.0, the official Windows release binary (SHA-256 checked against the release's `SHA256SUMS`; building from source with the Rust GNU toolchain failed for lack of MinGW binutils). https://github.com/Universal-Commerce-Protocol/ucp-schema
+- Valid (self-describing, `--response`): create, update, read, complete, cancel checkout responses and the `GET /orders/{id}` response; the profile's `ucp` object against `ucp.json#/$defs/business_schema`; the business-error envelope against `ucp.json#/$defs/error` and its message against `types/message_error.json`.
+- Fixed: the `ucp.capabilities` entries of checkout and order responses carried only `version`. Valid per `capability.json#/$defs/response_schema`, but not self-describing, so the tool could not compose the fulfillment/discount schemas. They now carry the same `version`/`spec`/`schema`/`extends` as the profile (`Discovery::capability_entry()`).
+- `--strict true` (unknown fields rejected): order, create, update and complete pass once the Google Pay handler `config` is removed; with it, strict mode rejects every `config` field because the handler's config schema is Google's (pay.google.com) and is not composed by the tool. Not a defect of the response.
+
 ### 2026-12-18: Google MVP step 13 (local part), UCP conformance suite (branch `feat/google-mvp`)
 
 - Suite: https://github.com/Universal-Commerce-Protocol/conformance (head of 2026-12-18, `ucp-sdk` 0.4.6), run against a throwaway local copy (own database `ucp_conformance`, PHP built-in server on localhost:8182, flower-shop fixtures as WooCommerce products/coupons/zones, simulated payments). The `ucp` site database was not used.

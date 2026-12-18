@@ -24,18 +24,12 @@ final class Checkout {
 	 */
 	public static function envelope( string $status = 'success' ): array {
 		$version = Discovery::UCP_VERSION;
-		$extension    = [
-			[
-				'version' => $version,
-				'extends' => 'dev.ucp.shopping.checkout',
-			],
-		];
-		$capabilities = [ 'dev.ucp.shopping.checkout' => [ [ 'version' => $version ] ] ];
+		$capabilities = [ 'dev.ucp.shopping.checkout' => [ Discovery::capability_entry( 'checkout' ) ] ];
 		if ( Options::enabled( 'cap_fulfillment' ) ) {
-			$capabilities['dev.ucp.shopping.fulfillment'] = $extension;
+			$capabilities['dev.ucp.shopping.fulfillment'] = [ Discovery::capability_entry( 'fulfillment', 'dev.ucp.shopping.checkout' ) ];
 		}
 		if ( Options::enabled( 'cap_discount' ) ) {
-			$capabilities['dev.ucp.shopping.discount'] = $extension;
+			$capabilities['dev.ucp.shopping.discount'] = [ Discovery::capability_entry( 'discount', 'dev.ucp.shopping.checkout' ) ];
 		}
 		return [
 			'version'          => $version,
