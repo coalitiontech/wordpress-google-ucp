@@ -177,7 +177,7 @@ final class CartCalculator {
 		// with tax: the subtotal (and every other part) includes tax and there is no tax line.
 		// Line prices and shipping options include tax too, so the checkout adds up the way the
 		// buyer sees it and matches the order entity (OrderEntity::totals).
-		// https://developers.google.com/merchant/ucp/implementation/2026-04-08/native-checkout-api
+		// Source: https://developers.google.com/merchant/ucp/implementation/2026-04-08/native-checkout-api (Tax-inclusive pricing).
 		$inclusive = wc_tax_enabled() && wc_prices_include_tax();
 
 		// Shipping: real rates for the destination; the chosen rate drives the totals.

@@ -541,7 +541,7 @@ class StripePaymentAdapter implements PaymentAdapterInterface {
 		if ( ! empty( $charge->disputed ) ) {
 			return self::held( $intent, 'disputed' );
 		}
-		// Charge.refunded is true only for a full refund: https://docs.stripe.com/api/charges/object
+		// Charge.refunded is true only for a full refund (https://docs.stripe.com/api/charges/object).
 		if ( ! empty( $charge->refunded ) || ( $charged > 0 && $refunded >= $charged ) ) {
 			return [
 				'state'     => 'none',
@@ -777,7 +777,7 @@ class StripePaymentAdapter implements PaymentAdapterInterface {
 		// (requires_payment_method), not the PaymentIntent's current state: its status says nothing
 		// about an earlier payment. That is learned from the confirm call below, and from a fetch
 		// by id when Stripe refuses the confirm (review round 4, A).
-		// https://docs.stripe.com/api/idempotent_requests
+		// Source: https://docs.stripe.com/api/idempotent_requests (saved responses).
 
 		// 3. Save its id on the order before any money can move: an unknown outcome is then
 		// reconciled by fetching this PaymentIntent, never by searching.

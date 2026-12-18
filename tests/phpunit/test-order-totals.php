@@ -324,6 +324,7 @@ class Test_Order_Totals extends Cucp_Test_Case {
 		$this->assertSame( 1200, $by_type['subtotal'], 'Subtotal before tax.' );
 		$this->assertSame( (int) round( (float) $order->get_total_tax() * 100 ), $by_type['tax'] );
 		$this->assertArrayNotHasKey( 'display_text', $totals[0] );
+		$this->assertArrayNotHasKey( 'display_text', $totals[1], 'Only tax-inclusive stores label the fulfillment line.' );
 		$this->assert_parts_add_up( $totals );
 	}
 
@@ -339,6 +340,7 @@ class Test_Order_Totals extends Cucp_Test_Case {
 		// Flat-rate costs are entered without tax even in tax-inclusive stores: 4.99 + 7.25 %.
 		$this->assertSame( (int) round( ( (float) $order->get_shipping_total() + (float) $order->get_shipping_tax() ) * 100 ), array_column( $totals, 'amount', 'type' )['fulfillment'], 'Shipping with its tax.' );
 		$this->assertSame( 535, array_column( $totals, 'amount', 'type' )['fulfillment'] );
+		$this->assertSame( 'Shipping', array_column( $totals, 'display_text', 'type' )['fulfillment'] ?? '', 'Google: display_text on fulfillment.' );
 		$this->assertSame( (int) round( (float) $order->get_total() * 100 ), end( $totals )['amount'] );
 		$this->assert_parts_add_up( $totals );
 

@@ -370,10 +370,15 @@ final class OrderEntity {
 			];
 		}
 		if ( ! empty( $order->get_items( 'shipping' ) ) ) {
-			$parts[] = [
+			$fulfillment = [
 				'type'   => 'fulfillment',
 				'amount' => $minor( $shipping ),
 			];
+			if ( $inclusive ) {
+				// Tax-inclusive: Google asks for a display_text on the fulfillment line too (review round 4, D).
+				$fulfillment['display_text'] = __( 'Shipping', 'coalition-google-ucp' );
+			}
+			$parts[] = $fulfillment;
 		}
 		foreach ( $order->get_fees() as $fee ) {
 			$parts[] = [
