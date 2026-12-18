@@ -140,6 +140,25 @@ abstract class Cucp_Test_Case extends WP_UnitTestCase {
 	}
 
 	/**
+	 * A Stripe PaymentIntent of a session, as Stripe returns it (metadata, amount, currency).
+	 *
+	 * @param array  $session Internal session.
+	 * @param string $id      PaymentIntent id (pi_x; its charge is ch_x).
+	 * @param string $status  Status.
+	 * @return object
+	 */
+	protected function stripe_intent( array $session, string $id, string $status = 'succeeded' ): object {
+		return (object) [
+			'id'            => $id,
+			'status'        => $status,
+			'latest_charge' => 'ch_' . substr( $id, 3 ),
+			'amount'        => (int) ( $session['amounts']['total'] ?? 0 ),
+			'currency'      => strtolower( (string) ( $session['currency'] ?? 'usd' ) ),
+			'metadata'      => (object) [ 'cucp_session_id' => (string) $session['id'] ],
+		];
+	}
+
+	/**
 	 * Body for POST /complete with one Google Pay instrument (UCP 2026-04-08 shape).
 	 *
 	 * @param string $handler_id Payment handler id on the instrument.

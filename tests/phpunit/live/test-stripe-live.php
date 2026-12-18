@@ -157,8 +157,12 @@ class Test_Stripe_Live extends Cucp_Test_Case {
 	public function test_crash_after_charge_is_recovered_without_a_second_charge(): void {
 		global $wpdb;
 		$session = $this->create_ready_session();
+		// The order the crashed attempt created: same total and currency as the charge (the plugin
+		// links a PaymentIntent only if its amount and currency match the order).
 		$pending = wc_create_order();
 		$pending->update_meta_data( '_cucp_session_id', $session['id'] );
+		$pending->set_currency( 'USD' );
+		$pending->set_total( 25 );
 		$pending->save();
 		$first = ( new StripePaymentAdapter() )->charge( 'tok_visa', 25.0, 'USD', $pending, [ 'session_id' => $session['id'] ] );
 		$this->assertTrue( $first['success'] );

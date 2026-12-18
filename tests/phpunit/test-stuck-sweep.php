@@ -73,7 +73,7 @@ class Test_Stuck_Sweep extends Cucp_Test_Case {
 
 	public function test_the_sweep_completes_a_session_paid_in_stripe_without_a_platform_call(): void {
 		$session = $this->timed_out();
-		WC_Stripe_API::$found = (object) [ 'id' => 'pi_first', 'status' => 'succeeded', 'latest_charge' => 'ch_first' ];
+		WC_Stripe_API::$found = $this->stripe_intent( $session, 'pi_first' );
 		$this->age( $session['id'], SessionManager::lock_timeout() + 5 );
 
 		$counts = Plugin::instance()->session_manager->sweep();

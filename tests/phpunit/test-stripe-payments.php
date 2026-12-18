@@ -191,7 +191,7 @@ class Test_Stripe_Payments extends Cucp_Test_Case {
 		$prior   = wc_create_order();
 		$prior->update_meta_data( '_cucp_session_id', $session['id'] );
 		$prior->save();
-		WC_Stripe_API::$found = (object) [ 'id' => 'pi_prev', 'status' => 'succeeded', 'latest_charge' => 'ch_prev' ];
+		WC_Stripe_API::$found = $this->stripe_intent( $session, 'pi_prev' );
 
 		$data  = $this->complete( $session['id'], $this->gpay_token( 'tok_new' ) );
 		$order = wc_get_order( (int) $data['order']['id'] );

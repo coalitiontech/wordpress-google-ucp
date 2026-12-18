@@ -60,6 +60,9 @@ class WC_Stripe_API {
 	/** Paths retrieved. */
 	public static array $paths = [];
 
+	/** PaymentIntents by id (GET payment_intents/{id}); default: the one in $found or $listed. */
+	public static array $by_id = [];
+
 	public static function reset(): void {
 		self::$calls       = [];
 		self::$next        = null;
@@ -70,12 +73,25 @@ class WC_Stripe_API {
 		self::$listed                = [];
 		self::$list_fail             = false;
 		self::$paths                 = [];
+		self::$by_id                 = [];
 		WC_Stripe_Helper::$connected = false;
 		WC_Stripe_Mode::$test        = true;
 	}
 
 	public static function retrieve( $api ) {
 		self::$paths[] = (string) $api;
+		if ( preg_match( '#^payment_intents/([^/?]+)$#', (string) $api, $m ) && 'search' !== $m[1] ) {
+			// Retrieve by id (strongly consistent).
+			if ( array_key_exists( $m[1], self::$by_id ) ) {
+				return self::$by_id[ $m[1] ];
+			}
+			foreach ( array_merge( self::$found ? [ self::$found ] : [], self::$listed ) as $intent ) {
+				if ( is_object( $intent ) && ( $intent->id ?? '' ) === $m[1] ) {
+					return $intent;
+				}
+			}
+			return (object) [ 'error' => (object) [ 'type' => 'invalid_request_error', 'code' => 'resource_missing' ] ];
+		}
 		if ( ! str_starts_with( (string) $api, 'payment_intents/search' ) ) {
 			// List API (strongly consistent).
 			if ( self::$search_fail || self::$list_fail ) {

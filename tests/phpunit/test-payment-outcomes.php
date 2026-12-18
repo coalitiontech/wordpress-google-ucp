@@ -129,12 +129,99 @@ class Test_Payment_Outcomes extends Cucp_Test_Case {
 		$this->assertSame( 1, (int) ( $stored['payment_attempt'] ?? 1 ), 'No new key: the attempt is not advanced.' );
 	}
 
+	public function test_a_search_hit_is_linked_only_after_a_by_id_fetch_confirms_it(): void {
+		$manager = Plugin::instance()->session_manager;
+
+		// Confirmed by id: linked, no new charge.
+		[ $session ]          = $this->timed_out_session();
+		WC_Stripe_API::$found = $this->stripe_intent( $session, 'pi_first' );
+		$this->expire_lock( $session['id'] );
+		$this->assertSame( 'completed', $manager->recover_stuck_session( $session['id'] ) );
+		$this->assertContains( 'payment_intents/pi_first', WC_Stripe_API::$paths, 'Re-fetched by id before linking.' );
+
+		// Search shows succeeded, the by-id fetch has another amount: never linked, never charged again.
+		[ $session ]                        = $this->timed_out_session();
+		$calls                              = count( WC_Stripe_API::$calls );
+		WC_Stripe_API::$found               = $this->stripe_intent( $session, 'pi_amount' );
+		$other                              = $this->stripe_intent( $session, 'pi_amount' );
+		$other->amount                     += 100;
+		WC_Stripe_API::$by_id['pi_amount']  = $other;
+		$this->expire_lock( $session['id'] );
+		$this->assertSame( 'unknown', $manager->recover_stuck_session( $session['id'] ) );
+		$this->assertSame( 'complete_in_progress', $this->status( $session['id'] ), 'The claim is kept.' );
+		$this->assertFalse( $this->unpaid( $session['id'] )[0]->is_paid() );
+		$this->assertCount( $calls, WC_Stripe_API::$calls );
+
+		// The by-id fetch fails: unknown.
+		[ $session ]                      = $this->timed_out_session();
+		WC_Stripe_API::$found             = $this->stripe_intent( $session, 'pi_gone' );
+		WC_Stripe_API::$by_id['pi_gone']  = new WP_Error( 'stripe_outage', 'Retrieve unavailable' );
+		$this->expire_lock( $session['id'] );
+		$this->assertSame( 'unknown', $manager->recover_stuck_session( $session['id'] ) );
+		$this->assertSame( 'complete_in_progress', $this->status( $session['id'] ) );
+
+		// The by-id fetch shows another session's metadata: not ours, ignored; the List API decides.
+		[ $session ]                     = $this->timed_out_session();
+		WC_Stripe_API::$found            = $this->stripe_intent( $session, 'pi_stale' );
+		WC_Stripe_API::$by_id['pi_stale'] = $this->stripe_intent( [ 'id' => 'another-session' ] + $session, 'pi_stale' );
+		$this->expire_lock( $session['id'] );
+		$this->assertSame( 'released', $manager->recover_stuck_session( $session['id'] ), 'Nothing of this session in the List API: not paid.' );
+	}
+
+	public function test_a_payment_of_another_amount_is_never_linked_or_charged_again_at_complete(): void {
+		$session = $this->create_ready_session();
+		$prior   = wc_create_order();
+		$prior->update_meta_data( '_cucp_session_id', $session['id'] );
+		$prior->save();
+		$intent               = $this->stripe_intent( $session, 'pi_prev' );
+		$intent->amount      += 100;
+		WC_Stripe_API::$found = $intent;
+
+		$data = $this->complete( $session['id'] )->get_data();
+
+		$this->assertSame( 'complete_in_progress', $data['status'], 'Unknown: kept for reconciliation.' );
+		$this->assertCount( 0, WC_Stripe_API::$calls, 'No new charge.' );
+		foreach ( $this->unpaid( $session['id'] ) as $order ) {
+			$this->assertFalse( $order->is_paid() );
+		}
+	}
+
+	public function test_an_undated_order_keeps_the_claim_and_never_decides_on_search_alone(): void {
+		// Recovery: unknown, Stripe not even asked.
+		[ $session ] = $this->timed_out_session();
+		$this->expire_lock( $session['id'] );
+		$paths = count( WC_Stripe_API::$paths );
+		add_filter( 'woocommerce_order_get_date_created', '__return_null' );
+		$outcome = Plugin::instance()->session_manager->recover_stuck_session( $session['id'] );
+		remove_filter( 'woocommerce_order_get_date_created', '__return_null' );
+		$this->assertSame( 'unknown', $outcome );
+		$this->assertSame( 'complete_in_progress', $this->status( $session['id'] ), 'The claim is kept.' );
+		$this->assertCount( $paths, WC_Stripe_API::$paths, 'No Search-only lookup.' );
+
+		// /complete with an earlier undated order: nothing created, nothing charged, claim kept.
+		$session = $this->create_ready_session();
+		$prior   = wc_create_order();
+		$prior->update_meta_data( '_cucp_session_id', $session['id'] );
+		$prior->save();
+		$before = $this->count_orders();
+		$calls  = count( WC_Stripe_API::$calls );
+		$paths  = count( WC_Stripe_API::$paths );
+		add_filter( 'woocommerce_order_get_date_created', '__return_null' );
+		$data = $this->complete( $session['id'] )->get_data();
+		remove_filter( 'woocommerce_order_get_date_created', '__return_null' );
+		$this->assertSame( 'complete_in_progress', $data['status'] );
+		$this->assertSame( 'complete_in_progress', $this->status( $session['id'] ) );
+		$this->assertSame( $before, $this->count_orders() );
+		$this->assertCount( $calls, WC_Stripe_API::$calls, 'Not charged.' );
+		$this->assertCount( $paths, WC_Stripe_API::$paths, 'No Search-only lookup.' );
+	}
+
 	public function test_after_the_lock_a_succeeded_intent_completes_without_a_new_charge(): void {
 		[ $session ] = $this->timed_out_session();
 		$order_id    = $this->unpaid( $session['id'] )[0]->get_id();
 		$this->expire_lock( $session['id'] );
 		// The first request did reach Stripe and charged.
-		WC_Stripe_API::$found = (object) [ 'id' => 'pi_first', 'status' => 'succeeded', 'latest_charge' => 'ch_first' ];
+		WC_Stripe_API::$found = $this->stripe_intent( $session, 'pi_first' );
 
 		$data = $this->complete( $session['id'], 'tok_mastercard' )->get_data();
 
@@ -168,7 +255,7 @@ class Test_Payment_Outcomes extends Cucp_Test_Case {
 		// Search does not show the PaymentIntent yet; the List API does.
 		WC_Stripe_API::$listed = [
 			(object) [ 'id' => 'pi_other', 'status' => 'succeeded', 'latest_charge' => 'ch_other', 'metadata' => (object) [ 'cucp_session_id' => 'another-session' ] ],
-			(object) [ 'id' => 'pi_first', 'status' => 'succeeded', 'latest_charge' => 'ch_first', 'metadata' => (object) [ 'cucp_session_id' => $session['id'] ] ],
+			$this->stripe_intent( $session, 'pi_first' ),
 		];
 
 		$data = $this->complete( $session['id'], 'tok_mastercard' )->get_data();
@@ -213,7 +300,7 @@ class Test_Payment_Outcomes extends Cucp_Test_Case {
 
 	public function test_two_recoveries_of_the_same_stuck_session_reconcile_once(): void {
 		[ $session ]          = $this->timed_out_session();
-		WC_Stripe_API::$found = (object) [ 'id' => 'pi_first', 'status' => 'succeeded', 'latest_charge' => 'ch_first' ];
+		WC_Stripe_API::$found = $this->stripe_intent( $session, 'pi_first' );
 		$this->expire_lock( $session['id'] );
 		$manager = Plugin::instance()->session_manager;
 
@@ -312,7 +399,7 @@ class Test_Payment_Outcomes extends Cucp_Test_Case {
 		WC_Stripe_API::$throw = false;
 		$this->assertSame( 'complete_in_progress', $first->get_data()['status'] );
 
-		WC_Stripe_API::$found = (object) [ 'id' => 'pi_first', 'status' => 'succeeded', 'latest_charge' => 'ch_first' ];
+		WC_Stripe_API::$found = $this->stripe_intent( $session, 'pi_first' );
 		$this->expire_lock( $session['id'] );
 		$retry = $this->rest( 'POST', $route, $body, self::API_KEY, [ 'Idempotency-Key' => 'k-unknown' ] );
 		$this->assertSame( 'completed', $retry->get_data()['status'], 'The same key sees the final state.' );

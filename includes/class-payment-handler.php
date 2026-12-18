@@ -136,16 +136,21 @@ class StripePaymentAdapter implements PaymentAdapterInterface {
 	 * What Stripe knows about payments for a session (PaymentIntents with metadata
 	 * cucp_session_id), used before every charge and to reconcile an unknown outcome.
 	 *
-	 * Uses the Stripe Search API. Search results can lag up to about a minute behind; the
-	 * /complete lock timeout (at least 180 s) is longer than the Stripe request timeout (70 s)
-	 * plus that lag, so an interrupted attempt is visible by the time it is reconciled.
-	 * https://docs.stripe.com/search#data-freshness
+	 * Search first (fast, eventually consistent: https://docs.stripe.com/search#data-freshness),
+	 * then the List API (strongly consistent) before anything counts as "not paid". A succeeded
+	 * PaymentIntent is only linked once confirmed: one found by Search is re-fetched by id and
+	 * must still be succeeded with this session's metadata; any one must match the expected
+	 * amount and currency. Otherwise the state is unconfirmed: money moved for this session but
+	 * cannot be linked, so nothing is linked and nothing is charged again (unknown outcome).
 	 *
-	 * @param string $session_id Session UUID.
+	 * @param string   $session_id   Session UUID.
+	 * @param int      $since        Start of the List API window (Unix time); 0 = Search only.
+	 * @param int|null $amount_minor Expected amount in minor units (null = not checked).
+	 * @param string   $currency     Expected currency ('' = not checked).
 	 * @return array{state: string, intent?: object} state: succeeded (intent set), processing,
-	 *               none, or lookup_failed.
+	 *               unconfirmed, none, or lookup_failed.
 	 */
-	public static function lookup_session_payment( string $session_id, int $since = 0 ): array {
+	public static function lookup_session_payment( string $session_id, int $since = 0, ?int $amount_minor = null, string $currency = '' ): array {
 		if ( ! class_exists( '\WC_Stripe_API' ) || ! preg_match( '/^[A-Za-z0-9-]+$/', $session_id ) ) {
 			return [ 'state' => 'lookup_failed' ];
 		}
@@ -154,7 +159,22 @@ class StripePaymentAdapter implements PaymentAdapterInterface {
 		$query  = "metadata['cucp_session_id']:'" . $session_id . "'";
 		$search = self::stripe_get( 'payment_intents/search?limit=20&query=' . rawurlencode( $query ) );
 		$found  = null === $search ? [ 'state' => 'lookup_failed' ] : self::scan_intents( $search['data'], $session_id, false );
-		if ( 'succeeded' === $found['state'] || $since <= 0 ) {
+		if ( 'succeeded' === $found['state'] && isset( $found['intent'] ) ) {
+			// Search can be stale: link only what a by-id fetch (strongly consistent) confirms.
+			$fresh = self::stripe_object( 'payment_intents/' . rawurlencode( (string) ( $found['intent']->id ?? '' ) ) );
+			if ( null === $fresh ) {
+				return [ 'state' => 'unconfirmed' ];
+			}
+			if ( (string) ( $fresh->metadata->cucp_session_id ?? '' ) === $session_id ) {
+				if ( 'succeeded' !== (string) ( $fresh->status ?? '' ) ) {
+					return [ 'state' => 'unconfirmed' ];
+				}
+				return self::checked_link( $fresh, $amount_minor, $currency );
+			}
+			// Not this session's PaymentIntent after all: ignore it and keep looking.
+			$found = [ 'state' => 'none' ];
+		}
+		if ( $since <= 0 ) {
 			return $found;
 		}
 
@@ -171,12 +191,54 @@ class StripePaymentAdapter implements PaymentAdapterInterface {
 			$last   = end( $result['data'] );
 			if ( ! $result['has_more'] || ! is_object( $last ) || empty( $last->id ) ) {
 				$list = self::scan_intents( $listed, $session_id, true );
+				if ( 'succeeded' === $list['state'] && isset( $list['intent'] ) ) {
+					return self::checked_link( $list['intent'], $amount_minor, $currency );
+				}
 				return 'none' === $list['state'] && 'processing' === $found['state'] ? $found : $list;
 			}
 			$after = (string) $last->id;
 		}
 		// Too many PaymentIntents in the window to be sure: unknown, never "not paid".
 		return [ 'state' => 'lookup_failed' ];
+	}
+
+	/**
+	 * A succeeded PaymentIntent of the session, linked only if its amount and currency are the
+	 * expected ones; otherwise unconfirmed (never linked to an order of another amount).
+	 *
+	 * @param object   $intent       Succeeded PaymentIntent.
+	 * @param int|null $amount_minor Expected amount in minor units (null = not checked).
+	 * @param string   $currency     Expected currency ('' = not checked).
+	 * @return array{state: string, intent?: object}
+	 */
+	private static function checked_link( object $intent, ?int $amount_minor, string $currency ): array {
+		$amount_ok   = null === $amount_minor || (int) ( $intent->amount ?? -1 ) === $amount_minor;
+		$currency_ok = '' === $currency || strtolower( (string) ( $intent->currency ?? '' ) ) === strtolower( $currency );
+		if ( ! $amount_ok || ! $currency_ok ) {
+			return [ 'state' => 'unconfirmed' ];
+		}
+		return [
+			'state'  => 'succeeded',
+			'intent' => $intent,
+		];
+	}
+
+	/**
+	 * GET one Stripe object (e.g. a PaymentIntent by id) through the Stripe plugin.
+	 *
+	 * @param string $path API path.
+	 * @return object|null Null when the call failed or returned no object.
+	 */
+	private static function stripe_object( string $path ): ?object {
+		if ( ! class_exists( '\WC_Stripe_API' ) ) {
+			return null;
+		}
+		try {
+			$result = \WC_Stripe_API::retrieve( $path );
+		} catch ( \Exception $e ) {
+			return null;
+		}
+		return is_object( $result ) && empty( $result->error ) && ! empty( $result->id ) ? $result : null;
 	}
 
 	/**
@@ -292,9 +354,15 @@ class StripePaymentAdapter implements PaymentAdapterInterface {
 
 		// Never charge a session twice: if an earlier attempt already took the money (e.g. it
 		// crashed before the order was marked paid), link that PaymentIntent instead.
-		$existing = self::lookup_session_payment( $session_id, (int) ( $extra_params['lookup_since'] ?? 0 ) );
+		$amount_minor = (int) \WC_Stripe_Helper::get_stripe_amount( $amount, strtolower( $currency ) );
+		$existing     = self::lookup_session_payment( $session_id, (int) ( $extra_params['lookup_since'] ?? 0 ), $amount_minor, $currency );
 		if ( 'succeeded' === $existing['state'] && isset( $existing['intent'] ) ) {
 			return self::success( $existing['intent'], $currency, true );
+		}
+		if ( 'unconfirmed' === $existing['state'] ) {
+			// A payment for this session exists but could not be confirmed for this order: neither
+			// link it nor charge again. Unknown: kept for reconciliation and the merchant.
+			return self::failure( 'intent_unconfirmed', __( 'An earlier payment for this checkout could not be confirmed.', 'coalition-google-ucp' ), false, true );
 		}
 		if ( 'processing' === $existing['state'] ) {
 			// An earlier payment is still being processed: its outcome decides, not a new charge.
@@ -306,7 +374,7 @@ class StripePaymentAdapter implements PaymentAdapterInterface {
 		}
 
 		$request = [
-			'amount'                   => \WC_Stripe_Helper::get_stripe_amount( $amount, strtolower( $currency ) ),
+			'amount'                   => $amount_minor,
 			'currency'                 => strtolower( $currency ),
 			'confirm'                  => 'true',
 			'error_on_requires_action' => 'true',
@@ -640,6 +708,14 @@ class PaymentHandler {
 		// never repeated.
 		$prior_orders  = self::unpaid_orders( (string) ( $session['id'] ?? '' ) );
 		$lookup_orders = self::session_orders( (string) ( $session['id'] ?? '' ) );
+		if ( self::has_undated_order( $lookup_orders ) ) {
+			// No List API window can be set, and Search alone never decides "not paid": unknown.
+			$this->logger->error( 'Earlier order of this checkout has no creation date; not charged, session stays locked', [ 'session_id' => $session['id'] ?? '' ] );
+			return [
+				'is_payment_unknown' => true,
+				'order_id'           => 0,
+			];
+		}
 		$attempt      = max( 1, (int) ( $session['payment_attempt'] ?? 1 ) );
 
 		// 1. Create WooCommerce Order in 'pending' state, from the same calculation as the session.
@@ -829,6 +905,22 @@ class PaymentHandler {
 	}
 
 	/**
+	 * Whether any of these orders has no creation date (the List API window cannot be set).
+	 *
+	 * @param \WC_Order[] $orders Orders.
+	 * @return bool
+	 */
+	public static function has_undated_order( array $orders ): bool {
+		foreach ( $orders as $order ) {
+			$created = $order->get_date_created();
+			if ( ! $created || $created->getTimestamp() <= 0 ) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/**
 	 * Unpaid orders created for a session (pending, failed or on hold), newest first.
 	 *
 	 * @param string $session_id Session UUID.
@@ -883,13 +975,25 @@ class PaymentHandler {
 		$adapter_id = '' === $adapter_id ? 'stripe' : $adapter_id; // Orders from before this meta existed.
 		$intent     = null;
 		if ( 'stripe' === $adapter_id ) {
-			$lookup  = StripePaymentAdapter::lookup_session_payment( $session_id, self::lookup_since( self::session_orders( $session_id ) ) );
-			$outcome = [
+			$orders = self::session_orders( $session_id );
+			if ( self::has_undated_order( $orders ) ) {
+				// No List API window can be set, and Search alone never decides "not paid".
+				$this->logger->error( 'Order of this checkout has no creation date; payment outcome stays unknown', [ 'session_id' => $session_id ] );
+				return [ 'outcome' => 'unknown' ];
+			}
+			$currency = (string) ( $session['currency'] ?? $order->get_currency() );
+			$expected = class_exists( '\WC_Stripe_Helper' ) ? (int) \WC_Stripe_Helper::get_stripe_amount( (float) $order->get_total( 'edit' ), strtolower( $currency ) ) : null;
+			$lookup   = StripePaymentAdapter::lookup_session_payment( $session_id, self::lookup_since( $orders ), $expected, $currency );
+			$outcome  = [
 				'succeeded'     => 'paid',
 				'none'          => 'not_paid',
 				'processing'    => 'unknown',
+				'unconfirmed'   => 'unknown',
 				'lookup_failed' => 'unknown',
 			][ $lookup['state'] ] ?? 'unknown';
+			if ( 'unconfirmed' === $lookup['state'] ) {
+				$this->logger->error( 'A Stripe payment for this checkout could not be confirmed (amount, currency or status); not linked', [ 'session_id' => $session_id, 'order_id' => $order->get_id() ] );
+			}
 			$intent  = $lookup['intent'] ?? null;
 		} elseif ( 'simulated' === $adapter_id ) {
 			$outcome = 'not_paid';

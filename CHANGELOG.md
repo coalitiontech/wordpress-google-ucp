@@ -171,6 +171,13 @@ cart, identity linking, loyalty, MCP and A2A are not offered.
     linked by the next attempt instead of charging again.
   - **Stripe `idempotency_error`** is an unknown outcome (reconciled with
     Stripe), not "nothing charged".
+  - **Linking an earlier payment is confirmed.** A succeeded PaymentIntent
+    found by Stripe Search is re-fetched by id and linked only if it is still
+    succeeded with the session's metadata, and any PaymentIntent is linked
+    only if its amount and currency match the order. Otherwise the outcome is
+    unknown: nothing is linked and nothing is charged again. An earlier order
+    without a creation date is also an unknown outcome, so Search alone never
+    decides "not paid".
   - **Upgrades** keep webhook events that were still retrying, and the session
     encryption migration runs in batches and never writes an empty payload.
   - **`cucp_session_cancelled`** fires only after the cancel is stored.
@@ -202,7 +209,7 @@ cart, identity linking, loyalty, MCP and A2A are not offered.
 
 ### Verification
 
-- PHPUnit: 221 tests, 1,454 assertions (real WordPress and WooCommerce,
+- PHPUnit: 224 tests, 1,482 assertions (real WordPress and WooCommerce,
   database `ucp_test`), including a simulated Stripe timeout, the
   update/cancel races, a PUT between the read and the claim, and a claim
   lost before or during the charge. PHPStan: no new findings. PHPCS: 0 errors.
