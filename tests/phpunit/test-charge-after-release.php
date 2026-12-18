@@ -306,6 +306,36 @@ class Test_Charge_After_Release extends Cucp_Test_Case {
 		$this->assertContains( 'other_session', PaymentHandler::MERCHANT_REASONS );
 	}
 
+	public function test_a_forced_release_during_the_confirm_never_flags_the_paid_order(): void {
+		$session = $this->create_ready_session();
+		$id      = $session['id'];
+		$manager = Plugin::instance()->session_manager;
+		$done    = false;
+		// Stripe charges; meanwhile the merchant presses Release on the Tools tab: recovery finds
+		// the payment and marks the order paid. Then this request's confirm answer arrives.
+		WC_Stripe_API::$on_request = static function ( string $api ) use ( $id, $manager, &$done ) {
+			if ( $done || ! str_ends_with( $api, '/confirm' ) ) {
+				return;
+			}
+			$done = true;
+			WC_Stripe_API::charge_intent( 'pi_stub_1' );
+			$manager->recover_stuck_session( $id, true );
+		};
+		$this->complete( $id );
+		WC_Stripe_API::$on_request = null;
+
+		$this->assertSame( 'completed', $this->status( $id ) );
+		$paid = $this->orders_with_stripe_intent( 'pi_stub_1' );
+		$this->assertCount( 1, $paid );
+		$this->assertTrue( $paid[0]->is_paid() );
+		$this->assertSame( '', (string) $paid[0]->get_meta( PaymentHandler::CHARGED_AFTER_RELEASE_META ), 'Not flagged as charged after release.' );
+		$this->assertNotContains( $paid[0]->get_id(), PaymentHandler::charged_after_release_orders(), 'No Overview alert.' );
+		foreach ( wc_get_order_notes( [ 'order_id' => $paid[0]->get_id() ] ) as $note ) {
+			$this->assertStringNotContainsString( 'refund it in Stripe', $note->content, 'No "refund it" note on a correctly paid order.' );
+		}
+		$this->assertCount( 1, WC_Stripe_API::$intents, 'One payment.' );
+	}
+
 	public function test_accepting_never_ignores_a_payment_that_kept_its_money(): void {
 		[ $session ] = $this->charged_after_release();
 		$id          = $session['id'];

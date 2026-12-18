@@ -1988,6 +1988,13 @@ class PaymentHandler {
 	 */
 	private function record_charge_after_release( \WC_Order $order, array $charge_result, array $session, string $status ): void {
 		$intent_id = (string) ( $charge_result['meta']['_stripe_intent_id'] ?? '' );
+		if ( '' !== $intent_id && $order->is_paid() && (string) $order->get_meta( '_stripe_intent_id' ) === $intent_id ) {
+			// Recovery (for example a forced release while this confirm was running) already marked
+			// this order paid with this very payment: nothing to record, and no "refund it" note or
+			// alert on a correctly paid order (review round 5, finding 3).
+			$this->logger->info( 'Payment already linked to this paid order by recovery; nothing to record', [ 'session_id' => $session['id'] ?? '', 'order_id' => $order->get_id() ] );
+			return;
+		}
 		if ( '' !== $intent_id && '' === (string) $order->get_meta( StripePaymentAdapter::INTENT_META ) ) {
 			$order->update_meta_data( StripePaymentAdapter::INTENT_META, $intent_id );
 		}
