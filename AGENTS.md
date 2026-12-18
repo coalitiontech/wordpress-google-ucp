@@ -80,8 +80,14 @@ developers.google.com/merchant/ucp require it.
 - Matches the spec for the target version, with the reference cited
 - Unit/integration tests added and passing; lint and static analysis clean
 - Configurable in the dashboard, where it makes sense
-- Security checklist passed (below)
+- Security checklist passed (below), except inbound RFC 9421 signature verification
+  (see the note there)
 - `docs/ucp-status.md` and `CHANGELOG.md` updated
+
+Inbound RFC 9421 verification is **deferred post-launch** (decision 2026-12-18, see
+`docs/ucp-status.md` section 5): Google lists request signing as optional and the launch
+authentication is the `X-API-Key` header. Until it is built, a change is not blocked by that
+checklist item, but it must not make it harder to add (keep auth in `Auth::validate_rest_request`).
 
 ## Architecture
 
@@ -140,8 +146,9 @@ docs/                           ucp-status.md, architecture notes
 
 ## Security checklist (every change)
 
-- Inbound UCP requests: RFC 9421 signature verified (ES256 baseline),
-  Content-Digest checked, idempotency-key enforced on POST/PUT
+- Inbound UCP requests: authenticated (`X-API-Key`, HTTPS outside localhost),
+  Idempotency-Key handled on POST/PUT. RFC 9421 signature (ES256 baseline) and
+  Content-Digest verification: deferred post-launch (see Definition of done)
 - Admin: `manage_woocommerce` capability check, nonce, sanitized input,
   escaped output
 - Secrets: never logged, encrypted at rest or kept in wp-config constants,
