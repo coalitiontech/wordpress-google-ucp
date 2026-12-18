@@ -575,17 +575,19 @@ class PaymentHandler {
 		foreach ( (array) ( $charge_result['meta'] ?? [] ) as $meta_key => $meta_value ) {
 			$order->update_meta_data( (string) $meta_key, $meta_value );
 		}
-		$order->payment_complete( $charge_result['transaction_id'] );
-		$order->add_order_note( sprintf( __( 'Google UCP payment authorized via %s. Transaction ID: %s', 'coalition-google-ucp' ), $adapter->get_id(), $charge_result['transaction_id'] ) );
+		// All meta is set before payment_complete(): the order-created webhook fires inside it.
 		$order->update_meta_data( '_cucp_session_id', $session['id'] );
 		$order->update_meta_data( '_cucp_payment_handler', $adapter->get_id() );
 		if ( $adapter instanceof SimulatedPaymentAdapter ) {
-			// TEST ONLY: no real charge happened. Make that obvious on the order.
+			// TEST ONLY: no real charge happened. Make that obvious on the order (never sent to Google).
 			$order->update_meta_data( '_cucp_simulated_payment', 'yes' );
 			$order->set_payment_method_title( 'Google Pay (UCP) - SIMULATED, NOT CHARGED' );
 			$order->add_order_note( __( 'SIMULATED PAYMENT: no card was charged (Google UCP sandbox mode).', 'coalition-google-ucp' ) );
 			$this->logger->warning( 'Simulated payment used (sandbox mode)', [ 'session_id' => $session['id'] ?? '' ] );
 		}
+		$order->save();
+		$order->payment_complete( $charge_result['transaction_id'] );
+		$order->add_order_note( sprintf( __( 'Google UCP payment authorized via %s. Transaction ID: %s', 'coalition-google-ucp' ), $adapter->get_id(), $charge_result['transaction_id'] ) );
 		if ( ! empty( $charge_result['reused'] ) ) {
 			$order->add_order_note( __( 'No new charge: an earlier attempt for this checkout session had already been paid in Stripe, and that payment was linked to this order.', 'coalition-google-ucp' ) );
 			$this->logger->warning( 'Earlier succeeded PaymentIntent linked; no new charge', [ 'session_id' => $session['id'] ?? '', 'order_id' => $order->get_id() ] );
@@ -636,7 +638,7 @@ class PaymentHandler {
 					continue;
 				}
 				$line_total = Money::from_minor( (int) $item['unit_price'] * (int) $item['quantity'], $currency );
-				$order->add_product(
+				$order_item_id = $order->add_product(
 					$product,
 					(int) $item['quantity'],
 					[
@@ -644,6 +646,13 @@ class PaymentHandler {
 						'total'    => $line_total,
 					]
 				);
+				// Keep the checkout ids so order webhooks use the same line and item ids.
+				$order_item = $order->get_item( $order_item_id );
+				if ( $order_item instanceof \WC_Order_Item_Product ) {
+					$order_item->update_meta_data( OrderEntity::LINE_ID_META, (string) ( $item['id'] ?? '' ) );
+					$order_item->update_meta_data( OrderEntity::ITEM_ID_META, (string) ( $item['item_id'] ?? '' ) );
+					$order_item->save();
+				}
 			}
 
 			$buyer       = $session['buyer'] ?? [];

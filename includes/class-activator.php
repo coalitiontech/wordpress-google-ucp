@@ -108,6 +108,8 @@ class Activator {
 				'terms_of_service_url'=> '',
 				'debug_logging'       => 'yes',
 				'complete_lock_timeout' => 120,
+				'webhook_url'          => '',
+				'webhook_max_attempts' => 5,
 				'sandbox_mode'        => 'no', // 'yes' = simulated payments (TEST ONLY, blocked in production).
 			];
 			add_option( 'cucp_settings', $defaults );

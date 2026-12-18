@@ -15,3 +15,4 @@ parameters:
 	dynamicConstantNames:
 		- CUCP_ENCRYPTION_KEY
 		- CUCP_API_KEY
+		- CUCP_WEBHOOK_API_KEY

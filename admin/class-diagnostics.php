@@ -45,12 +45,16 @@ class Diagnostics {
 		}
 
 		// Manual Retry Action.
-		if ( isset( $_GET['cucp_retry_event'] ) && check_admin_referer( 'cucp_retry_' . $_GET['cucp_retry_event'] ) ) {
+		// Manual resend (B16: continues the attempt count instead of restarting at 1).
+		if ( isset( $_GET['cucp_retry_event'] ) ) {
 			$event_id = sanitize_text_field( wp_unslash( $_GET['cucp_retry_event'] ) );
-
+			check_admin_referer( 'cucp_retry_' . $event_id );
+			global $wpdb;
+			$attempts = (int) $wpdb->get_var( $wpdb->prepare( "SELECT attempts FROM {$wpdb->prefix}cucp_webhook_logs WHERE event_id = %s ORDER BY id DESC LIMIT 1", $event_id ) ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
 			if ( function_exists( 'as_schedule_single_action' ) ) {
-				as_schedule_single_action( time(), OrderWebhooks::ACTION_HOOK, [ 'event_id' => $event_id, 'attempt' => 1 ] );
-				add_settings_error( 'cucp_messages', 'cucp_retried', sprintf( __( 'Webhook event %s re-queued for immediate dispatch.', 'coalition-google-ucp' ), esc_html( $event_id ) ), 'updated' );
+				as_schedule_single_action( time(), OrderWebhooks::ACTION_HOOK, [ 'event_id' => $event_id, 'attempt' => $attempts + 1 ], 'cucp' );
+				/* translators: %s: event id. */
+				add_settings_error( 'cucp_messages', 'cucp_retried', sprintf( __( 'Webhook event %s queued for sending.', 'coalition-google-ucp' ), esc_html( $event_id ) ), 'updated' );
 			}
 		}
 
@@ -218,6 +222,12 @@ class Diagnostics {
 			'label'   => __( 'Google Pay tokenization', 'coalition-google-ucp' ),
 			'status'  => '' !== $pk ? 'ok' : ( $is_production ? 'fail' : 'warning' ),
 			'message' => '' !== $pk ? __( 'Profile publishes gateway "stripe" with the Stripe publishable key.', 'coalition-google-ucp' ) : __( 'No Stripe publishable key: Google Pay cannot tokenize cards for this store.', 'coalition-google-ucp' ),
+		];
+		$webhook_ready = '' !== OrderWebhooks::endpoint() && '' !== OrderWebhooks::api_key();
+		$checks[]      = [
+			'label'   => __( 'Order webhooks', 'coalition-google-ucp' ),
+			'status'  => $webhook_ready ? 'ok' : ( $is_production ? 'fail' : 'warning' ),
+			'message' => $webhook_ready ? __( 'Endpoint and Google API key configured; events are signed with the ES256 key.', 'coalition-google-ucp' ) : __( 'Set the Merchant Center Partner ID (General) and the Google webhook API key (Security). Until then events are logged but not sent.', 'coalition-google-ucp' ),
 		];
 		$stuck    = count( SessionManager::in_progress_sessions() );
 		$checks[] = [
@@ -400,9 +410,9 @@ class Diagnostics {
 						<th><?php esc_html_e( 'Type', 'coalition-google-ucp' ); ?></th>
 						<th><?php esc_html_e( 'Idempotency Key', 'coalition-google-ucp' ); ?></th>
 						<th><?php esc_html_e( 'Order', 'coalition-google-ucp' ); ?></th>
-						<th><?php esc_html_e( 'HTTP Status', 'coalition-google-ucp' ); ?></th>
+						<th><?php esc_html_e( 'HTTP Status / error', 'coalition-google-ucp' ); ?></th>
 						<th><?php esc_html_e( 'Attempts', 'coalition-google-ucp' ); ?></th>
-						<th><?php esc_html_e( 'Last Updated', 'coalition-google-ucp' ); ?></th>
+						<th><?php esc_html_e( 'Last Updated (UTC)', 'coalition-google-ucp' ); ?></th>
 						<th><?php esc_html_e( 'Actions', 'coalition-google-ucp' ); ?></th>
 					</tr>
 				</thead>
@@ -423,7 +433,10 @@ class Diagnostics {
 								<?php if ( $is_success ) : ?>
 									<span style="color: #46b450; font-weight: bold;"><?php echo esc_html( $log['http_status'] ); ?></span>
 								<?php else : ?>
-									<span style="color: #dc3232; font-weight: bold;"><?php echo esc_html( $log['http_status'] ?: 'FAILED' ); ?></span>
+									<span style="color: #dc3232; font-weight: bold;"><?php echo esc_html( (string) ( $log['http_status'] ?: ( $log['attempts'] ? 'FAILED' : 'QUEUED' ) ) ); ?></span>
+									<?php if ( ! empty( $log['error_message'] ) ) : ?>
+										<br /><small><?php echo esc_html( (string) $log['error_message'] ); ?></small>
+									<?php endif; ?>
 								<?php endif; ?>
 							</td>
 							<td><?php echo esc_html( $log['attempts'] ); ?></td>

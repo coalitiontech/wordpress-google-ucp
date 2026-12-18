@@ -16,3 +16,4 @@ define( 'CUCP_PLUGIN_BASENAME', '' );
 // Optional wp-config.php constants: code checks defined(); listed in dynamicConstantNames.
 define( 'CUCP_ENCRYPTION_KEY', '' );
 define( 'CUCP_API_KEY', '' );
+define( 'CUCP_WEBHOOK_API_KEY', '' );

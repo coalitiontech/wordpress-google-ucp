@@ -109,6 +109,8 @@ class Settings {
 				'debug_logging'       => ! empty( $_POST['debug_logging'] ) ? 'yes' : 'no',
 				'sandbox_mode'        => ! empty( $_POST['sandbox_mode'] ) ? 'yes' : 'no',
 				'complete_lock_timeout' => max( 30, min( 3600, absint( $_POST['complete_lock_timeout'] ?? \Coalition\GoogleUCP\SessionManager::DEFAULT_LOCK_TIMEOUT ) ) ),
+				'webhook_url'           => esc_url_raw( str_replace( '%7Bpartner_id%7D', '{partner_id}', wp_unslash( $_POST['webhook_url'] ?? '' ) ), [ 'https' ] ),
+				'webhook_max_attempts'  => max( 1, min( 10, absint( $_POST['webhook_max_attempts'] ?? \Coalition\GoogleUCP\OrderWebhooks::DEFAULT_MAX_ATTEMPTS ) ) ),
 			];
 
 			// Simulated payments are never allowed in production.
@@ -141,6 +143,19 @@ class Settings {
 			} else {
 				$this->new_api_key = Secrets::rotate_api_key();
 				add_settings_error( 'cucp_messages', 'cucp_key_generated', __( 'New API key generated. Copy it now: it will not be shown again. The previous key stops working immediately.', 'coalition-google-ucp' ), 'updated' );
+			}
+		}
+
+		// Google order-webhook API key (Security tab): stored encrypted, never shown again.
+		if ( isset( $_POST['cucp_save_webhook_key'] ) ) {
+			check_admin_referer( 'cucp_webhook_key_action', 'cucp_webhook_key_nonce' );
+			$webhook_key = sanitize_text_field( wp_unslash( $_POST['cucp_webhook_api_key'] ?? '' ) );
+			if ( '' === $webhook_key ) {
+				Secrets::update( [ 'webhook_api_key' => '', 'webhook_api_key_last4' => '' ] );
+				add_settings_error( 'cucp_messages', 'cucp_webhook_key', __( 'Google webhook API key removed.', 'coalition-google-ucp' ), 'updated' );
+			} else {
+				Secrets::update( [ 'webhook_api_key' => Secrets::encrypt( $webhook_key ), 'webhook_api_key_last4' => substr( $webhook_key, -4 ) ] );
+				add_settings_error( 'cucp_messages', 'cucp_webhook_key', __( 'Google webhook API key saved (encrypted).', 'coalition-google-ucp' ), 'updated' );
 			}
 		}
 
@@ -281,6 +296,23 @@ class Settings {
 				</tr>
 
 				<tr>
+					<th scope="row"><label for="webhook_url"><?php esc_html_e( 'Order webhook URL', 'coalition-google-ucp' ); ?></label></th>
+					<td>
+						<input name="webhook_url" type="url" id="webhook_url" value="<?php echo esc_attr( (string) ( $settings['webhook_url'] ?? '' ) ); ?>" class="large-text" placeholder="<?php echo esc_attr( \Coalition\GoogleUCP\OrderWebhooks::DEFAULT_URL ); ?>" />
+						<p class="description"><?php esc_html_e( 'Leave empty for Google\'s endpoint. {partner_id} is replaced with the Merchant Center Partner ID. The API key Google gives you is set on the Security tab.', 'coalition-google-ucp' ); ?>
+							<a href="https://developers.google.com/merchant/ucp/guides/overview/order-lifecycle" target="_blank" rel="noopener noreferrer"><?php esc_html_e( 'Google: order lifecycle', 'coalition-google-ucp' ); ?></a></p>
+					</td>
+				</tr>
+
+				<tr>
+					<th scope="row"><label for="webhook_max_attempts"><?php esc_html_e( 'Webhook delivery attempts', 'coalition-google-ucp' ); ?></label></th>
+					<td>
+						<input name="webhook_max_attempts" type="number" id="webhook_max_attempts" min="1" max="10" value="<?php echo esc_attr( (string) \Coalition\GoogleUCP\OrderWebhooks::max_attempts() ); ?>" class="small-text" />
+						<span class="description"><?php esc_html_e( 'Timeouts, 429 and 5xx are retried with exponential backoff (30 s, 60 s, 120 s, ...). Other 4xx are not retried. Default 5.', 'coalition-google-ucp' ); ?></span>
+					</td>
+				</tr>
+
+				<tr>
 					<th scope="row"><?php esc_html_e( 'Capabilities', 'coalition-google-ucp' ); ?></th>
 					<td>
 						<fieldset>
@@ -409,6 +441,32 @@ class Settings {
 
 		<hr style="margin: 30px 0;" />
 
+		<h2><?php esc_html_e( 'Google order-webhook API key', 'coalition-google-ucp' ); ?></h2>
+		<?php
+		$webhook_last4    = (string) Secrets::get( 'webhook_api_key_last4', '' );
+		$webhook_constant = defined( 'CUCP_WEBHOOK_API_KEY' ) && '' !== (string) constant( 'CUCP_WEBHOOK_API_KEY' );
+		?>
+		<p class="description"><?php esc_html_e( 'The API key Google gives you at onboarding for posting order webhooks. Sent in the X-Goog-Api-Key header. Stored encrypted; it can be replaced but not shown.', 'coalition-google-ucp' ); ?></p>
+		<?php if ( $webhook_constant ) : ?>
+			<p><?php esc_html_e( 'Defined in wp-config.php (CUCP_WEBHOOK_API_KEY).', 'coalition-google-ucp' ); ?></p>
+		<?php else : ?>
+			<form method="post" action="<?php echo esc_url( admin_url( 'admin.php?page=' . self::MENU_SLUG . '&tab=security' ) ); ?>">
+				<?php wp_nonce_field( 'cucp_webhook_key_action', 'cucp_webhook_key_nonce' ); ?>
+				<p>
+					<?php
+					if ( '' !== $webhook_last4 ) {
+						/* translators: %s: last four characters. */
+						echo esc_html( sprintf( __( 'Set (ends in %s).', 'coalition-google-ucp' ), $webhook_last4 ) );
+					} else {
+						esc_html_e( 'Not set: order webhooks are queued but not sent.', 'coalition-google-ucp' );
+					}
+					?>
+				</p>
+				<input type="password" name="cucp_webhook_api_key" class="regular-text" autocomplete="off" value="" placeholder="<?php esc_attr_e( 'New key (empty = remove)', 'coalition-google-ucp' ); ?>" />
+				<?php submit_button( __( 'Save webhook API key', 'coalition-google-ucp' ), 'secondary', 'cucp_save_webhook_key', false ); ?>
+			</form>
+		<?php endif; ?>
+
 		<h2><?php esc_html_e( 'Signing key (ES256)', 'coalition-google-ucp' ); ?></h2>
 		<?php
 		Auth::ensure_keys();
@@ -456,6 +514,8 @@ class Settings {
 			<input type="hidden" name="privacy_policy_url" value="<?php echo esc_attr( $settings['privacy_policy_url'] ?? '' ); ?>" />
 			<input type="hidden" name="terms_of_service_url" value="<?php echo esc_attr( $settings['terms_of_service_url'] ?? '' ); ?>" />
 			<input type="hidden" name="session_ttl_hours" value="<?php echo esc_attr( (string) ( $settings['session_ttl_hours'] ?? 24 ) ); ?>" />
+			<input type="hidden" name="webhook_url" value="<?php echo esc_attr( (string) ( $settings['webhook_url'] ?? '' ) ); ?>" />
+			<input type="hidden" name="webhook_max_attempts" value="<?php echo esc_attr( (string) \Coalition\GoogleUCP\OrderWebhooks::max_attempts() ); ?>" />
 			<input type="hidden" name="complete_lock_timeout" value="<?php echo esc_attr( (string) \Coalition\GoogleUCP\SessionManager::lock_timeout() ); ?>" />
 			<?php if ( ! empty( $settings['debug_logging'] ) && 'yes' === $settings['debug_logging'] ) : ?>
 				<input type="hidden" name="debug_logging" value="1" />
