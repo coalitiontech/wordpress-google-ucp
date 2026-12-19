@@ -5,6 +5,17 @@ All notable changes to Coalition Google UCP. The format follows
 [Semantic Versioning](https://semver.org/). Requirement-level detail, spec
 references and open questions are in [docs/ucp-status.md](docs/ucp-status.md).
 
+## [Unreleased]
+
+### Changed
+
+- **/complete that cannot complete answers `incomplete`:** a missing billing
+  address, a declined, fraud-rejected or failed payment, or changed totals
+  now return the checkout with `status` `incomplete` (was
+  `ready_for_complete`) and the recoverable message first, as in Google's
+  native checkout example. The stored session stays ready, so the next
+  /complete is accepted without an update; GET shows the stored checkout.
+
 ## [1.1.7] - 2026-12-19
 
 Production readiness. No database change.

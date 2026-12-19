@@ -199,8 +199,9 @@ Order is by launch risk: money safety first, then what Google needs to call you 
 - Offer Tools-tab Release only for sessions older than the lock timeout (optional; finding 3 removed the wrong note).
 - Lookup budget: `cucp_stripe_lookup_seconds` (up to 60 s) plus the 70 s confirm can exceed the 90 s charge budget. Cap the fetch after a refused confirm by the time left.
 
-**Follow-ups from the native-checkout audit (logged 2026-12-19, not in 1.1.6):**
-- `context.address_country` (audit item 12): Google's platform can send the buyer's country in the checkout `context` before an address exists. Use it for the first price and tax estimate (and eligibility) when no shipping address is known yet.
+**Follow-ups from the native-checkout audit (logged 2026-12-19, not in 1.1.6 or 1.1.7):**
+- `context.address_country` (audit item 12): Google's platform can send the buyer's country in the checkout `context` before an address exists. Use it for the first price and tax estimate (and eligibility) when no shipping address is known yet. Google's order of precedence (native checkout guide, 2026-04-08): the fulfillment destination's `address_country` first; then `context.address_country` "to determine initial offer pricing and checkout currency"; then the store's own country, "instead of throwing an error". Update requests don't carry it: read the country from `fulfillment.methods[].destinations[].address_country`. Today the plugin ignores `context` and uses WooCommerce's base country until an address arrives.
+- `context.language` (logged 2026-12-19): Google sends a language tag in `context` (example `"en-US"`, on create and update) and says to use it "to localize product titles, shipping labels, and messages returned in the checkout response". Today the plugin ignores it: answers use the site language. To do: switch locale for the request (`switch_to_locale()` when the language is installed; WPML/Polylang product titles where present), fall back to the site language otherwise.
 - Minor: 401 answers for signature errors (`SignatureVerifier`, when "Required" or a bad signature) should carry a `WWW-Authenticate` header too, like the credential 401s since 1.1.5 (RFC 9110 section 11.6.1). Which scheme fits a signature failure (`Bearer` with `error="invalid_request"`, or a `Signature` challenge) is to be decided.
 
 **Phase 2: nice to have:** settings export/import, multisite, health/analytics dashboard, tax-inclusive edge cases.
@@ -223,6 +224,7 @@ Dropped from the earlier plan (out of scope): cart, identity linking, loyalty, c
 12. **Confirm with Google: do digital orders skip "shipped"?** Google's order-lifecycle guide requires shipped (with tracking number and URL) before delivered and says nothing about digital orders. Today a digital order (no shipping address or shipping line) gets "created", then "delivered" without "shipped" when it is marked completed (class-order-webhooks.php, on_order_completed). Ask whether Google accepts that, or expects something else.
 13. **Confirm with Google: shipping line type, `fulfillment` or `fee`?** The native-checkout-api page (2026-04-08) shows shipping as `{"type": "fulfillment", "display_text": "Shipping"}`, but the order-lifecycle examples show it as `{"type": "fee", "display_text": "Shipping"}`. Checkout and order webhooks both send `fulfillment` today (labelled "Shipping" in tax-inclusive stores). Ask which type Google expects on the order entity.
 14. **Confirm with Google: `ready_for_payment` and `error` statuses.** Google's checkout overview lists the statuses `ready_for_payment` and `error`, which ucp.dev 2026-04-08 does not have (incomplete, requires_escalation, ready_for_complete, complete_in_progress, completed, canceled). Decision 2026-12-19: keep the ucp.dev statuses (a checkout that can be paid is `ready_for_complete`; errors with no checkout use `ucp.status: error`). Ask Google whether its platform expects either value.
+15. **Confirm with Google: status after a failed payment at /complete.** Google's native checkout guide says a /complete that lacks information answers `incomplete` with recoverable messages; for `payment_declined`, `rejected_for_fraud` and `payment_failed` neither that page nor the error-codes page names a status. Since the unreleased fix after 1.1.7 the plugin answers `incomplete` for all of them while the stored session stays `ready_for_complete` (a GET right after says `ready_for_complete`). Ask Google whether that is what its platform expects, or whether GET should say `incomplete` too until the next /complete.
 
 ## 7. Sample supplementary feed rows
 
@@ -275,6 +277,16 @@ Google MVP steps 1–12 and the local part of step 13 are done on `feat/google-m
 Settings, keys, tables and sessions are kept: deactivation only flushes the rewrite rules. **Never delete the plugin to do this**: deleting runs `uninstall.php`, which removes every plugin option, the signing keys and the plugin's tables.
 
 ## 10. Change log
+
+### 2026-12-19: /complete answers `incomplete` when it cannot complete (branch `fix/complete-incomplete-status`, unreleased)
+
+Reference: https://developers.google.com/merchant/ucp/implementation/2026-04-08/native-checkout-api (Complete checkout session: "set `status` to `incomplete` and include one or more messages in the `messages` array with `severity` set to `recoverable`"; its example answers /complete with `"status": "incomplete"`), https://developers.google.com/merchant/ucp/guides/overview/error-codes (HTTP 200 for payment errors; `payment_declined` / `rejected_for_fraud` recoverable on `$.payment.instruments[0]`). No database change.
+
+- Before: a /complete that could not complete returned the checkout with the messages first but `status` `ready_for_complete`. That matched Google's examples for HTTP 200, `ucp.status` success, codes, severities and paths, but not the status.
+- Now: the answer's `status` is `incomplete` when one of the /complete messages is an error: `missing_billing_info`, `payment_declined`, `rejected_for_fraud`, `payment_failed`, `totals_changed` (`RestApi::checkout_with_messages`). Warnings (`checkout_changed`) keep `ready_for_complete`.
+- Only the answer changes: the stored session stays `ready_for_complete`, so the next /complete with another payment method or the billing address is accepted without an update first; GET shows the stored checkout. Google's page states `incomplete` for missing information; for declines and failures it gives no status, and the same rule is applied (a /complete that did not complete). Confirm with Google (section 6, question 15).
+- Logged: `context.language` next to `context.address_country` (section 5 follow-ups).
+- Tests: test-native-checkout.php and test-rest-complete.php updated (answer `incomplete`, stored session and GET `ready_for_complete`, retry completes).
 
 ### 2026-12-19: production readiness (branch `chore/production-readiness`, version 1.1.7)
 
