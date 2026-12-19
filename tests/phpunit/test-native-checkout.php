@@ -10,6 +10,7 @@
  * @package Coalition\GoogleUCP
  */
 
+use Coalition\GoogleUCP\DeferredEmails;
 use Coalition\GoogleUCP\Plugin;
 use Coalition\GoogleUCP\SessionManager;
 
@@ -155,5 +156,36 @@ class Test_Native_Checkout extends Cucp_Test_Case {
 		$this->use_adapter( new Cucp_Fake_Real_Adapter() );
 		$second = $this->rest( 'POST', $this->complete_route( $session['id'] ), $this->complete_body(), self::API_KEY, $headers )->get_data();
 		$this->assertSame( SessionManager::STATUS_COMPLETED, $second['status'] );
+	}
+
+	// ---------------------------------------------------------------------------------------
+	// 5a. WooCommerce emails are queued during /complete, sent after the answer.
+	// ---------------------------------------------------------------------------------------
+
+	public function test_emails_are_deferred_for_complete_requests_only(): void {
+		$this->assertNotFalse( has_filter( 'woocommerce_defer_transactional_emails', [ DeferredEmails::class, 'maybe_defer' ] ) );
+
+		$this->assertTrue( DeferredEmails::is_complete_request( 'POST', '/wp-json/ucp/v1/checkout-sessions/abc-123/complete' ) );
+		$this->assertTrue( DeferredEmails::is_complete_request( 'post', '/shop/wp-json/ucp/v1/checkout-sessions/abc/complete/?x=1' ) );
+		$this->assertTrue( DeferredEmails::is_complete_request( 'POST', '/index.php?rest_route=/ucp/v1/checkout-sessions/abc/complete', '/ucp/v1/checkout-sessions/abc/complete' ) );
+		$this->assertFalse( DeferredEmails::is_complete_request( 'GET', '/wp-json/ucp/v1/checkout-sessions/abc/complete' ) );
+		$this->assertFalse( DeferredEmails::is_complete_request( 'POST', '/wp-json/ucp/v1/checkout-sessions' ) );
+		$this->assertFalse( DeferredEmails::is_complete_request( 'POST', '/wp-json/ucp/v1/checkout-sessions/abc/cancel' ) );
+		$this->assertFalse( DeferredEmails::is_complete_request( 'POST', '/checkout/complete' ), 'Only the UCP route.' );
+
+		$saved                     = [ $_SERVER['REQUEST_METHOD'] ?? null, $_SERVER['REQUEST_URI'] ?? null ];
+		$_SERVER['REQUEST_METHOD'] = 'POST';
+		$_SERVER['REQUEST_URI']    = '/wp-json/ucp/v1/checkout-sessions/abc/complete';
+		$this->assertTrue( apply_filters( 'woocommerce_defer_transactional_emails', false ) );
+		$_SERVER['REQUEST_URI'] = '/wp-json/ucp/v1/checkout-sessions/abc';
+		$this->assertFalse( apply_filters( 'woocommerce_defer_transactional_emails', false ), 'Other requests keep the store setting.' );
+		$this->assertTrue( DeferredEmails::maybe_defer( true ), 'A store that already defers keeps deferring.' );
+		foreach ( [ 'REQUEST_METHOD', 'REQUEST_URI' ] as $i => $key ) {
+			if ( null === $saved[ $i ] ) {
+				unset( $_SERVER[ $key ] );
+			} else {
+				$_SERVER[ $key ] = $saved[ $i ];
+			}
+		}
 	}
 }

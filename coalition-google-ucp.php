@@ -161,6 +161,8 @@ final class Plugin {
 		$this->feed            = new SupplementaryFeed( $this->logger );
 		$this->retention       = new Retention( $this->logger );
 		$this->privacy         = new Privacy();
+		// WooCommerce emails during /complete are queued and sent after the answer (read on init).
+		DeferredEmails::register();
 
 		if ( is_admin() ) {
 			$this->settings    = new Admin\Settings();
