@@ -3,7 +3,7 @@
  * Plugin Name: Coalition Google UCP
  * Plugin URI: https://coalitiontechnologies.com
  * Description: Production-ready implementation of the Google Universal Commerce Protocol (UCP) for WooCommerce.
- * Version: 1.1.0
+ * Version: 1.1.1
  * Author: Coalition
  * Author URI: https://coalitiontechnologies.com
  * Text Domain: coalition-google-ucp
@@ -22,7 +22,7 @@ namespace Coalition\GoogleUCP;
 defined( 'ABSPATH' ) || exit;
 
 // Plugin constants.
-define( 'CUCP_VERSION', '1.1.0' );
+define( 'CUCP_VERSION', '1.1.1' );
 define( 'CUCP_PLUGIN_FILE', __FILE__ );
 define( 'CUCP_PLUGIN_DIR', plugin_dir_path( __FILE__ ) );
 define( 'CUCP_PLUGIN_URL', plugin_dir_url( __FILE__ ) );

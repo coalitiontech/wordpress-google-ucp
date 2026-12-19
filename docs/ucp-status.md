@@ -264,6 +264,15 @@ Google MVP steps 1–12 and the local part of step 13 are done on `feat/google-m
 
 ## 10. Change log
 
+### 2026-12-19: third-party plugin compatibility (branch `fix/third-party-compat`, version 1.1.1)
+
+- Staging (PixelYourSite active): every checkout create crashed with "Call to undefined method MemorySession::save_data()". `MemorySession` now extends `WC_Session_Handler` and overrides every public method in memory (no sessions table, no cookie); unknown methods are a logged no-op (`__call`). Test: test-memory-session.php (reflection: every handler method is overridden, so a new WooCommerce method fails the test).
+- REST guard on every UCP route: a Throwable is recorded with its source plugin/theme/file (`ThirdPartyErrors`, option `cucp_third_party_errors`, last 50) and answers `503 service_unavailable` (UCP protocol error; Google has no business code for merchant-side failures: https://developers.google.com/merchant/ucp/guides/overview/error-codes). An in-memory session is in place for the request (WC()->session is null on REST).
+- `/complete`: an error under the claim reconciles the payment at once (forced recovery by recorded PaymentIntent ids) and answers HTTP 200: completed / `payment_failed` recoverable (nothing charged, claim released) / `complete_in_progress` (unknown; the sweep finishes it). The sweep catches errors per session. Recovery that finds a paid order fires `cucp_order_paid_recovered`, which queues `order_created` once.
+- Cart calculation: the hooks of every `WC_Cart_Session` are detached during the calculation (the real cart's are restored): no cart cookies, session saves or persistent-cart writes.
+- Overview health check "Errors from other plugins" (7 days, by plugin, file:line).
+- Tests: test-third-party-compat.php. PHPStan stub `tests/phpstan-woocommerce.stub` (WC()->session nullable).
+
 ### 2026-12-19: review round 5 (branch `feat/google-mvp`)
 
 Review: docs/review-round5.md.

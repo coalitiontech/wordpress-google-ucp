@@ -5,6 +5,47 @@ All notable changes to Coalition Google UCP. The format follows
 [Semantic Versioning](https://semver.org/). Requirement-level detail, spec
 references and open questions are in [docs/ucp-status.md](docs/ucp-status.md).
 
+## [1.1.1] - 2026-12-19
+
+Works on stores with any other plugins. On a staging store, every checkout
+create crashed (HTTP 500) because PixelYourSite calls
+`WC()->session->save_data()` from a cart hook while the plugin calculates a
+checkout. No database change.
+
+### Fixed
+
+- **In-memory session:** it now has WooCommerce's whole session API (it is a
+  `WC_Session_Handler`). Every method works in memory: nothing is written to
+  the sessions table and no cookie is set. A method it doesn't have is a
+  logged no-op instead of a fatal error.
+- **Errors from other plugins** during UCP requests no longer give HTTP 500:
+  - create, update, get, cancel and get-order answer `503 service_unavailable`,
+    and a retry runs again (not stored under the Idempotency-Key);
+  - `/complete` reconciles the payment with Stripe at once and answers HTTP
+    200: the completed checkout if it was paid; `payment_failed`
+    (recoverable) if nothing was charged; `complete_in_progress` if Stripe
+    can't tell yet (the 5-minute job finishes it). Never a second charge;
+  - the 5-minute job logs the error and goes on with the other sessions;
+  - a paid order whose `woocommerce_payment_complete` was interrupted by
+    another plugin still sends `order_created` to Google (once).
+- **Cart calculation** no longer sets cart cookies, saves a cart to a session
+  or rewrites a logged-in user's persistent cart while other plugins' cart
+  hooks run.
+
+### Added
+
+- Overview health check **Errors from other plugins**: errors during UCP
+  requests in the last 7 days, by plugin or theme, with the file and line.
+  Errors are also logged with their source (WooCommerce > Status > Logs).
+
+### Verification
+
+- PHPUnit: full suite passing, including `test-memory-session.php` (every
+  public `WC_Session_Handler` method called; no cookie, no sessions-table
+  query) and `test-third-party-compat.php` (checkout with tracking, caching
+  and checkout plugin hooks; a throwing plugin before and after the charge,
+  and in the 5-minute job). PHPStan: no errors. PHPCS: 0 errors.
+
 ## [1.1.0] - 2026-12-18
 
 Google UCP MVP: native checkout for Google AI Mode and Gemini, built against
