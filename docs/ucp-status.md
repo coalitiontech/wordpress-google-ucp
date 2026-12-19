@@ -262,6 +262,13 @@ Proposed final structure (option names keep the `cucp_` prefix): the AGENTS.md t
 
 Google MVP steps 1–12 and the local part of step 13 are done on `feat/google-mvp` (conformance: 11 failures left, all needing staging or refused by design; ucp-schema: all responses valid). Next, needs a public HTTPS staging site and Google access: order-webhook conformance tests against Google's sandbox, SLO/latency run, Merchant Center UCP integration hub validation. Before launch: set the item-id format (and item_group_id) to match the store's Merchant Center feed plugin, tick the Overview checklist, and confirm the open questions in section 6.
 
+**Plugin folder name (decided 2026-12-19).** Production installs use the folder `wordpress-google-ucp` (release ZIPs are built with it). Staging was installed from a GitHub download as `wordpress-google-ucp-main`, so its release ZIPs use that folder until it is migrated: a ZIP whose folder doesn't match installs a second copy instead of replacing the plugin. To migrate staging later:
+1. Deactivate the plugin.
+2. Rename the folder to `wordpress-google-ucp` with the file manager (or SFTP).
+3. Activate it again (WordPress drops it from the active plugins when its folder changes).
+
+Settings, keys, tables and sessions are kept: deactivation only flushes the rewrite rules. **Never delete the plugin to do this**: deleting runs `uninstall.php`, which removes every plugin option, the signing keys and the plugin's tables.
+
 ## 10. Change log
 
 ### 2026-12-19: third-party plugin compatibility (branch `fix/third-party-compat`, version 1.1.1)
