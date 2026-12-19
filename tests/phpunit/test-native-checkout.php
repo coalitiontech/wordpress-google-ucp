@@ -11,6 +11,7 @@
  */
 
 use Coalition\GoogleUCP\DeferredEmails;
+use Coalition\GoogleUCP\Discovery;
 use Coalition\GoogleUCP\Plugin;
 use Coalition\GoogleUCP\SessionManager;
 
@@ -187,5 +188,11 @@ class Test_Native_Checkout extends Cucp_Test_Case {
 				$_SERVER[ $key ] = $saved[ $i ];
 			}
 		}
+	}
+
+	public function test_google_pay_allows_pan_only(): void {
+		$handlers = Discovery::get_payment_handlers();
+		$config   = $handlers[ Discovery::GPAY_NAMESPACE ][0]['config'];
+		$this->assertSame( [ 'PAN_ONLY' ], $config['allowed_payment_methods'][0]['parameters']['allowed_auth_methods'] );
 	}
 }
