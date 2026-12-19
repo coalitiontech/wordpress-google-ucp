@@ -250,4 +250,24 @@ class Test_Native_Checkout extends Cucp_Test_Case {
 		remove_filter( 'cucp_gpay_handler_config', $filter );
 		$this->assertSame( SessionManager::STATUS_COMPLETED, $data['status'] );
 	}
+
+	// ---------------------------------------------------------------------------------------
+	// 10. Every total has a display_text; every link has a title.
+	// ---------------------------------------------------------------------------------------
+
+	public function test_every_total_has_a_display_text_and_every_link_a_title(): void {
+		update_option( 'wp_page_for_privacy_policy', self::factory()->post->create( [ 'post_type' => 'page', 'post_status' => 'publish' ] ) );
+		$session = $this->create_ready_session();
+		$data    = $this->rest( 'GET', '/ucp/v1/checkout-sessions/' . $session['id'] )->get_data();
+
+		foreach ( $data['totals'] as $total ) {
+			$this->assertNotSame( '', (string) ( $total['display_text'] ?? '' ), $total['type'] . ' has a display_text' );
+		}
+		$this->assertSame( 'Total', end( $data['totals'] )['display_text'] );
+		$this->assertNotEmpty( $data['links'] );
+		foreach ( $data['links'] as $link ) {
+			$this->assertNotSame( '', (string) ( $link['title'] ?? '' ), $link['type'] . ' has a title' );
+		}
+		$this->assertSame( 'Privacy policy', wp_list_filter( $data['links'], [ 'type' => 'privacy_policy' ] ) ? array_values( wp_list_filter( $data['links'], [ 'type' => 'privacy_policy' ] ) )[0]['title'] : '' );
+	}
 }

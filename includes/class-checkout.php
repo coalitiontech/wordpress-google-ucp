@@ -245,10 +245,11 @@ final class Checkout {
 	}
 
 	/**
-	 * Checkout totals[]: exactly one subtotal and one total; discounts are negative. In a
-	 * tax-inclusive store (amounts tax_inclusive) Google's rule applies: the subtotal includes tax
-	 * with a display_text saying so, the fulfillment line has a display_text, and there is no tax
-	 * line. https://developers.google.com/merchant/ucp/implementation/2026-04-08/native-checkout-api
+	 * Checkout totals[]: exactly one subtotal and one total; discounts are negative. Every line
+	 * has a display_text (the label Google shows). In a tax-inclusive store (amounts
+	 * tax_inclusive) Google's rule applies: the subtotal includes tax with a display_text saying
+	 * so, and there is no tax line.
+	 * https://developers.google.com/merchant/ucp/implementation/2026-04-08/native-checkout-api
 	 *
 	 * @param array $amounts        Internal amounts (minor units).
 	 * @param bool  $needs_shipping Whether a fulfillment line applies.
@@ -256,51 +257,52 @@ final class Checkout {
 	 */
 	private static function totals( array $amounts, bool $needs_shipping ): array {
 		$inclusive = ! empty( $amounts['tax_inclusive'] );
-		$subtotal  = [
-			'type'   => 'subtotal',
-			'amount' => (int) ( $amounts['subtotal'] ?? 0 ),
+		$totals    = [
+			[
+				'type'         => 'subtotal',
+				'display_text' => $inclusive ? __( 'Subtotal (including taxes)', 'coalition-google-ucp' ) : __( 'Subtotal', 'coalition-google-ucp' ),
+				'amount'       => (int) ( $amounts['subtotal'] ?? 0 ),
+			],
 		];
-		if ( $inclusive ) {
-			$subtotal['display_text'] = __( 'Subtotal (including taxes)', 'coalition-google-ucp' );
-		}
-		$totals = [ $subtotal ];
 		if ( ! empty( $amounts['discount'] ) ) {
 			$totals[] = [
-				'type'   => 'discount',
-				'amount' => -1 * (int) $amounts['discount'],
+				'type'         => 'discount',
+				'display_text' => __( 'Discount', 'coalition-google-ucp' ),
+				'amount'       => -1 * (int) $amounts['discount'],
 			];
 		}
 		if ( $needs_shipping ) {
-			$fulfillment = [
-				'type'   => 'fulfillment',
-				'amount' => (int) ( $amounts['fulfillment'] ?? 0 ),
+			$totals[] = [
+				'type'         => 'fulfillment',
+				'display_text' => __( 'Shipping', 'coalition-google-ucp' ),
+				'amount'       => (int) ( $amounts['fulfillment'] ?? 0 ),
 			];
-			if ( $inclusive ) {
-				$fulfillment['display_text'] = __( 'Shipping', 'coalition-google-ucp' );
-			}
-			$totals[] = $fulfillment;
 		}
 		if ( ! empty( $amounts['fee'] ) ) {
 			$totals[] = [
-				'type'   => 'fee',
-				'amount' => (int) $amounts['fee'],
+				'type'         => 'fee',
+				'display_text' => __( 'Fees', 'coalition-google-ucp' ),
+				'amount'       => (int) $amounts['fee'],
 			];
 		}
 		if ( wc_tax_enabled() && ! $inclusive ) {
 			$totals[] = [
-				'type'   => 'tax',
-				'amount' => (int) ( $amounts['tax'] ?? 0 ),
+				'type'         => 'tax',
+				'display_text' => __( 'Tax', 'coalition-google-ucp' ),
+				'amount'       => (int) ( $amounts['tax'] ?? 0 ),
 			];
 		}
 		$totals[] = [
-			'type'   => 'total',
-			'amount' => (int) ( $amounts['total'] ?? 0 ),
+			'type'         => 'total',
+			'display_text' => __( 'Total', 'coalition-google-ucp' ),
+			'amount'       => (int) ( $amounts['total'] ?? 0 ),
 		];
 		return $totals;
 	}
 
 	/**
-	 * Links: privacy policy and terms of service (required by Google's checkout UI).
+	 * Links: privacy policy and terms of service (required by Google's checkout UI), each with
+	 * a title to show.
 	 *
 	 * @return array
 	 */
@@ -311,14 +313,15 @@ final class Checkout {
 
 		$links = [];
 		foreach ( [
-			'privacy_policy'   => $privacy,
-			'terms_of_service' => $terms,
-		] as $type => $url ) {
+			'privacy_policy'   => [ $privacy, __( 'Privacy policy', 'coalition-google-ucp' ) ],
+			'terms_of_service' => [ $terms, __( 'Terms of service', 'coalition-google-ucp' ) ],
+		] as $type => [ $url, $title ] ) {
 			$url = esc_url_raw( (string) $url );
 			if ( '' !== $url ) {
 				$links[] = [
-					'type' => $type,
-					'url'  => $url,
+					'type'  => $type,
+					'url'   => $url,
+					'title' => $title,
 				];
 			}
 		}
