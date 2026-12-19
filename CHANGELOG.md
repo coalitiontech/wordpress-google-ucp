@@ -5,7 +5,9 @@ All notable changes to Coalition Google UCP. The format follows
 [Semantic Versioning](https://semver.org/). Requirement-level detail, spec
 references and open questions are in [docs/ucp-status.md](docs/ucp-status.md).
 
-## [Unreleased]
+## [1.1.8] - 2026-12-20
+
+Checkout status after a failed /complete. No database change.
 
 ### Changed
 
