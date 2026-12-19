@@ -85,6 +85,11 @@ class StripePaymentAdapter implements PaymentAdapterInterface {
 	public const INTENT_META = '_cucp_stripe_intent';
 
 	/**
+	 * Action Scheduler hook that adds a paid order's details to its PaymentIntent.
+	 */
+	public const DESCRIBE_HOOK = 'cucp_describe_payment';
+
+	/**
 	 * Order meta: the order was charged with the create-then-confirm flow (value FLOW_VERSION).
 	 * An order with this marker and no INTENT_META was never confirmed: nothing was charged.
 	 */
@@ -791,8 +796,8 @@ class StripePaymentAdapter implements PaymentAdapterInterface {
 			// was deleted or trashed), are checked by id.
 			$existing = self::lookup_orders_payment( $session_id, $prior, $amount_minor, $currency, $attempt );
 			if ( 'succeeded' === $existing['state'] && isset( $existing['intent'] ) ) {
-				// Linked to this order: its details replace those of the order that first used it.
-				self::describe_intent( (string) ( $existing['intent']->id ?? '' ), $order, $session_id );
+				// Linked to this order: its details replace those of the order that first used it, in
+				// the background once the order is paid (queue_describe).
 				return self::success( $existing['intent'], $currency, true ) + [ 'source_order_id' => (int) ( $existing['order_id'] ?? 0 ) ];
 			}
 			if ( 'unconfirmed' === $existing['state'] ) {
@@ -867,10 +872,9 @@ class StripePaymentAdapter implements PaymentAdapterInterface {
 			return self::failure( 'intent_not_saved', __( 'The payment could not be started.', 'coalition-google-ucp' ), false );
 		}
 
-		// 3b. This order's details (description, metadata), in their own update call: the create
-		// above must stay the same for every retry of the attempt, and a retry can be a new order
-		// with another number. Moves no money; a failure is logged and the payment goes on.
-		self::describe_intent( $intent_id, $order, $session_id );
+		// This order's details (description, metadata) are not sent here: they go in their own
+		// update call, in the background once the order is paid (queue_describe), so the buyer does
+		// not wait for it. Shipping stays on the confirm below (Radar sees it).
 
 		// 4. Last check right before money moves: the caller still holds the checkout, with time left
 		// for the whole confirm call (review round 3, finding 1).
@@ -1063,6 +1067,52 @@ class StripePaymentAdapter implements PaymentAdapterInterface {
 	}
 
 	/**
+	 * Queue the update that adds a paid order's details to its PaymentIntent (describe_intent).
+	 * It runs in the background (Action Scheduler), after the /complete answer: the buyer does
+	 * not wait for a call that moves no money. Inline when Action Scheduler is missing.
+	 *
+	 * @param \WC_Order $order Paid order.
+	 */
+	public static function queue_describe( \WC_Order $order ): void {
+		if ( '' === (string) $order->get_meta( '_stripe_intent_id' ) ) {
+			return;
+		}
+		if ( function_exists( 'as_enqueue_async_action' ) ) {
+			as_enqueue_async_action( self::DESCRIBE_HOOK, [ 'order_id' => $order->get_id() ], 'cucp' );
+			return;
+		}
+		self::run_describe( $order->get_id() );
+	}
+
+	/**
+	 * Action Scheduler callback for DESCRIBE_HOOK (see run_describe).
+	 *
+	 * @param int $order_id Order id.
+	 */
+	public static function describe_job( $order_id ): void {
+		self::run_describe( (int) $order_id );
+	}
+
+	/**
+	 * Add a paid order's details to the PaymentIntent it was paid with
+	 * (the order's _stripe_intent_id, set only when it was marked paid).
+	 *
+	 * @param int $order_id Order id.
+	 * @return bool Whether Stripe saved them.
+	 */
+	public static function run_describe( $order_id ): bool {
+		$order = PaymentHandler::fresh_order( (int) $order_id );
+		if ( null === $order ) {
+			return false;
+		}
+		$intent_id = (string) $order->get_meta( '_stripe_intent_id' );
+		if ( '' === $intent_id || ! ( new self() )->is_available() ) {
+			return false;
+		}
+		return self::describe_intent( $intent_id, $order, (string) $order->get_meta( '_cucp_session_id' ) );
+	}
+
+	/**
 	 * Add an order's details (payment_details) to its PaymentIntent. The idempotency key is
 	 * derived from the PaymentIntent and the exact parameters sent, so every retry with that key
 	 * sends identical parameters (Stripe refuses a key reused with others), and other details get
@@ -1251,6 +1301,9 @@ class PaymentHandler {
 		// "Charged after release" alert: the merchant can dismiss it per order (e.g. after a refund).
 		add_filter( 'woocommerce_order_actions', [ $this, 'add_order_actions' ], 10, 2 );
 		add_action( 'woocommerce_order_action_cucp_dismiss_charge_alert', [ $this, 'dismiss_charge_alert' ] );
+
+		// Stripe order details, added after the /complete answer.
+		add_action( StripePaymentAdapter::DESCRIBE_HOOK, [ StripePaymentAdapter::class, 'describe_job' ] );
 	}
 
 	/**
@@ -2091,6 +2144,9 @@ class PaymentHandler {
 			$this->logger->warning( 'Earlier succeeded PaymentIntent linked; no new charge', [ 'session_id' => $session['id'] ?? '', 'order_id' => $order->get_id() ] );
 		}
 		$order->save();
+		if ( 'stripe' === $adapter_id ) {
+			StripePaymentAdapter::queue_describe( $order );
+		}
 
 		// A payment kept after its checkout was released is now linked: clear the Overview alert.
 		$source = (int) ( $charge_result['source_order_id'] ?? 0 );
