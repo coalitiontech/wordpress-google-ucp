@@ -1018,7 +1018,7 @@ class SessionManager {
 	/**
 	 * Turn item problems into UCP messages (see resolve_line_items() for the rules).
 	 *
-	 * @param array $problems    List of [ position, code, name ].
+	 * @param array $problems    List of [ position, code, name, max ].
 	 * @param int   $total_items Number of line items in the request.
 	 * @param int   $valid_items Number of line items that resolved fine.
 	 * @return array
@@ -1029,6 +1029,22 @@ class SessionManager {
 		$messages = [];
 
 		foreach ( $problems as $problem ) {
+			if ( 'quantity_invalid_limit_exceeded' === $problem['code'] ) {
+				// The buyer can lower the quantity: recoverable, pointing at it.
+				// (see https://developers.google.com/merchant/ucp/guides/overview/error-codes ).
+				$messages[] = UcpMessages::error(
+					$problem['code'],
+					sprintf(
+						/* translators: 1: maximum quantity, 2: product name. */
+						__( 'Only %1$d of the item \'%2$s\' can be bought at once. Lower the quantity to continue.', 'coalition-google-ucp' ),
+						(int) ( $problem['max'] ?? 0 ),
+						$problem['name']
+					),
+					UcpMessages::SEVERITY_RECOVERABLE,
+					sprintf( '$.checkout.line_items[%d].quantity', $problem['position'] )
+				);
+				continue;
+			}
 			if ( 'out_of_stock' === $problem['code'] ) {
 				$content = $multi
 					/* translators: %s: product name. */
@@ -1109,6 +1125,7 @@ class SessionManager {
 		$session['messages']                    = $result['messages'];
 		$session['amounts']                     = $result['amounts'];
 		$session['line_problems']               = $result['line_problems'];
+		$session['line_limits']                 = $result['line_limits'];
 
 		return $session;
 	}
@@ -1130,6 +1147,7 @@ class SessionManager {
 					'position' => $position,
 					'code'     => $session['line_problems'][ $item['id'] ],
 					'name'     => (string) $item['title'],
+					'max'      => (int) ( $session['line_limits'][ $item['id'] ] ?? 0 ),
 				];
 			}
 		}

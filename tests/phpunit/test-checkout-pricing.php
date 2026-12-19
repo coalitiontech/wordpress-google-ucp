@@ -165,7 +165,7 @@ class Test_Checkout_Pricing extends Cucp_Test_Case {
 		$this->assertContains( 'address_undeliverable', array_column( $data['messages'], 'code' ) );
 	}
 
-	public function test_quantity_above_stock_is_out_of_stock(): void {
+	public function test_quantity_above_stock_is_quantity_invalid_limit_exceeded(): void {
 		$this->zone( 'US', 'country', [ 'flat_rate' => [ 'title' => 'Flat', 'cost' => '5' ] ] );
 		$this->mug->set_manage_stock( true );
 		$this->mug->set_stock_quantity( 3 );
@@ -174,6 +174,29 @@ class Test_Checkout_Pricing extends Cucp_Test_Case {
 		$body    = $this->body();
 		$body['line_items'][0]['quantity'] = 5;
 		$data = $this->rest( 'PUT', '/ucp/v1/checkout-sessions/' . $created['id'], $body )->get_data();
+
+		// Some stock is left: the buyer can lower the quantity (recoverable, pointing at it).
+		$message = $data['messages'][0] ?? [];
+		$this->assertSame( 'quantity_invalid_limit_exceeded', $message['code'] ?? null );
+		$this->assertSame( 'recoverable', $message['severity'] ?? null );
+		$this->assertSame( '$.checkout.line_items[0].quantity', $message['path'] ?? null );
+		$this->assertStringContainsString( 'Only 3 ', $message['content'] ?? '' );
+	}
+
+	public function test_more_than_one_of_a_sold_individually_item_is_quantity_invalid_limit_exceeded(): void {
+		$this->mug->set_sold_individually( true );
+		$this->mug->save();
+		$data = $this->rest( 'POST', '/ucp/v1/checkout-sessions', [ 'line_items' => [ [ 'item' => [ 'id' => (string) $this->mug->get_id() ], 'quantity' => 2 ] ] ] )->get_data();
+
+		$this->assertSame( 'quantity_invalid_limit_exceeded', $data['messages'][0]['code'] ?? null );
+		$this->assertStringContainsString( 'Only 1 ', $data['messages'][0]['content'] ?? '' );
+	}
+
+	public function test_no_stock_left_stays_out_of_stock(): void {
+		$this->mug->set_manage_stock( true );
+		$this->mug->set_stock_quantity( 0 );
+		$this->mug->save();
+		$data = $this->rest( 'POST', '/ucp/v1/checkout-sessions', [ 'line_items' => [ [ 'item' => [ 'id' => (string) $this->mug->get_id() ], 'quantity' => 2 ] ] ] )->get_data();
 
 		$this->assertSame( 'out_of_stock', $data['messages'][0]['code'] ?? null );
 	}
