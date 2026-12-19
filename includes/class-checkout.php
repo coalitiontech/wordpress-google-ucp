@@ -88,6 +88,22 @@ final class Checkout {
 			$response['expires_at'] = (string) $session['expires_at'];
 		}
 
+		// Where the buyer can carry on at the store while the checkout is open (handoff and
+		// recovery; see https://ucp.dev/2026-04-08/specification/checkout/ ).
+		if ( ! in_array( $session['status'], [ SessionManager::STATUS_COMPLETED, SessionManager::STATUS_CANCELED ], true ) ) {
+			$continue_url = self::continue_url( $session );
+			if ( '' !== $continue_url ) {
+				$response['continue_url'] = $continue_url;
+			}
+		}
+
+		// The confirmed instrument (Google: "echoing instrument metadata and billing address, without
+		// the sensitive credential token or signals").
+		// (see https://developers.google.com/merchant/ucp/implementation/2026-04-08/native-checkout-api ).
+		if ( SessionManager::STATUS_COMPLETED === $session['status'] && ! empty( $session['payment_instrument'] ) && is_array( $session['payment_instrument'] ) ) {
+			$response['payment'] = [ 'instruments' => [ self::confirmed_instrument( $session['payment_instrument'] ) ] ];
+		}
+
 		if ( SessionManager::STATUS_COMPLETED === $session['status'] && ! empty( $session['order_id'] ) ) {
 			$order = wc_get_order( (int) $session['order_id'] );
 			if ( $order ) {
@@ -100,6 +116,80 @@ final class Checkout {
 		}
 
 		return $response;
+	}
+
+	/**
+	 * Store page where the buyer can carry on: the product of a single-item checkout, else the
+	 * shop page (the home page when there is none). Absolute URL; '' when none can be built.
+	 *
+	 * @param array $session Internal session ([] for a request that has no checkout).
+	 * @return string
+	 */
+	public static function continue_url( array $session = [] ): string {
+		$url   = '';
+		$items = array_values( (array) ( $session['line_items'] ?? [] ) );
+		if ( 1 === count( $items ) && ! empty( $items[0]['product_id'] ) ) {
+			$product = wc_get_product( (int) $items[0]['product_id'] );
+			if ( $product instanceof \WC_Product ) {
+				$url = (string) $product->get_permalink();
+			}
+		}
+		if ( '' === $url ) {
+			$url = (string) wc_get_page_permalink( 'shop' );
+		}
+		/**
+		 * Filter the continue_url of a checkout (or of an error response, session []).
+		 *
+		 * @param string $url     Absolute URL ('' to leave it out).
+		 * @param array  $session Internal session, or [].
+		 */
+		$url = esc_url_raw( (string) apply_filters( 'cucp_continue_url', $url, $session ), [ 'http', 'https' ] );
+		return str_starts_with( $url, 'http' ) ? $url : '';
+	}
+
+	/**
+	 * The public part of a payment instrument from /complete: id, handler_id, type, selected,
+	 * display (brand, last_digits, description, card_art) and billing_address. Never the
+	 * credential, its token, or signals; unknown keys are dropped.
+	 *
+	 * @param array $instrument Instrument as sent (or as stored).
+	 * @return array
+	 */
+	public static function confirmed_instrument( array $instrument ): array {
+		$clean = [];
+		foreach ( [ 'id', 'handler_id', 'type' ] as $key ) {
+			if ( isset( $instrument[ $key ] ) && is_scalar( $instrument[ $key ] ) && '' !== (string) $instrument[ $key ] ) {
+				$clean[ $key ] = sanitize_text_field( (string) $instrument[ $key ] );
+			}
+		}
+		$clean['selected'] = true;
+
+		$display = isset( $instrument['display'] ) && is_array( $instrument['display'] ) ? $instrument['display'] : [];
+		$shown   = [];
+		foreach ( [ 'brand', 'description' ] as $key ) {
+			if ( isset( $display[ $key ] ) && is_scalar( $display[ $key ] ) && '' !== (string) $display[ $key ] ) {
+				$shown[ $key ] = sanitize_text_field( (string) $display[ $key ] );
+			}
+		}
+		$digits = isset( $display['last_digits'] ) && is_scalar( $display['last_digits'] ) ? preg_replace( '/\D/', '', (string) $display['last_digits'] ) : '';
+		if ( '' !== $digits ) {
+			$shown['last_digits'] = substr( (string) $digits, -4 ); // Never more than the last four.
+		}
+		$art = isset( $display['card_art'] ) && is_string( $display['card_art'] ) ? esc_url_raw( $display['card_art'], [ 'https' ] ) : '';
+		if ( '' !== $art ) {
+			$shown['card_art'] = $art;
+		}
+		if ( [] !== $shown ) {
+			$clean['display'] = $shown;
+		}
+
+		if ( isset( $instrument['billing_address'] ) && is_array( $instrument['billing_address'] ) ) {
+			$billing = SessionManager::sanitize_address( $instrument['billing_address'] );
+			if ( [] !== $billing ) {
+				$clean['billing_address'] = $billing;
+			}
+		}
+		return $clean;
 	}
 
 	/**
@@ -193,10 +283,11 @@ final class Checkout {
 	}
 
 	/**
-	 * Checkout totals[]: exactly one subtotal and one total; discounts are negative. In a
-	 * tax-inclusive store (amounts tax_inclusive) Google's rule applies: the subtotal includes tax
-	 * with a display_text saying so, the fulfillment line has a display_text, and there is no tax
-	 * line. https://developers.google.com/merchant/ucp/implementation/2026-04-08/native-checkout-api
+	 * Checkout totals[]: exactly one subtotal and one total; discounts are negative. Every line
+	 * has a display_text (the label Google shows). In a tax-inclusive store (amounts
+	 * tax_inclusive) Google's rule applies: the subtotal includes tax with a display_text saying
+	 * so, and there is no tax line.
+	 * https://developers.google.com/merchant/ucp/implementation/2026-04-08/native-checkout-api
 	 *
 	 * @param array $amounts        Internal amounts (minor units).
 	 * @param bool  $needs_shipping Whether a fulfillment line applies.
@@ -204,51 +295,52 @@ final class Checkout {
 	 */
 	private static function totals( array $amounts, bool $needs_shipping ): array {
 		$inclusive = ! empty( $amounts['tax_inclusive'] );
-		$subtotal  = [
-			'type'   => 'subtotal',
-			'amount' => (int) ( $amounts['subtotal'] ?? 0 ),
+		$totals    = [
+			[
+				'type'         => 'subtotal',
+				'display_text' => $inclusive ? __( 'Subtotal (including taxes)', 'coalition-google-ucp' ) : __( 'Subtotal', 'coalition-google-ucp' ),
+				'amount'       => (int) ( $amounts['subtotal'] ?? 0 ),
+			],
 		];
-		if ( $inclusive ) {
-			$subtotal['display_text'] = __( 'Subtotal (including taxes)', 'coalition-google-ucp' );
-		}
-		$totals = [ $subtotal ];
 		if ( ! empty( $amounts['discount'] ) ) {
 			$totals[] = [
-				'type'   => 'discount',
-				'amount' => -1 * (int) $amounts['discount'],
+				'type'         => 'discount',
+				'display_text' => __( 'Discount', 'coalition-google-ucp' ),
+				'amount'       => -1 * (int) $amounts['discount'],
 			];
 		}
 		if ( $needs_shipping ) {
-			$fulfillment = [
-				'type'   => 'fulfillment',
-				'amount' => (int) ( $amounts['fulfillment'] ?? 0 ),
+			$totals[] = [
+				'type'         => 'fulfillment',
+				'display_text' => __( 'Shipping', 'coalition-google-ucp' ),
+				'amount'       => (int) ( $amounts['fulfillment'] ?? 0 ),
 			];
-			if ( $inclusive ) {
-				$fulfillment['display_text'] = __( 'Shipping', 'coalition-google-ucp' );
-			}
-			$totals[] = $fulfillment;
 		}
 		if ( ! empty( $amounts['fee'] ) ) {
 			$totals[] = [
-				'type'   => 'fee',
-				'amount' => (int) $amounts['fee'],
+				'type'         => 'fee',
+				'display_text' => __( 'Fees', 'coalition-google-ucp' ),
+				'amount'       => (int) $amounts['fee'],
 			];
 		}
 		if ( wc_tax_enabled() && ! $inclusive ) {
 			$totals[] = [
-				'type'   => 'tax',
-				'amount' => (int) ( $amounts['tax'] ?? 0 ),
+				'type'         => 'tax',
+				'display_text' => __( 'Tax', 'coalition-google-ucp' ),
+				'amount'       => (int) ( $amounts['tax'] ?? 0 ),
 			];
 		}
 		$totals[] = [
-			'type'   => 'total',
-			'amount' => (int) ( $amounts['total'] ?? 0 ),
+			'type'         => 'total',
+			'display_text' => __( 'Total', 'coalition-google-ucp' ),
+			'amount'       => (int) ( $amounts['total'] ?? 0 ),
 		];
 		return $totals;
 	}
 
 	/**
-	 * Links: privacy policy and terms of service (required by Google's checkout UI).
+	 * Links: privacy policy and terms of service (required by Google's checkout UI), each with
+	 * a title to show.
 	 *
 	 * @return array
 	 */
@@ -259,14 +351,15 @@ final class Checkout {
 
 		$links = [];
 		foreach ( [
-			'privacy_policy'   => $privacy,
-			'terms_of_service' => $terms,
-		] as $type => $url ) {
+			'privacy_policy'   => [ $privacy, __( 'Privacy policy', 'coalition-google-ucp' ) ],
+			'terms_of_service' => [ $terms, __( 'Terms of service', 'coalition-google-ucp' ) ],
+		] as $type => [ $url, $title ] ) {
 			$url = esc_url_raw( (string) $url );
 			if ( '' !== $url ) {
 				$links[] = [
-					'type' => $type,
-					'url'  => $url,
+					'type'  => $type,
+					'url'   => $url,
+					'title' => $title,
 				];
 			}
 		}

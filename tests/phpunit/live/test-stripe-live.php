@@ -243,6 +243,19 @@ class Test_Stripe_Live extends Cucp_Test_Case {
 		};
 		add_filter( 'http_request_args', $spy, 999, 2 );
 		$data = $this->complete( $session['id'], $this->gpay( 'tok_visa' ) );
+		// The order details are added in the background after the answer (Action Scheduler).
+		$jobs = as_get_scheduled_actions(
+			[
+				'hook'     => StripePaymentAdapter::DESCRIBE_HOOK,
+				'status'   => ActionScheduler_Store::STATUS_PENDING,
+				'per_page' => -1,
+			],
+			'ids'
+		);
+		$this->assertCount( 1, $jobs );
+		foreach ( $jobs as $job ) {
+			ActionScheduler::runner()->process_action( (int) $job );
+		}
 		remove_filter( 'http_request_args', $spy, 999 );
 
 		$this->assertSame( 'completed', $data['status'] );

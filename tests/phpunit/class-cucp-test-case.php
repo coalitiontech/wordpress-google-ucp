@@ -159,7 +159,19 @@ abstract class Cucp_Test_Case extends WP_UnitTestCase {
 	}
 
 	/**
-	 * Body for POST /complete with one Google Pay instrument (UCP 2026-04-08 shape).
+	 * Billing address sent with the instruments of complete_body().
+	 */
+	protected const BILLING_ADDRESS = [
+		'street_address'   => '1 Billing Way',
+		'address_locality' => 'Mountain View',
+		'address_region'   => 'CA',
+		'postal_code'      => '94043',
+		'address_country'  => 'US',
+	];
+
+	/**
+	 * Body for POST /complete with one Google Pay instrument (UCP 2026-04-08 shape), with a
+	 * billing address (no names: those come from the buyer).
 	 *
 	 * @param string $handler_id Payment handler id on the instrument.
 	 * @param string $token      Payment credential token.
@@ -170,14 +182,16 @@ abstract class Cucp_Test_Case extends WP_UnitTestCase {
 			'payment' => [
 				'instruments' => [
 					[
-						'id'         => 'pi_1',
-						'handler_id' => $handler_id,
-						'type'       => 'card',
-						'selected'   => true,
-						'credential' => [
+						'id'              => 'pi_1',
+						'handler_id'      => $handler_id,
+						'type'            => 'card',
+						'selected'        => true,
+						'credential'      => [
 							'type'  => 'PAYMENT_GATEWAY',
 							'token' => $token,
 						],
+						// Google Pay sends one (the handler sets billing_address_required).
+						'billing_address' => self::BILLING_ADDRESS,
 					],
 				],
 			],

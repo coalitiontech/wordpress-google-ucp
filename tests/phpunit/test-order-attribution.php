@@ -64,6 +64,27 @@ class Test_Order_Attribution extends Cucp_Test_Case {
 	}
 
 	/**
+	 * Run the queued background jobs that add order details to Stripe (through Action Scheduler,
+	 * so the hook registration is covered too).
+	 *
+	 * @return int Jobs run.
+	 */
+	private function run_queued_describes(): int {
+		$ids = as_get_scheduled_actions(
+			[
+				'hook'     => StripePaymentAdapter::DESCRIBE_HOOK,
+				'status'   => ActionScheduler_Store::STATUS_PENDING,
+				'per_page' => -1,
+			],
+			'ids'
+		);
+		foreach ( $ids as $id ) {
+			ActionScheduler::runner()->process_action( (int) $id );
+		}
+		return count( $ids );
+	}
+
+	/**
 	 * Stripe refuses a key reused with other parameters: every request sent with one key must be
 	 * identical (the stub answers idempotency_error otherwise; assert it never happened).
 	 */
@@ -86,6 +107,11 @@ class Test_Order_Attribution extends Cucp_Test_Case {
 		$this->assertSame( 'completed', $data['status'] );
 		$order = wc_get_order( (int) $data['order']['id'] );
 
+		// The /complete call only creates and confirms: the details follow in the background.
+		$this->assertSame( [ 'payment_intents', 'payment_intents/pi_stub_1/confirm' ], array_column( WC_Stripe_API::$calls, 0 ) );
+		$this->assertCount( 0, WC_Stripe_API::updates() );
+		$this->assertSame( 1, $this->run_queued_describes() );
+
 		$updates = WC_Stripe_API::updates();
 		$this->assertCount( 1, $updates );
 		[ $api, $request, $key ] = $updates[0];
@@ -104,9 +130,7 @@ class Test_Order_Attribution extends Cucp_Test_Case {
 		);
 		$this->assertStringStartsWith( 'cucp-pi_stub_1-d', $key );
 
-		// Before the confirm, so declines and Radar see them too; the create stays session-only.
-		$apis = array_column( WC_Stripe_API::$calls, 0 );
-		$this->assertSame( [ 'payment_intents', 'payment_intents/pi_stub_1', 'payment_intents/pi_stub_1/confirm' ], $apis );
+		// The create stays session-only.
 		$this->assertSame( [ 'cucp_session_id', 'source' ], array_keys( WC_Stripe_API::creates()[0][1]['metadata'] ) );
 
 		// Stripe merges metadata: the session id the reconciliation searches for stays.
@@ -148,12 +172,12 @@ class Test_Order_Attribution extends Cucp_Test_Case {
 		$this->assertSame( $creates[0][1], $creates[1][1], 'Identical create params for the same key.' );
 		$this->assertCount( 1, WC_Stripe_API::$intents, 'One PaymentIntent for the attempt.' );
 
-		// Each order's details went out under their own key.
+		// Only the paid order's details go out (the first order was never paid).
+		$this->assertSame( 1, $this->run_queued_describes() );
 		$updates = WC_Stripe_API::updates();
-		$this->assertCount( 2, $updates );
-		$this->assertNotSame( $updates[0][1]['metadata']['order_id'], $updates[1][1]['metadata']['order_id'] );
-		$this->assertNotSame( $updates[0][2], $updates[1][2] );
+		$this->assertCount( 1, $updates );
 		$order = wc_get_order( (int) $second['order']['id'] );
+		$this->assertSame( (string) $order->get_id(), $updates[0][1]['metadata']['order_id'] );
 		$this->assertSame( (string) $order->get_order_number(), WC_Stripe_API::$intents['pi_stub_1']->metadata->order_number, 'The paid order is the one on the payment.' );
 
 		$this->assertCount( 1, WC_Stripe_API::confirms(), 'Charged once.' );
@@ -170,16 +194,19 @@ class Test_Order_Attribution extends Cucp_Test_Case {
 
 		$this->assertSame( StripePaymentAdapter::payment_details( $order, $session ), StripePaymentAdapter::payment_details( wc_get_order( $order->get_id() ), $session ) );
 
-		// A confirm that never reached Stripe (network error), then the same charge again.
-		WC_Stripe_API::$throw = true;
-		$adapter              = new StripePaymentAdapter();
-		$first                = $adapter->charge( 'tok_visa', 25.0, 'USD', $order, [ 'session_id' => $session, 'attempt' => 1 ] );
-		$this->assertTrue( $first['unknown'] );
-		WC_Stripe_API::$throw = false;
-		$adapter->charge( 'tok_visa', 25.0, 'USD', $order, [ 'session_id' => $session, 'attempt' => 1 ] );
+		$result = ( new StripePaymentAdapter() )->charge( 'tok_visa', 25.0, 'USD', $order, [ 'session_id' => $session, 'attempt' => 1 ] );
+		$this->assertTrue( $result['success'] );
+		$this->assertCount( 0, WC_Stripe_API::updates(), 'No details during the charge.' );
+		$order->update_meta_data( '_stripe_intent_id', $result['meta']['_stripe_intent_id'] );
+		$order->save();
+
+		// The background job run twice (an Action Scheduler retry): the same request, the same key.
+		$this->assertTrue( StripePaymentAdapter::run_describe( $order->get_id() ) );
+		$this->assertTrue( StripePaymentAdapter::run_describe( $order->get_id() ) );
 
 		$updates = WC_Stripe_API::updates();
-		$this->assertGreaterThanOrEqual( 2, count( $updates ) );
+		$this->assertCount( 2, $updates );
+		$this->assertSame( $updates[0][1], $updates[1][1] );
 		$this->assertSame( $updates[0][2], $updates[1][2], 'Same order, same details: same key.' );
 		$this->assert_each_key_has_identical_params();
 	}
@@ -247,10 +274,13 @@ class Test_Order_Attribution extends Cucp_Test_Case {
 
 		$session = $this->named_session();
 		$data    = $this->complete( $session['id'] );
+		$this->assertSame( 1, $this->run_queued_describes() );
 		remove_filter( 'woocommerce_logger_log_message', $filter, 10 );
 
 		$this->assertSame( 'completed', $data['status'], 'The payment goes on.' );
 		$this->assertCount( 1, WC_Stripe_API::confirms() );
+		$this->assertCount( 1, WC_Stripe_API::updates(), 'Tried once.' );
+		$this->assertTrue( wc_get_order( (int) $data['order']['id'] )->is_paid(), 'The order stays paid.' );
 		$entry = implode( "\n", array_filter( $logged, static fn( $m ) => str_contains( $m, 'Order details could not be added' ) ) );
 		$this->assertStringContainsString( 'pi_stub_1', $entry );
 		$this->assertStringNotContainsString( 'jane.roe', $entry );
@@ -274,6 +304,10 @@ class Test_Order_Attribution extends Cucp_Test_Case {
 		$this->assertTrue( $result['success'] );
 		$this->assertTrue( $result['reused'] );
 		$this->assertCount( 1, WC_Stripe_API::confirms() );
+		$this->assertCount( 0, WC_Stripe_API::updates(), 'No details during the charge.' );
+		$second->update_meta_data( '_stripe_intent_id', $result['meta']['_stripe_intent_id'] );
+		$second->save();
+		$this->assertTrue( StripePaymentAdapter::run_describe( $second->get_id() ) );
 		$this->assertSame( (string) $second->get_id(), WC_Stripe_API::$intents['pi_stub_1']->metadata->order_id );
 		$this->assert_each_key_has_identical_params();
 	}

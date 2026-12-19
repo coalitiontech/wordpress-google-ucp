@@ -428,10 +428,10 @@ class RestApi {
 				++$claim_version;
 			}
 			$this->session_manager->release_completion_claim( $session_id, $previous_status, $claim_version );
-			return new \WP_REST_Response( $completion_result['payload'], 200 );
+			return $this->checkout_with_messages( $session_id, (array) ( $completion_result['payload']['messages'] ?? [] ) );
 		}
 
-		$this->session_manager->mark_completed( $session_id, (int) $completion_result['order_id'] );
+		$this->session_manager->mark_completed( $session_id, (int) $completion_result['order_id'], PaymentHandler::primary_instrument( $body )[1] );
 
 		$completed = $this->session_manager->get_session( $session_id );
 		if ( is_wp_error( $completed ) ) {
@@ -473,23 +473,44 @@ class RestApi {
 			return $current;
 		}
 		if ( SessionManager::STATUS_READY_FOR_COMPLETE === $current['status'] ) {
-			return new \WP_REST_Response(
-				UcpMessages::error_response(
-					[
-						UcpMessages::error(
-							'payment_failed',
-							__( 'The payment could not be processed and nothing was charged. Try again.', 'coalition-google-ucp' ),
-							UcpMessages::SEVERITY_RECOVERABLE,
-							'$.payment.instruments[0]'
-						),
-					]
-				),
-				200
+			return $this->checkout_with_messages(
+				$session_id,
+				[
+					UcpMessages::error(
+						'payment_failed',
+						__( 'The payment could not be processed and nothing was charged. Try again.', 'coalition-google-ucp' ),
+						UcpMessages::SEVERITY_RECOVERABLE,
+						'$.payment.instruments[0]'
+					),
+				]
 			);
 		}
 		// Completed (paid and linked), or complete_in_progress (unknown, or waiting for the
 		// merchant): the platform follows it with GET.
 		return new \WP_REST_Response( Checkout::to_response( $current ), 200 );
+	}
+
+	/**
+	 * A /complete that charged nothing (decline, fraud rejection, technical failure, changed
+	 * totals): HTTP 200 with the checkout as it now is (back to ready_for_complete, `ucp.status`
+	 * success) and the payment messages first in `messages[]`. The checkout exists, so the bare
+	 * error response (`ucp.status` error, no checkout) is not used: that shape is for when no
+	 * checkout could be created.
+	 * https://developers.google.com/merchant/ucp/guides/overview/error-codes ;
+	 * https://ucp.dev/2026-04-08/specification/checkout/ (Error Handling)
+	 *
+	 * @param string $session_id Session id.
+	 * @param array  $messages   UCP messages to show first.
+	 * @return \WP_REST_Response
+	 */
+	private function checkout_with_messages( string $session_id, array $messages ): \WP_REST_Response {
+		$session = $this->session_manager->get_session( $session_id );
+		if ( is_wp_error( $session ) ) {
+			return new \WP_REST_Response( UcpMessages::error_response( $messages ), 200 );
+		}
+		$response             = Checkout::to_response( $session );
+		$response['messages'] = array_values( array_merge( $messages, $response['messages'] ?? [] ) );
+		return new \WP_REST_Response( $response, 200 );
 	}
 
 	/**

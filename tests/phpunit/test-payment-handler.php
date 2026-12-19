@@ -23,8 +23,9 @@ class Test_Payment_Handler extends Cucp_Test_Case {
 			'payment' => [
 				'instruments' => [
 					[
-						'handler_id' => $handler,
-						'credential' => [ 'token' => $token ],
+						'handler_id'      => $handler,
+						'credential'      => [ 'token' => $token ],
+						'billing_address' => self::BILLING_ADDRESS,
 					],
 				],
 			],
@@ -46,7 +47,7 @@ class Test_Payment_Handler extends Cucp_Test_Case {
 		$message = $result['payload']['messages'][0];
 		$this->assertSame( 'error', $message['type'] );
 		$this->assertSame( 'payment_failed', $message['code'] );
-		$this->assertSame( 'unrecoverable', $message['severity'] );
+		$this->assertSame( 'recoverable', $message['severity'], 'Nothing was charged: the buyer can try again.' );
 		$this->assertSame( '$.payment.instruments[0]', $message['path'] );
 	}
 

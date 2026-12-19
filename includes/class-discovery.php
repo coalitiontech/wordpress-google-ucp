@@ -195,7 +195,9 @@ class Discovery {
 				[
 					'type'                       => 'CARD',
 					'parameters'                 => [
-						'allowed_auth_methods'       => [ 'PAN_ONLY', 'CRYPTOGRAM_3DS' ],
+						// Google's UCP handler config lists PAN_ONLY only (no device tokens):
+						// see the Google Pay handler reference under developers.google.com/merchant/ucp.
+						'allowed_auth_methods'       => [ 'PAN_ONLY' ],
 						'allowed_card_networks'      => [ 'AMEX', 'DISCOVER', 'JCB', 'MASTERCARD', 'VISA' ],
 						'billing_address_required'   => true,
 						'billing_address_parameters' => [

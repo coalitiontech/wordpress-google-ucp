@@ -94,6 +94,14 @@ final class UcpMessages {
 		if ( ! is_array( $data ) || empty( $data['ucp_messages'] ) || ! is_array( $data['ucp_messages'] ) ) {
 			return null;
 		}
-		return self::error_response( $data['ucp_messages'] );
+		$response = self::error_response( $data['ucp_messages'] );
+		if ( in_array( self::SEVERITY_UNRECOVERABLE, array_column( $data['ucp_messages'], 'severity' ), true ) ) {
+			// Nothing the agent can fix here: send the buyer to the store instead.
+			$continue_url = Checkout::continue_url();
+			if ( '' !== $continue_url ) {
+				$response['continue_url'] = $continue_url;
+			}
+		}
+		return $response;
 	}
 }

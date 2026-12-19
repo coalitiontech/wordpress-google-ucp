@@ -313,7 +313,7 @@ class Settings {
 				'gpay_merchant_id' => [
 					'label' => __( 'Google Pay merchant ID', 'coalition-google-ucp' ),
 					'type'  => 'text',
-					'help'  => __( 'From the Google Pay & Wallet Console. Published in the Google Pay handler of /.well-known/ucp.', 'coalition-google-ucp' ),
+					'help'  => __( 'From the Google Pay & Wallet Console. Published in the Google Pay handler of /.well-known/ucp. Required in Production (optional and ignored in TEST): the Overview shows a failed check while it is missing.', 'coalition-google-ucp' ),
 					'ref'   => 'https://developers.google.com/pay/api/web/guides/test-and-deploy/request-prod-access',
 				],
 				'sandbox_mode'     => [
@@ -480,6 +480,15 @@ class Settings {
 	}
 
 	/**
+	 * Notice text: Production without a Google Pay merchant ID.
+	 *
+	 * @return string
+	 */
+	private static function missing_merchant_id_text(): string {
+		return __( 'The Google Pay merchant ID is missing (Payments tab). Google Pay requires it in the PRODUCTION environment: buyers cannot pay until it is set.', 'coalition-google-ucp' );
+	}
+
+	/**
 	 * Add an admin notice, only while the group is being saved from its form.
 	 *
 	 * @param string $group Option group.
@@ -563,6 +572,9 @@ class Settings {
 				}
 				break;
 			case 'cucp_payments':
+				if ( '' === trim( (string) $clean['gpay_merchant_id'] ) && Environment::is_production() ) {
+					self::notice( $group, 'cucp_missing_gpay_merchant', self::missing_merchant_id_text(), 'warning' );
+				}
 				if ( 'yes' === $clean['sandbox_mode'] && ( ! Environment::is_sandbox() || 'test' !== Environment::stripe_mode() ) ) {
 					$clean['sandbox_mode'] = 'no';
 					self::notice( $group, 'cucp_sandbox_blocked', __( 'Simulated payments need the Sandbox environment and the WooCommerce Stripe Gateway in test mode. Sandbox mode was turned off.', 'coalition-google-ucp' ), 'error' );
@@ -621,6 +633,9 @@ class Settings {
 		if ( 'yes' === Options::get( 'sandbox_mode', 'no' ) ) {
 			Options::update( [ 'sandbox_mode' => 'no' ] );
 			self::notice( 'cucp_general', 'cucp_sandbox_blocked', __( 'Sandbox mode (simulated payments) is not allowed in Production. It was turned off.', 'coalition-google-ucp' ), 'warning' );
+		}
+		if ( '' === trim( (string) Options::get( 'gpay_merchant_id', '' ) ) ) {
+			self::notice( 'cucp_general', 'cucp_missing_gpay_merchant', self::missing_merchant_id_text(), 'warning' );
 		}
 		if ( '' === $clean['partner_id'] ) {
 			self::notice( 'cucp_general', 'cucp_missing_partner', __( 'The Merchant Center account ID is missing; order webhooks cannot be sent.', 'coalition-google-ucp' ), 'warning' );

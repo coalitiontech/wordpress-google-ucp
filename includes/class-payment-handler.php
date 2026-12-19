@@ -85,6 +85,11 @@ class StripePaymentAdapter implements PaymentAdapterInterface {
 	public const INTENT_META = '_cucp_stripe_intent';
 
 	/**
+	 * Action Scheduler hook that adds a paid order's details to its PaymentIntent.
+	 */
+	public const DESCRIBE_HOOK = 'cucp_describe_payment';
+
+	/**
 	 * Order meta: the order was charged with the create-then-confirm flow (value FLOW_VERSION).
 	 * An order with this marker and no INTENT_META was never confirmed: nothing was charged.
 	 */
@@ -791,8 +796,8 @@ class StripePaymentAdapter implements PaymentAdapterInterface {
 			// was deleted or trashed), are checked by id.
 			$existing = self::lookup_orders_payment( $session_id, $prior, $amount_minor, $currency, $attempt );
 			if ( 'succeeded' === $existing['state'] && isset( $existing['intent'] ) ) {
-				// Linked to this order: its details replace those of the order that first used it.
-				self::describe_intent( (string) ( $existing['intent']->id ?? '' ), $order, $session_id );
+				// Linked to this order: its details replace those of the order that first used it, in
+				// the background once the order is paid (queue_describe).
 				return self::success( $existing['intent'], $currency, true ) + [ 'source_order_id' => (int) ( $existing['order_id'] ?? 0 ) ];
 			}
 			if ( 'unconfirmed' === $existing['state'] ) {
@@ -867,10 +872,9 @@ class StripePaymentAdapter implements PaymentAdapterInterface {
 			return self::failure( 'intent_not_saved', __( 'The payment could not be started.', 'coalition-google-ucp' ), false );
 		}
 
-		// 3b. This order's details (description, metadata), in their own update call: the create
-		// above must stay the same for every retry of the attempt, and a retry can be a new order
-		// with another number. Moves no money; a failure is logged and the payment goes on.
-		self::describe_intent( $intent_id, $order, $session_id );
+		// This order's details (description, metadata) are not sent here: they go in their own
+		// update call, in the background once the order is paid (queue_describe), so the buyer does
+		// not wait for it. Shipping stays on the confirm below (Radar sees it).
 
 		// 4. Last check right before money moves: the caller still holds the checkout, with time left
 		// for the whole confirm call (review round 3, finding 1).
@@ -1063,6 +1067,52 @@ class StripePaymentAdapter implements PaymentAdapterInterface {
 	}
 
 	/**
+	 * Queue the update that adds a paid order's details to its PaymentIntent (describe_intent).
+	 * It runs in the background (Action Scheduler), after the /complete answer: the buyer does
+	 * not wait for a call that moves no money. Inline when Action Scheduler is missing.
+	 *
+	 * @param \WC_Order $order Paid order.
+	 */
+	public static function queue_describe( \WC_Order $order ): void {
+		if ( '' === (string) $order->get_meta( '_stripe_intent_id' ) ) {
+			return;
+		}
+		if ( function_exists( 'as_enqueue_async_action' ) ) {
+			as_enqueue_async_action( self::DESCRIBE_HOOK, [ 'order_id' => $order->get_id() ], 'cucp' );
+			return;
+		}
+		self::run_describe( $order->get_id() );
+	}
+
+	/**
+	 * Action Scheduler callback for DESCRIBE_HOOK (see run_describe).
+	 *
+	 * @param int $order_id Order id.
+	 */
+	public static function describe_job( $order_id ): void {
+		self::run_describe( (int) $order_id );
+	}
+
+	/**
+	 * Add a paid order's details to the PaymentIntent it was paid with
+	 * (the order's _stripe_intent_id, set only when it was marked paid).
+	 *
+	 * @param int $order_id Order id.
+	 * @return bool Whether Stripe saved them.
+	 */
+	public static function run_describe( $order_id ): bool {
+		$order = PaymentHandler::fresh_order( (int) $order_id );
+		if ( null === $order ) {
+			return false;
+		}
+		$intent_id = (string) $order->get_meta( '_stripe_intent_id' );
+		if ( '' === $intent_id || ! ( new self() )->is_available() ) {
+			return false;
+		}
+		return self::describe_intent( $intent_id, $order, (string) $order->get_meta( '_cucp_session_id' ) );
+	}
+
+	/**
 	 * Add an order's details (payment_details) to its PaymentIntent. The idempotency key is
 	 * derived from the PaymentIntent and the exact parameters sent, so every retry with that key
 	 * sends identical parameters (Stripe refuses a key reused with others), and other details get
@@ -1251,6 +1301,9 @@ class PaymentHandler {
 		// "Charged after release" alert: the merchant can dismiss it per order (e.g. after a refund).
 		add_filter( 'woocommerce_order_actions', [ $this, 'add_order_actions' ], 10, 2 );
 		add_action( 'woocommerce_order_action_cucp_dismiss_charge_alert', [ $this, 'dismiss_charge_alert' ] );
+
+		// Stripe order details, added after the /complete answer.
+		add_action( StripePaymentAdapter::DESCRIBE_HOOK, [ StripePaymentAdapter::class, 'describe_job' ] );
 	}
 
 	/**
@@ -1363,6 +1416,67 @@ class PaymentHandler {
 	}
 
 	/**
+	 * Billing address fields a payment handler requires that the instrument lacks. Google Pay with
+	 * billing_address_required and format FULL needs the street, city, postal code and country;
+	 * format MIN needs the postal code and country (names come from the buyer).
+	 * https://developers.google.com/pay/api/web/reference/request-objects#BillingAddressParameters
+	 *
+	 * @param string $handler_id      Payment handler id.
+	 * @param array  $billing_address Sanitized billing address (UCP postal fields).
+	 * @return string[] Missing UCP field names ([] when complete or not required).
+	 */
+	public static function missing_billing_fields( string $handler_id, array $billing_address ): array {
+		$parameters = [];
+		foreach ( Discovery::get_payment_handlers() as $handlers ) {
+			foreach ( (array) $handlers as $handler ) {
+				if ( is_array( $handler ) && (string) ( $handler['id'] ?? '' ) === $handler_id ) {
+					$parameters = (array) ( $handler['config']['allowed_payment_methods'][0]['parameters'] ?? [] );
+				}
+			}
+		}
+		if ( empty( $parameters['billing_address_required'] ) ) {
+			return [];
+		}
+		$format   = strtoupper( (string) ( $parameters['billing_address_parameters']['format'] ?? 'MIN' ) );
+		$required = 'FULL' === $format
+			? [ 'street_address', 'address_locality', 'postal_code', 'address_country' ]
+			: [ 'postal_code', 'address_country' ];
+		/**
+		 * Filter the billing address fields a /complete must carry.
+		 *
+		 * @param string[] $required   UCP postal address field names.
+		 * @param string   $handler_id Payment handler id.
+		 */
+		$required = (array) apply_filters( 'cucp_required_billing_fields', $required, $handler_id );
+		return array_values(
+			array_filter(
+				$required,
+				static fn( $field ): bool => '' === trim( (string) ( $billing_address[ $field ] ?? '' ) )
+			)
+		);
+	}
+
+	/**
+	 * The instrument a /complete request pays with: the one marked `selected`, else the first.
+	 *
+	 * @param array $complete_payload /complete request body.
+	 * @return array{0: int, 1: array} Its index in payment.instruments[] and the instrument ([] if none).
+	 */
+	public static function primary_instrument( array $complete_payload ): array {
+		$instruments = $complete_payload['payment']['instruments'] ?? [];
+		if ( ! is_array( $instruments ) || [] === $instruments ) {
+			return [ 0, [] ];
+		}
+		$instruments = array_values( $instruments );
+		foreach ( $instruments as $index => $instrument ) {
+			if ( is_array( $instrument ) && ! empty( $instrument['selected'] ) ) {
+				return [ $index, $instrument ];
+			}
+		}
+		return [ 0, is_array( $instruments[0] ) ? $instruments[0] : [] ];
+	}
+
+	/**
 	 * Process payment credential and create the WooCommerce Order (HPOS compatible).
 	 *
 	 * @param array $session
@@ -1381,14 +1495,7 @@ class PaymentHandler {
 			);
 		}
 
-		$primary_instrument = $instruments[0];
-		foreach ( $instruments as $instrument ) {
-			if ( is_array( $instrument ) && ! empty( $instrument['selected'] ) ) {
-				$primary_instrument = $instrument;
-				break;
-			}
-		}
-		$primary_instrument = is_array( $primary_instrument ) ? $primary_instrument : [];
+		[ $instrument_index, $primary_instrument ] = self::primary_instrument( $complete_payload );
 		$token              = $primary_instrument['credential']['token'] ?? '';
 		$handler_id         = (string) ( $primary_instrument['handler_id'] ?? '' );
 		$billing_address    = isset( $primary_instrument['billing_address'] ) && is_array( $primary_instrument['billing_address'] )
@@ -1424,12 +1531,40 @@ class PaymentHandler {
 				'handler_id' => (string) $handler_id,
 			] );
 
+			// Nothing was charged and the gateway may be back on the next try: recoverable, and not
+			// replayed for a retry with the same Idempotency-Key.
+			Idempotency::do_not_store();
 			return [
 				'is_payment_error' => true,
 				'payload'          => $this->build_payment_error_payload(
 					'payment_failed',
-					__( 'Payment could not be processed.', 'coalition-google-ucp' ),
-					'unrecoverable'
+					__( 'Payment could not be processed and nothing was charged. Try again.', 'coalition-google-ucp' ),
+					UcpMessages::SEVERITY_RECOVERABLE
+				),
+			];
+		}
+
+		// The handler asks Google Pay for a billing address: without its required fields no order is
+		// created and nothing is charged. The agent can send it again (missing_billing_info).
+		$missing = self::missing_billing_fields( $handler_id, $billing_address );
+		if ( [] !== $missing ) {
+			$this->logger->warning( 'Billing address missing or incomplete at /complete; not charged', [ 'session_id' => $session['id'] ?? '', 'missing' => implode( ',', $missing ) ] );
+			Idempotency::do_not_store();
+			$path = sprintf( '$.payment.instruments[%d].billing_address', $instrument_index );
+			if ( 1 === count( $missing ) && [] !== $billing_address ) {
+				$path .= '.' . $missing[0];
+			}
+			return [
+				'is_payment_error' => true,
+				'payload'          => UcpMessages::error_response(
+					[
+						UcpMessages::error(
+							'missing_billing_info',
+							__( 'A billing address is required to pay. Add the billing address and try again.', 'coalition-google-ucp' ),
+							UcpMessages::SEVERITY_RECOVERABLE,
+							$path
+						),
+					]
 				),
 			];
 		}
@@ -1554,10 +1689,14 @@ class PaymentHandler {
 					'recoverable'
 				);
 			} else {
+				// A technical failure that Stripe confirmed charged nothing (an unknown outcome was
+				// handled above): the buyer can try again. Google: severity decides terminal, and
+				// unrecoverable would end the checkout. Not replayed for the same Idempotency-Key.
+				Idempotency::do_not_store();
 				$payload = $this->build_payment_error_payload(
 					'payment_failed',
-					__( 'Payment could not be processed.', 'coalition-google-ucp' ),
-					'unrecoverable'
+					__( 'Payment could not be processed and nothing was charged. Try again.', 'coalition-google-ucp' ),
+					UcpMessages::SEVERITY_RECOVERABLE
 				);
 			}
 
@@ -2071,6 +2210,9 @@ class PaymentHandler {
 			$this->logger->warning( 'Earlier succeeded PaymentIntent linked; no new charge', [ 'session_id' => $session['id'] ?? '', 'order_id' => $order->get_id() ] );
 		}
 		$order->save();
+		if ( 'stripe' === $adapter_id ) {
+			StripePaymentAdapter::queue_describe( $order );
+		}
 
 		// A payment kept after its checkout was released is now linked: clear the Overview alert.
 		$source = (int) ( $charge_result['source_order_id'] ?? 0 );

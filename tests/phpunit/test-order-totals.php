@@ -389,7 +389,7 @@ class Test_Order_Totals extends Cucp_Test_Case {
 		$data = $this->session( $this->product( '12.00' ), 1 );
 
 		$this->assertSame( [ 'subtotal', 'fulfillment', 'tax', 'total' ], array_column( $data['totals'], 'type' ) );
-		$this->assertArrayNotHasKey( 'display_text', $data['totals'][0] );
+		$this->assertSame( [ 'Subtotal', 'Shipping', 'Tax', 'Total' ], array_column( $data['totals'], 'display_text' ), 'Every line is labelled.' );
 		$this->assertSame( 1200, $data['totals'][0]['amount'] );
 		$this->assertSame( 170, array_column( $data['totals'], 'amount', 'type' )['tax'] );
 		$this->assert_parts_add_up( $data['totals'] );

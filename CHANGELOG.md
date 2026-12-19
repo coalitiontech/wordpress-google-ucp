@@ -5,6 +5,49 @@ All notable changes to Coalition Google UCP. The format follows
 [Semantic Versioning](https://semver.org/). Requirement-level detail, spec
 references and open questions are in [docs/ucp-status.md](docs/ucp-status.md).
 
+## [1.1.6] - 2026-12-19
+
+Native checkout gaps from the audit against Google's UCP checkout guide.
+No database change.
+
+### Added
+
+- **Confirmed payment instrument** in completed checkouts (/complete and
+  GET): `payment.instruments[]` with the id, handler, type, card brand, last
+  4 digits, description, card art and billing address. Never the payment
+  token or signals.
+- **Google Pay merchant ID check:** the health check fails in Production
+  when the merchant ID is empty, and saving settings in Production without
+  one shows a warning.
+- **`missing_billing_info`:** a /complete without the billing address
+  Google Pay is asked for (street, city, postal code, country) gets the
+  checkout back with a recoverable message, before any order is created or
+  anything is charged. Filter `cucp_required_billing_fields`.
+- **`quantity_invalid_limit_exceeded`:** asking for more than can be bought
+  (stock left, sold individually) gives a recoverable message on the line's
+  quantity, with the maximum. No stock at all stays `out_of_stock`.
+- **`continue_url`** on open checkouts (the product page for one item, else
+  the shop page) and on unrecoverable error responses. Filter
+  `cucp_continue_url`.
+- `display_text` on every checkout total (Subtotal, Discount, Shipping,
+  Fees, Tax, Total) and a `title` on the privacy and terms links.
+
+### Changed
+
+- **Payment errors at /complete** return the checkout with the message
+  first (HTTP 200), not a bare error response. Failures where nothing was
+  charged (no gateway, Stripe not reached) are `payment_failed` with
+  severity `recoverable` (was `unrecoverable`), and a retry with the same
+  Idempotency-Key runs again.
+- **Faster /complete:** WooCommerce order emails are queued and sent after
+  the answer (filter `cucp_defer_emails`), and the Stripe update that adds
+  the order details to the payment runs in the background once the order is
+  paid (Action Scheduler hook `cucp_describe_payment`). Shipping details
+  still go on the confirm call. Declined attempts no longer get order
+  details in Stripe.
+- Google Pay `allowed_auth_methods` is `PAN_ONLY` only, as Google's handler
+  config lists (filter `cucp_gpay_handler_config` still applies).
+
 ## [1.1.5] - 2026-12-19
 
 Google UCP orders are easy to find in Stripe and WooCommerce, and 401

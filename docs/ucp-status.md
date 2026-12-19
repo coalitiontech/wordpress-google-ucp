@@ -192,12 +192,16 @@ Order is by launch risk: money safety first, then what Google needs to call you 
 - ~~`Idempotency-Key` table for POST/PUT~~ Done 2026-12-18 (moved before launch: the conformance suite tests it).
 
 **Post-merge follow-ups (review round 5, Low findings and nits, logged 2026-12-19):**
-- Transient failures (`intent_lookup_failed`, `intent_create_failed`, `intent_not_saved`, `gateway_unavailable`) answer `payment_failed` + `unrecoverable`. Nothing was charged and a retry is safe: make them recoverable.
+- ~~Transient failures (`intent_lookup_failed`, `intent_create_failed`, `intent_not_saved`, `gateway_unavailable`) answer `payment_failed` + `unrecoverable`.~~ Done in 1.1.6: `recoverable`, and not replayed for the same Idempotency-Key.
 - `recover_stuck_session()` ignores the return value of `advance_payment_attempt()`. If it returns 0 the session is released on the old attempt and the next /complete gets one needless unrecoverable failure (no money risk).
 - `cucp_needs_merchant` entries are cleared only in `recover_stuck_session`; entries for sessions that retention deletes stay. Clear them in retention.
 - `charged_after_release_orders()` limit of 200 counts orders already linked; on a long-running store older open alerts can drop out of the list.
 - Offer Tools-tab Release only for sessions older than the lock timeout (optional; finding 3 removed the wrong note).
 - Lookup budget: `cucp_stripe_lookup_seconds` (up to 60 s) plus the 70 s confirm can exceed the 90 s charge budget. Cap the fetch after a refused confirm by the time left.
+
+**Follow-ups from the native-checkout audit (logged 2026-12-19, not in 1.1.6):**
+- `context.address_country` (audit item 12): Google's platform can send the buyer's country in the checkout `context` before an address exists. Use it for the first price and tax estimate (and eligibility) when no shipping address is known yet.
+- Minor: 401 answers for signature errors (`SignatureVerifier`, when "Required" or a bad signature) should carry a `WWW-Authenticate` header too, like the credential 401s since 1.1.5 (RFC 9110 section 11.6.1). Which scheme fits a signature failure (`Bearer` with `error="invalid_request"`, or a `Signature` challenge) is to be decided.
 
 **Phase 2: nice to have:** settings export/import, multisite, health/analytics dashboard, tax-inclusive edge cases.
 
@@ -218,6 +222,7 @@ Dropped from the earlier plan (out of scope): cart, identity linking, loyalty, c
 11. **Confirm with Google (launch blocker): which auth header Google sends.** Google's authentication guide allows an API key in `X-API-Key` or OAuth 2.0 (recommended) sent as `Authorization: Bearer <access token>`. Both are accepted now (review round 3). Confirm with Google which one its platform will use for this merchant and, for OAuth, the token URL and client credentials to register. If it is Bearer, check that the host passes the `Authorization` header through to PHP.
 12. **Confirm with Google: do digital orders skip "shipped"?** Google's order-lifecycle guide requires shipped (with tracking number and URL) before delivered and says nothing about digital orders. Today a digital order (no shipping address or shipping line) gets "created", then "delivered" without "shipped" when it is marked completed (class-order-webhooks.php, on_order_completed). Ask whether Google accepts that, or expects something else.
 13. **Confirm with Google: shipping line type, `fulfillment` or `fee`?** The native-checkout-api page (2026-04-08) shows shipping as `{"type": "fulfillment", "display_text": "Shipping"}`, but the order-lifecycle examples show it as `{"type": "fee", "display_text": "Shipping"}`. Checkout and order webhooks both send `fulfillment` today (labelled "Shipping" in tax-inclusive stores). Ask which type Google expects on the order entity.
+14. **Confirm with Google: `ready_for_payment` and `error` statuses.** Google's checkout overview lists the statuses `ready_for_payment` and `error`, which ucp.dev 2026-04-08 does not have (incomplete, requires_escalation, ready_for_complete, complete_in_progress, completed, canceled). Decision 2026-12-19: keep the ucp.dev statuses (a checkout that can be paid is `ready_for_complete`; errors with no checkout use `ucp.status: error`). Ask Google whether its platform expects either value.
 
 ## 7. Sample supplementary feed rows
 
@@ -271,9 +276,26 @@ Settings, keys, tables and sessions are kept: deactivation only flushes the rewr
 
 ## 10. Change log
 
+### 2026-12-19: native checkout gaps from the audit (branch `feat/native-checkout-v116`, version 1.1.6)
+
+Reference: https://developers.google.com/merchant/ucp/implementation/2026-04-08/native-checkout-api, https://developers.google.com/merchant/ucp/guides/overview/error-codes, https://ucp.dev/2026-04-08/specification/checkout/. No database change (new values live in the encrypted session payload).
+
+- Completed checkouts echo the confirmed instrument in `payment.instruments[]` (/complete and GET): id, handler_id, type, `selected`, display (brand, description, last 4 digits, HTTPS card art) and billing address; never the credential, its token or signals (`Checkout::confirmed_instrument`, stored by `SessionManager::mark_completed`).
+- Google Pay merchant ID: the health check fails in Production without one (warning in test mode), and saving General or Payments in Production without one shows a warning (`Diagnostics::google_pay_merchant_check`, `Settings::missing_merchant_id_text`).
+- Payment errors at /complete return the checkout (HTTP 200, `ucp.status` success) with the message first, not an error response (`RestApi::checkout_with_messages`). Failures where nothing was charged (no gateway, Stripe unreachable before the confirm) are `payment_failed` + `recoverable` and are not replayed for the same Idempotency-Key.
+- WooCommerce emails for a /complete request are deferred (`woocommerce_defer_transactional_emails`, `DeferredEmails`) and sent after the answer by WooCommerce's queue; filter `cucp_defer_emails`.
+- The Stripe order-details update runs in the background after the order is paid (Action Scheduler `cucp_describe_payment`); shipping stays on the confirm.
+- Google Pay `allowed_auth_methods` is `["PAN_ONLY"]`.
+- `missing_billing_info` (recoverable, path `$.payment.instruments[n].billing_address[.field]`) when the instrument lacks the billing fields the handler requires (FULL: street, city, postal code, country; filter `cucp_required_billing_fields`), before any order or charge.
+- `quantity_invalid_limit_exceeded` (recoverable, path `$.checkout.line_items[n].quantity`, maximum in the text) when the quantity is over what can be bought while the item is in stock; no stock left stays `out_of_stock`.
+- Every checkout total has a `display_text`; links have a `title`.
+- `continue_url` on open checkouts (product page for one item, else the shop page) and on error responses with an unrecoverable message; filter `cucp_continue_url`.
+- Logged, not done: `context.address_country` (audit item 12), `WWW-Authenticate` on signature 401s, and the `ready_for_payment` / `error` question (section 6, question 14).
+- Tests: test-native-checkout.php; test-order-attribution.php, test-checkout-pricing.php, test-order-totals.php, test-payment-handler.php, test-rest-complete.php and test-third-party-compat.php updated; the live Stripe test runs the background job.
+
 ### 2026-12-19: Stripe payment details and order attribution (branch `feat/order-attribution`, version 1.1.5; staging build 1.1.2)
 
-- Stripe: the order's details go on the PaymentIntent in an update call (`POST /v1/payment_intents/{id}`, https://docs.stripe.com/api/payment_intents/update) between recording the PaymentIntent and the claim re-check before the confirm (`StripePaymentAdapter::describe_intent`). Description `<store name> - Google UCP order #<number>`; metadata `order_id`, `order_number`, `site_url`, `ucp_session_id`, `customer_name`, `customer_email` (the WooCommerce Stripe Gateway's key names, from its `get_metadata_from_order`; note that the gateway puts the order number in `order_id`, here `order_id` is the WooCommerce order id). Stripe merges metadata, so `cucp_session_id` stays for lookups. No `receipt_email`.
+- Stripe: the order's details go on the PaymentIntent in an update call (`POST /v1/payment_intents/{id}`, https://docs.stripe.com/api/payment_intents/update). Since 1.1.6 it runs in the background after the order is paid (Action Scheduler hook `cucp_describe_payment`, `StripePaymentAdapter::queue_describe` / `run_describe`), not during /complete; shipping stays on the confirm call. Declined attempts are no longer described. Description `<store name> - Google UCP order #<number>`; metadata `order_id`, `order_number`, `site_url`, `ucp_session_id`, `customer_name`, `customer_email` (the WooCommerce Stripe Gateway's key names, from its `get_metadata_from_order`; note that the gateway puts the order number in `order_id`, here `order_id` is the WooCommerce order id). Stripe merges metadata, so `cucp_session_id` stays for lookups. No `receipt_email`.
 - Why an update call and not the create: the create's key is per session attempt (`attempt_key`), and a retry of the same attempt can be a new order (a technical failure deletes the order without advancing the attempt). Order details in the create would send other parameters under the same key, and Stripe refuses that (https://docs.stripe.com/api/idempotent_requests). The update's key is `cucp-{pi}-d{sha256(params)}`, so one key always carries one set of parameters. Its timeout is `DETAILS_TIMEOUT` (5 s); a failure is logged without customer data and the payment goes on. A linked earlier PaymentIntent gets the new order's details too.
 - Shipping name, address and phone go in the confirm's `shipping` (https://docs.stripe.com/api/payment_intents/confirm#confirm_payment_intent-shipping). The confirm key gets `-s{sha256(shipping)}` when there is shipping; without it, it is the 1.1.1 key.
 - Orders: `created_via` `google-ucp`; Order Attribution through `woocommerce_order_save_attribution_data` (as WooCommerce's own UCP route in 11.4 does) with source type `utm`, source "Google UCP", medium `ucp` (Origin "Source: Google UCP"; the `ai_shopper` type only exists from WooCommerce 11.4, staging runs 11.3.2); never over existing attribution; filter `cucp_order_attribution`. Order note `Placed via Google UCP (session <id>)`. Orders list filter `cucp_origin=google-ucp` (`_cucp_session_id` exists), for HPOS and the posts table.

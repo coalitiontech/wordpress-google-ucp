@@ -38,12 +38,14 @@ class Test_Rest_Complete extends Cucp_Test_Case {
 		$data     = $response->get_data();
 
 		$this->assertSame( 200, $response->get_status(), 'Payment errors must be HTTP 200.' );
-		$this->assertSame( 'error', $data['ucp']['status'] );
+		$this->assertSame( 'success', $data['ucp']['status'], 'The checkout exists: it is returned with the messages.' );
 		$this->assertSame( '2026-04-08', $data['ucp']['version'] );
+		$this->assertSame( $session['id'], $data['id'] );
+		$this->assertSame( SessionManager::STATUS_READY_FOR_COMPLETE, $data['status'] );
 		$this->assertCount( 1, $data['messages'] );
 		$this->assertSame( 'error', $data['messages'][0]['type'] );
 		$this->assertSame( 'payment_failed', $data['messages'][0]['code'] );
-		$this->assertSame( 'unrecoverable', $data['messages'][0]['severity'] );
+		$this->assertSame( 'recoverable', $data['messages'][0]['severity'], 'Nothing was charged.' );
 		$this->assertSame( '$.payment.instruments[0]', $data['messages'][0]['path'] );
 		$this->assertNotEmpty( $data['messages'][0]['content'] );
 
@@ -59,7 +61,10 @@ class Test_Rest_Complete extends Cucp_Test_Case {
 		$data     = $response->get_data();
 
 		$this->assertSame( 200, $response->get_status(), 'Declines must be HTTP 200.' );
-		$this->assertSame( 'error', $data['ucp']['status'] );
+		$this->assertSame( 'success', $data['ucp']['status'] );
+		$this->assertSame( $session['id'], $data['id'], 'The checkout comes back with the decline.' );
+		$this->assertSame( SessionManager::STATUS_READY_FOR_COMPLETE, $data['status'] );
+		$this->assertNotEmpty( $data['totals'] );
 		$this->assertSame( 'payment_declined', $data['messages'][0]['code'] );
 		$this->assertSame( 'recoverable', $data['messages'][0]['severity'] );
 		$this->assertSame( '$.payment.instruments[0]', $data['messages'][0]['path'] );

@@ -304,7 +304,8 @@ class Test_Third_Party_Compat extends Cucp_Test_Case {
 
 		$this->assertSame( 200, $response->get_status() );
 		$data = $response->get_data();
-		$this->assertSame( 'error', $data['ucp']['status'] ?? '' );
+		$this->assertSame( 'success', $data['ucp']['status'] ?? '' );
+		$this->assertSame( $id, $data['id'] ?? '', 'The checkout comes back with the message.' );
 		$this->assertSame( 'payment_failed', $data['messages'][0]['code'] );
 		$this->assertSame( 'recoverable', $data['messages'][0]['severity'], 'Nothing was charged: the buyer can try again.' );
 		$this->assertSame( [], WC_Stripe_API::confirms(), 'Nothing charged.' );

@@ -35,6 +35,7 @@ final class CartCalculator {
 	 * @return array{
 	 *   lines: array<string, array{unit_price: int, subtotal: int}>,
 	 *   line_problems: array<string, string>,
+	 *   line_limits: array<string, int>,
 	 *   needs_shipping: bool,
 	 *   options: array<int, array{id: string, title: string, description: string, amount: int}>,
 	 *   selected: string|null,
@@ -122,10 +123,20 @@ final class CartCalculator {
 		// Items. add_to_cart() applies WooCommerce's purchasable, stock and quantity rules.
 		$keys     = [];
 		$problems = [];
+		$limits   = [];
 		foreach ( $line_items as $item ) {
 			$product = wc_get_product( (int) $item['product_id'] );
 			if ( ! $product ) {
 				$problems[ $item['id'] ] = 'item_unavailable';
+				continue;
+			}
+			// More than can be bought at once while the item is in stock (stock left, sold
+			// individually): the buyer can lower the quantity. Checked first, because WooCommerce
+			// silently caps a sold-individually item at 1 instead of refusing it.
+			$max = (int) $product->get_max_purchase_quantity();
+			if ( $product->is_purchasable() && $product->is_in_stock() && $max > 0 && (int) $item['quantity'] > $max ) {
+				$problems[ $item['id'] ] = 'quantity_invalid_limit_exceeded';
+				$limits[ $item['id'] ]   = $max;
 				continue;
 			}
 			wc_clear_notices();
@@ -275,6 +286,7 @@ final class CartCalculator {
 		return [
 			'lines'          => $lines,
 			'line_problems'  => $problems,
+			'line_limits'    => $limits,
 			'needs_shipping' => $needs_shipping,
 			'options'        => $options,
 			'selected'       => $selected,
