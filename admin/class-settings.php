@@ -198,6 +198,17 @@ class Settings {
 					'help'  => __( 'How long an OAuth access token issued to Google stays valid (expires_in). Google requests a new one when it expires. Default 3600.', 'coalition-google-ucp' ),
 					'ref'   => $docs . 'guides/overview/authentication',
 				],
+				'signature_verification' => [
+					'label'   => __( 'Request signature verification', 'coalition-google-ucp' ),
+					'type'    => 'select',
+					'options' => [
+						'off'          => __( 'Off (default): signatures are not checked', 'coalition-google-ucp' ),
+						'when_present' => __( 'Verify when present: reject invalid signatures, allow unsigned requests', 'coalition-google-ucp' ),
+						'required'     => __( 'Required: reject unsigned requests too', 'coalition-google-ucp' ),
+					],
+					'help'    => __( 'Google can sign its requests (RFC 9421 HTTP Message Signatures, ES256). The keys come from the platform profile named in the UCP-Agent header, fetched only from the trusted platform hosts (General tab); every key in the profile is trusted and cached for the profile\'s Cache-Control max-age (at most 24 hours). An unknown key or a failed check re-fetches the profile once before the request is rejected. This is checked in addition to the API key or OAuth token: a request must pass both. Try "Verify when present" first and check the result on the Overview tab before choosing "Required".', 'coalition-google-ucp' ),
+					'ref'     => 'https://ucp.dev/2026-04-08/specification/signatures/',
+				],
 			],
 			'cucp_capabilities' => [
 				'cap_fulfillment' => [

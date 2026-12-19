@@ -85,6 +85,12 @@ class Auth {
 			);
 		}
 
+		// Signed requests (RFC 9421), per the Security tab: checked in addition to the credential.
+		$signature = SignatureVerifier::verify( $request );
+		if ( is_wp_error( $signature ) ) {
+			return $signature;
+		}
+
 		// Version negotiation: the platform profile in UCP-Agent must declare a supported version.
 		return AgentProfile::validate( $request );
 	}
