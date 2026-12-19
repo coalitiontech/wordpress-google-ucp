@@ -856,9 +856,11 @@ class SessionManager {
 	 *
 	 * @param string $session_id Session id.
 	 * @param int    $order_id   WooCommerce order id.
+	 * @param array  $instrument The confirmed payment instrument, public part only
+	 *                           (Checkout::confirmed_instrument); [] when not known.
 	 * @return bool
 	 */
-	public function mark_completed( string $session_id, int $order_id ): bool {
+	public function mark_completed( string $session_id, int $order_id, array $instrument = [] ): bool {
 		global $wpdb;
 
 		$session = $this->get_session( $session_id );
@@ -868,6 +870,10 @@ class SessionManager {
 
 		$session['status']   = self::STATUS_COMPLETED;
 		$session['order_id'] = $order_id;
+		if ( [] !== $instrument ) {
+			// Kept in the encrypted payload (billing address is personal data), shown on GET.
+			$session['payment_instrument'] = Checkout::confirmed_instrument( $instrument );
+		}
 
 		// Only the claim holder completes: a session that is not complete_in_progress is left as is.
 		$done = $this->guarded_write( $session_id, self::STATUS_COMPLETED, $session, [ self::STATUS_COMPLETE_IN_PROGRESS ], $order_id );

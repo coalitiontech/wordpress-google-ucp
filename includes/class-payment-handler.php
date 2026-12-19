@@ -1363,6 +1363,26 @@ class PaymentHandler {
 	}
 
 	/**
+	 * The instrument a /complete request pays with: the one marked `selected`, else the first.
+	 *
+	 * @param array $complete_payload /complete request body.
+	 * @return array{0: int, 1: array} Its index in payment.instruments[] and the instrument ([] if none).
+	 */
+	public static function primary_instrument( array $complete_payload ): array {
+		$instruments = $complete_payload['payment']['instruments'] ?? [];
+		if ( ! is_array( $instruments ) || [] === $instruments ) {
+			return [ 0, [] ];
+		}
+		$instruments = array_values( $instruments );
+		foreach ( $instruments as $index => $instrument ) {
+			if ( is_array( $instrument ) && ! empty( $instrument['selected'] ) ) {
+				return [ $index, $instrument ];
+			}
+		}
+		return [ 0, is_array( $instruments[0] ) ? $instruments[0] : [] ];
+	}
+
+	/**
 	 * Process payment credential and create the WooCommerce Order (HPOS compatible).
 	 *
 	 * @param array $session
@@ -1381,15 +1401,8 @@ class PaymentHandler {
 			);
 		}
 
-		$primary_instrument = $instruments[0];
-		foreach ( $instruments as $instrument ) {
-			if ( is_array( $instrument ) && ! empty( $instrument['selected'] ) ) {
-				$primary_instrument = $instrument;
-				break;
-			}
-		}
-		$primary_instrument = is_array( $primary_instrument ) ? $primary_instrument : [];
-		$token              = $primary_instrument['credential']['token'] ?? '';
+		[ , $primary_instrument ] = self::primary_instrument( $complete_payload );
+		$token                    = $primary_instrument['credential']['token'] ?? '';
 		$handler_id         = (string) ( $primary_instrument['handler_id'] ?? '' );
 		$billing_address    = isset( $primary_instrument['billing_address'] ) && is_array( $primary_instrument['billing_address'] )
 			? SessionManager::sanitize_address( $primary_instrument['billing_address'] )

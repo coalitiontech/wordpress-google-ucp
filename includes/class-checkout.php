@@ -88,6 +88,13 @@ final class Checkout {
 			$response['expires_at'] = (string) $session['expires_at'];
 		}
 
+		// The confirmed instrument (Google: "echoing instrument metadata and billing address, without
+		// the sensitive credential token or signals").
+		// (see https://developers.google.com/merchant/ucp/implementation/2026-04-08/native-checkout-api ).
+		if ( SessionManager::STATUS_COMPLETED === $session['status'] && ! empty( $session['payment_instrument'] ) && is_array( $session['payment_instrument'] ) ) {
+			$response['payment'] = [ 'instruments' => [ self::confirmed_instrument( $session['payment_instrument'] ) ] ];
+		}
+
 		if ( SessionManager::STATUS_COMPLETED === $session['status'] && ! empty( $session['order_id'] ) ) {
 			$order = wc_get_order( (int) $session['order_id'] );
 			if ( $order ) {
@@ -100,6 +107,51 @@ final class Checkout {
 		}
 
 		return $response;
+	}
+
+	/**
+	 * The public part of a payment instrument from /complete: id, handler_id, type, selected,
+	 * display (brand, last_digits, description, card_art) and billing_address. Never the
+	 * credential, its token, or signals; unknown keys are dropped.
+	 *
+	 * @param array $instrument Instrument as sent (or as stored).
+	 * @return array
+	 */
+	public static function confirmed_instrument( array $instrument ): array {
+		$clean = [];
+		foreach ( [ 'id', 'handler_id', 'type' ] as $key ) {
+			if ( isset( $instrument[ $key ] ) && is_scalar( $instrument[ $key ] ) && '' !== (string) $instrument[ $key ] ) {
+				$clean[ $key ] = sanitize_text_field( (string) $instrument[ $key ] );
+			}
+		}
+		$clean['selected'] = true;
+
+		$display = isset( $instrument['display'] ) && is_array( $instrument['display'] ) ? $instrument['display'] : [];
+		$shown   = [];
+		foreach ( [ 'brand', 'description' ] as $key ) {
+			if ( isset( $display[ $key ] ) && is_scalar( $display[ $key ] ) && '' !== (string) $display[ $key ] ) {
+				$shown[ $key ] = sanitize_text_field( (string) $display[ $key ] );
+			}
+		}
+		$digits = isset( $display['last_digits'] ) && is_scalar( $display['last_digits'] ) ? preg_replace( '/\D/', '', (string) $display['last_digits'] ) : '';
+		if ( '' !== $digits ) {
+			$shown['last_digits'] = substr( (string) $digits, -4 ); // Never more than the last four.
+		}
+		$art = isset( $display['card_art'] ) && is_string( $display['card_art'] ) ? esc_url_raw( $display['card_art'], [ 'https' ] ) : '';
+		if ( '' !== $art ) {
+			$shown['card_art'] = $art;
+		}
+		if ( [] !== $shown ) {
+			$clean['display'] = $shown;
+		}
+
+		if ( isset( $instrument['billing_address'] ) && is_array( $instrument['billing_address'] ) ) {
+			$billing = SessionManager::sanitize_address( $instrument['billing_address'] );
+			if ( [] !== $billing ) {
+				$clean['billing_address'] = $billing;
+			}
+		}
+		return $clean;
 	}
 
 	/**

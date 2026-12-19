@@ -431,7 +431,7 @@ class RestApi {
 			return new \WP_REST_Response( $completion_result['payload'], 200 );
 		}
 
-		$this->session_manager->mark_completed( $session_id, (int) $completion_result['order_id'] );
+		$this->session_manager->mark_completed( $session_id, (int) $completion_result['order_id'], PaymentHandler::primary_instrument( $body )[1] );
 
 		$completed = $this->session_manager->get_session( $session_id );
 		if ( is_wp_error( $completed ) ) {
