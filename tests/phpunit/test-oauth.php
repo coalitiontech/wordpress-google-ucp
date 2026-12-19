@@ -7,6 +7,7 @@
  * @package Coalition\GoogleUCP
  */
 
+use Coalition\GoogleUCP\Admin\Settings;
 use Coalition\GoogleUCP\OAuth;
 use Coalition\GoogleUCP\Secrets;
 
@@ -145,6 +146,47 @@ class Test_OAuth extends Cucp_Test_Case {
 		$this->set_settings( [ 'oauth_token_lifetime' => 600 ] );
 		$response = $this->token_request( [ 'grant_type' => 'client_credentials' ], 'form', $this->client['client_id'] . ':' . $this->client['client_secret'] );
 		$this->assertSame( 600, $response->get_data()['expires_in'] );
+	}
+
+	public function test_token_lifetime_saved_from_the_security_tab_form_reaches_the_token_endpoint(): void {
+		$user = self::factory()->user->create( [ 'role' => 'administrator' ] );
+		get_user_by( 'id', $user )->add_cap( 'manage_woocommerce' );
+		wp_set_current_user( $user );
+		$settings = new Settings();
+		$settings->register_settings();
+
+		// The field is in the Security tab's options.php form, under the cucp_auth option.
+		$_GET['tab'] = 'security';
+		ob_start();
+		$settings->render_page();
+		$html = (string) ob_get_clean();
+		unset( $_GET['tab'] );
+		$this->assertMatchesRegularExpression( '#<form method="post" action="options.php">(?:(?!</form>).)*name="cucp_auth\[oauth_token_lifetime\]"#s', $html, 'The lifetime field posts to options.php.' );
+		$this->assertStringContainsString( "name='option_page' value='cucp_auth'", $html );
+
+		$basic = $this->client['client_id'] . ':' . $this->client['client_secret'];
+		$cases = [
+			'300'    => 300,
+			'100'    => 300,
+			'999999' => DAY_IN_SECONDS,
+			''       => DAY_IN_SECONDS,
+		];
+		foreach ( $cases as $posted => $expected ) {
+			// What options.php does with the posted form: option_page, then update_option() (sanitized).
+			$_POST = [ 'option_page' => 'cucp_auth' ];
+			update_option(
+				'cucp_auth',
+				[
+					'oauth_token_lifetime'   => (string) $posted,
+					'signature_verification' => 'off',
+				]
+			);
+			$_POST = [];
+
+			$this->assertSame( $expected, get_option( 'cucp_auth' )['oauth_token_lifetime'], "Stored for '$posted'." );
+			$response = $this->token_request( [ 'grant_type' => 'client_credentials' ], 'form', $basic );
+			$this->assertSame( $expected, $response->get_data()['expires_in'], "expires_in for '$posted' (an empty field keeps the stored value)." );
+		}
 	}
 
 	public function test_x_api_key_keeps_working_and_either_credential_is_enough(): void {
