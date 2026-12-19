@@ -215,6 +215,101 @@ class Test_Stripe_Live extends Cucp_Test_Case {
 		$this->assertCount( 1, $this->intents_for( $session['id'] ), 'No second PaymentIntent.' );
 	}
 
+	public function test_order_details_reach_stripe_and_same_key_retries_are_accepted(): void {
+		update_option( 'blogname', 'Laser &amp; Co' );
+		$product = $this->create_virtual_product();
+		$session = Plugin::instance()->session_manager->create_session(
+			[
+				'line_items' => [
+					[
+						'item'     => [ 'id' => (string) $product->get_id() ],
+						'quantity' => 1,
+					],
+				],
+				'buyer'      => [
+					'email'      => 'ucp-live-test@example.org',
+					'first_name' => 'Live',
+					'last_name'  => 'Tester',
+				],
+			]
+		);
+		// Every POST to Stripe, to replay it with the same idempotency key afterwards.
+		$posts = [];
+		$spy   = static function ( $args, $url ) use ( &$posts ) {
+			if ( 'POST' === ( $args['method'] ?? '' ) && 'api.stripe.com' === wp_parse_url( (string) $url, PHP_URL_HOST ) ) {
+				$posts[] = [ (string) $url, $args ];
+			}
+			return $args;
+		};
+		add_filter( 'http_request_args', $spy, 999, 2 );
+		$data = $this->complete( $session['id'], $this->gpay( 'tok_visa' ) );
+		remove_filter( 'http_request_args', $spy, 999 );
+
+		$this->assertSame( 'completed', $data['status'] );
+		$order  = wc_get_order( (int) $data['order']['id'] );
+		$intent = WC_Stripe_API::retrieve( 'payment_intents/' . $order->get_meta( StripePaymentAdapter::INTENT_META ) );
+		$this->assertSame( 'succeeded', (string) $intent->status );
+		$this->assertSame( 'Laser & Co - Google UCP order #' . $order->get_order_number(), (string) $intent->description );
+		$metadata = (array) $intent->metadata;
+		$this->assertSame( (string) $order->get_id(), $metadata['order_id'] ?? '' );
+		$this->assertSame( (string) $order->get_order_number(), $metadata['order_number'] ?? '' );
+		$this->assertSame( get_site_url(), $metadata['site_url'] ?? '' );
+		$this->assertSame( $session['id'], $metadata['ucp_session_id'] ?? '' );
+		$this->assertSame( $session['id'], $metadata['cucp_session_id'] ?? '' );
+		$this->assertSame( 'Live Tester', $metadata['customer_name'] ?? '' );
+		$this->assertSame( 'ucp-live-test@example.org', $metadata['customer_email'] ?? '' );
+		$this->assertEmpty( $intent->receipt_email ?? null, 'No Stripe receipt email.' );
+		ksort( $metadata );
+		fwrite( STDOUT, "\n[live] " . $intent->id . ' status=' . $intent->status . "\n[live] description: " . $intent->description . "\n[live] metadata: " . wp_json_encode( $metadata, JSON_UNESCAPED_SLASHES ) . "\n[live] receipt_email: " . wp_json_encode( $intent->receipt_email ?? null ) . "\n" );
+
+		// Retries with the same keys: Stripe replays its saved answer (no idempotency_error).
+		$replayed = 0;
+		foreach ( $posts as [ $url, $args ] ) {
+			$path = (string) wp_parse_url( $url, PHP_URL_PATH );
+			if ( str_ends_with( $path, '/confirm' ) ) {
+				continue;
+			}
+			$response = wp_remote_request( $url, $args );
+			$body     = json_decode( (string) wp_remote_retrieve_body( $response ) );
+			$this->assertEmpty( $body->error ?? null, 'Retry of ' . $path . ' with the same key refused.' );
+			$this->assertSame( 'true', (string) wp_remote_retrieve_header( $response, 'idempotent-replayed' ), $path . ' was not replayed.' );
+			++$replayed;
+			fwrite( STDOUT, '[live] retry with the same key: POST ' . $path . " -> replayed, no error\n" );
+		}
+		$this->assertSame( 2, $replayed, 'Create and details update replayed.' );
+		$this->assertCount( 1, $this->intents_for( $session['id'] ), 'Still one PaymentIntent.' );
+	}
+
+	public function test_shipping_reaches_stripe_on_the_confirm(): void {
+		$session = $this->create_ready_session();
+		$order   = wc_create_order();
+		$order->update_meta_data( '_cucp_session_id', $session['id'] );
+		$order->set_address(
+			[
+				'first_name' => 'Live',
+				'last_name'  => 'Tester',
+				'address_1'  => '1 Test Street',
+				'city'       => 'Los Angeles',
+				'state'      => 'CA',
+				'postcode'   => '90012',
+				'country'    => 'US',
+			],
+			'shipping'
+		);
+		$order->set_billing_email( 'ucp-live-test@example.org' );
+		$order->set_currency( 'USD' );
+		$order->set_total( 25 );
+		$order->save();
+
+		$result = ( new StripePaymentAdapter() )->charge( $this->gpay( 'tok_visa' ), 25.0, 'USD', $order, [ 'session_id' => $session['id'] ] );
+		$this->assertTrue( $result['success'] );
+		$intent = WC_Stripe_API::retrieve( 'payment_intents/' . $order->get_meta( StripePaymentAdapter::INTENT_META ) );
+		$this->assertSame( 'Live Tester', (string) $intent->shipping->name );
+		$this->assertSame( 'Los Angeles', (string) $intent->shipping->address->city );
+		$this->assertSame( 'US', (string) $intent->shipping->address->country );
+		fwrite( STDOUT, "\n[live] " . $intent->id . ' shipping: ' . wp_json_encode( $intent->shipping, JSON_UNESCAPED_SLASHES ) . "\n" );
+	}
+
 	public function test_a_payment_intent_left_unconfirmed_is_cancelled_before_a_new_attempt(): void {
 		$session = $this->create_ready_session();
 		// The confirm never reaches Stripe (network error before sending).

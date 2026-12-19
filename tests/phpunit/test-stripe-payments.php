@@ -89,8 +89,10 @@ class Test_Stripe_Payments extends Cucp_Test_Case {
 		$this->assertSame( 'ch_stub_1', $order->get_transaction_id() );
 		$this->assertSame( 'pi_stub_1', $order->get_meta( '_stripe_intent_id' ) );
 
-		// Created unconfirmed (no payment method, no charge), its id saved, then confirmed.
-		$this->assertCount( 2, WC_Stripe_API::$calls );
+		// Created unconfirmed (no payment method, no charge), its id saved, the order's details
+		// added (no money moves), then confirmed.
+		$this->assertCount( 3, WC_Stripe_API::$calls );
+		$this->assertSame( 'payment_intents/pi_stub_1', WC_Stripe_API::$calls[1][0] );
 		[ $api, $request, $key ] = WC_Stripe_API::$calls[0];
 		$this->assertSame( 'payment_intents', $api );
 		$this->assertSame( 2500, $request['amount'] );
@@ -100,7 +102,7 @@ class Test_Stripe_Payments extends Cucp_Test_Case {
 		$this->assertSame( $session['id'], $request['metadata']['cucp_session_id'] );
 		$this->assertArrayNotHasKey( 'receipt_email', $request );
 		$this->assertStringStartsWith( 'cucp-' . $session['id'] . '-a1-', $key );
-		[ $api, $request, $confirm_key ] = WC_Stripe_API::$calls[1];
+		[ $api, $request, $confirm_key ] = WC_Stripe_API::$calls[2];
 		$this->assertSame( 'payment_intents/pi_stub_1/confirm', $api );
 		$this->assertSame( 'tok_ok', $request['payment_method_data']['card']['token'] );
 		$this->assertSame( 'true', $request['error_on_requires_action'] );
@@ -210,7 +212,9 @@ class Test_Stripe_Payments extends Cucp_Test_Case {
 		$this->assertSame( 'ch_prev', $order->get_transaction_id() );
 		$this->assertSame( 'pi_prev', $order->get_meta( '_stripe_intent_id' ) );
 		$this->assertNotEmpty( $order->get_meta( '_cucp_reused_payment_intent' ) );
-		$this->assertCount( 0, WC_Stripe_API::$calls, 'No second charge.' );
+		$this->assertCount( 0, WC_Stripe_API::creates(), 'No second charge.' );
+		$this->assertCount( 0, WC_Stripe_API::confirms(), 'No second charge.' );
+		$this->assertSame( [ 'payment_intents/pi_prev' ], array_column( WC_Stripe_API::$calls, 0 ), 'Only the new order\'s details.' );
 		$this->assertSame( 'cancelled', wc_get_order( $prior->get_id() )->get_status(), 'Superseded unpaid order is cancelled.' );
 	}
 

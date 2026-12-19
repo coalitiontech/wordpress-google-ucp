@@ -166,6 +166,7 @@ final class Plugin {
 			$this->settings    = new Admin\Settings();
 			$this->diagnostics = new Admin\Diagnostics( $this->discovery, $this->auth );
 			new Admin\ProductFields();
+			new Admin\OrderListFilter();
 		}
 	}
 
