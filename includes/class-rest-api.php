@@ -214,6 +214,7 @@ class RestApi {
 		if ( ! str_starts_with( (string) $request->get_route(), '/' . self::REST_NAMESPACE . '/' ) ) {
 			return $response;
 		}
+		$this->add_www_authenticate( $response, $request );
 		$data = $response->get_data();
 		if ( is_array( $data ) && isset( $data['code'], $data['message'] ) ) {
 			$response->set_data(
@@ -224,6 +225,31 @@ class RestApi {
 			);
 		}
 		return $response;
+	}
+
+	/**
+	 * WWW-Authenticate on a 401 from a UCP route (RFC 6750 section 3): `Bearer realm="ucp"`, with
+	 * `error="invalid_token"` when the request carried a bearer token (invalid or expired). A
+	 * header already set is kept (the token endpoint answers `Basic realm="ucp"` itself).
+	 * https://www.rfc-editor.org/rfc/rfc6750#section-3
+	 *
+	 * @param \WP_HTTP_Response $response Response (status 400 or more).
+	 * @param \WP_REST_Request  $request  Request.
+	 */
+	private function add_www_authenticate( $response, \WP_REST_Request $request ): void {
+		if ( 401 !== $response->get_status() ) {
+			return;
+		}
+		foreach ( array_keys( $response->get_headers() ) as $name ) {
+			if ( 'www-authenticate' === strtolower( (string) $name ) ) {
+				return;
+			}
+		}
+		$value = 'Bearer realm="ucp"';
+		if ( '' !== OAuth::bearer_token( $request ) ) {
+			$value .= ', error="invalid_token"';
+		}
+		$response->header( 'WWW-Authenticate', $value );
 	}
 
 	/**

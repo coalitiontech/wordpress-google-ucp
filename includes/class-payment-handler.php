@@ -108,6 +108,18 @@ class StripePaymentAdapter implements PaymentAdapterInterface {
 	public const LOOKUP_SECONDS = 20;
 
 	/**
+	 * Seconds the call that adds the order's details to a PaymentIntent may take. It moves no
+	 * money and a failure is only logged, so it must not use up the checkout's time.
+	 */
+	public const DETAILS_TIMEOUT = 5;
+
+	/**
+	 * Longest Stripe metadata value (characters).
+	 * https://docs.stripe.com/metadata
+	 */
+	private const METADATA_MAX = 500;
+
+	/**
 	 * Unix time after which Stripe lookups stop (0 = no lookup running).
 	 *
 	 * @var int
@@ -779,6 +791,8 @@ class StripePaymentAdapter implements PaymentAdapterInterface {
 			// was deleted or trashed), are checked by id.
 			$existing = self::lookup_orders_payment( $session_id, $prior, $amount_minor, $currency, $attempt );
 			if ( 'succeeded' === $existing['state'] && isset( $existing['intent'] ) ) {
+				// Linked to this order: its details replace those of the order that first used it.
+				self::describe_intent( (string) ( $existing['intent']->id ?? '' ), $order, $session_id );
 				return self::success( $existing['intent'], $currency, true ) + [ 'source_order_id' => (int) ( $existing['order_id'] ?? 0 ) ];
 			}
 			if ( 'unconfirmed' === $existing['state'] ) {
@@ -853,6 +867,11 @@ class StripePaymentAdapter implements PaymentAdapterInterface {
 			return self::failure( 'intent_not_saved', __( 'The payment could not be started.', 'coalition-google-ucp' ), false );
 		}
 
+		// 3b. This order's details (description, metadata), in their own update call: the create
+		// above must stay the same for every retry of the attempt, and a retry can be a new order
+		// with another number. Moves no money; a failure is logged and the payment goes on.
+		self::describe_intent( $intent_id, $order, $session_id );
+
 		// 4. Last check right before money moves: the caller still holds the checkout, with time left
 		// for the whole confirm call (review round 3, finding 1).
 		$can_charge = $extra_params['can_charge'] ?? null;
@@ -872,9 +891,17 @@ class StripePaymentAdapter implements PaymentAdapterInterface {
 				'card' => [ 'token' => $card_token ],
 			];
 		}
+		// Shipping name and address, for Stripe Radar (as the Stripe plugin sends them).
+		$shipping = self::shipping_details( $order );
+		if ( [] !== $shipping ) {
+			$confirm['shipping'] = $shipping;
+		}
 		// A PaymentIntent can succeed only once, so a confirm can never charge twice; the key makes
-		// a repeated confirm with the same card return the same answer.
-		$confirm_key = $idempotency_key . '-c' . substr( hash( 'sha256', $card_token ), 0, 12 );
+		// a repeated confirm with the same card and shipping return the same answer. The key
+		// covers the shipping, so a retry with another address gets its own key, never Stripe's
+		// idempotency_error. Without shipping it is the key of version 1.1.1.
+		$confirm_key = $idempotency_key . '-c' . substr( hash( 'sha256', $card_token ), 0, 12 )
+			. ( [] === $shipping ? '' : '-s' . substr( hash( 'sha256', (string) wp_json_encode( $shipping ) ), 0, 12 ) );
 		$set_key     = static fn() => $confirm_key;
 		add_filter( 'wc_stripe_idempotency_key', $set_key, 99 );
 
@@ -962,6 +989,120 @@ class StripePaymentAdapter implements PaymentAdapterInterface {
 			return self::failure( $code, $message, false, false, 'invalid_request_error' === $type );
 		}
 		return self::failure( '' !== $status ? $code : 'intent_unreadable', $message, false, true );
+	}
+
+	/**
+	 * What the Stripe dashboard shows for a Google UCP order: a description naming the store and
+	 * the order number, and metadata under the WooCommerce Stripe Gateway's own keys where it has
+	 * them (customer_name, customer_email, site_url, order_id). No receipt_email: Stripe would send
+	 * its own receipt on top of the WooCommerce emails.
+	 *
+	 * @param \WC_Order $order      Order.
+	 * @param string    $session_id Checkout session id.
+	 * @return array{description: string, metadata: array<string, string>} PaymentIntent update parameters.
+	 */
+	public static function payment_details( \WC_Order $order, string $session_id ): array {
+		$store = trim( wp_specialchars_decode( (string) get_bloginfo( 'name' ), ENT_QUOTES ) );
+		if ( '' === $store ) {
+			$store = (string) wp_parse_url( home_url(), PHP_URL_HOST );
+		}
+		$metadata = [
+			'order_id'       => (string) $order->get_id(),
+			'order_number'   => (string) $order->get_order_number(),
+			'site_url'       => esc_url_raw( get_site_url() ),
+			'ucp_session_id' => $session_id,
+			'customer_name'  => sanitize_text_field( trim( $order->get_billing_first_name() . ' ' . $order->get_billing_last_name() ) ),
+			'customer_email' => sanitize_email( $order->get_billing_email() ),
+		];
+		return [
+			/* translators: 1: store name, 2: order number. */
+			'description' => sprintf( __( '%1$s - Google UCP order #%2$s', 'coalition-google-ucp' ), $store, $order->get_order_number() ),
+			'metadata'    => array_map( static fn( string $value ): string => mb_substr( $value, 0, self::METADATA_MAX ), $metadata ),
+		];
+	}
+
+	/**
+	 * Shipping name and address of an order, in the shape of a PaymentIntent's `shipping`
+	 * (helps Stripe Radar). Empty when the order has no shipping address or no name for it.
+	 * https://docs.stripe.com/api/payment_intents/confirm#confirm_payment_intent-shipping
+	 *
+	 * @param \WC_Order $order Order.
+	 * @return array
+	 */
+	public static function shipping_details( \WC_Order $order ): array {
+		$line1 = trim( $order->get_shipping_address_1() );
+		$name  = trim( $order->get_shipping_first_name() . ' ' . $order->get_shipping_last_name() );
+		if ( '' === $name ) {
+			$name = trim( $order->get_billing_first_name() . ' ' . $order->get_billing_last_name() );
+		}
+		if ( '' === $line1 || '' === $name ) {
+			return [];
+		}
+		$shipping = [
+			'name'    => $name,
+			'address' => array_filter(
+				[
+					'line1'       => $line1,
+					'line2'       => trim( $order->get_shipping_address_2() ),
+					'city'        => trim( $order->get_shipping_city() ),
+					'state'       => trim( $order->get_shipping_state() ),
+					'postal_code' => trim( $order->get_shipping_postcode() ),
+					'country'     => trim( $order->get_shipping_country() ),
+				],
+				static fn( string $value ): bool => '' !== $value
+			),
+		];
+		$phone = trim( $order->get_shipping_phone() );
+		if ( '' === $phone ) {
+			$phone = trim( $order->get_billing_phone() );
+		}
+		if ( '' !== $phone ) {
+			$shipping['phone'] = $phone;
+		}
+		return $shipping;
+	}
+
+	/**
+	 * Add an order's details (payment_details) to its PaymentIntent. The idempotency key is
+	 * derived from the PaymentIntent and the exact parameters sent, so every retry with that key
+	 * sends identical parameters (Stripe refuses a key reused with others), and other details get
+	 * another key. Moves no money; a failure is logged without the customer's details.
+	 *
+	 * @param string    $intent_id  PaymentIntent id.
+	 * @param \WC_Order $order      Order.
+	 * @param string    $session_id Checkout session id.
+	 * @return bool Whether Stripe saved them.
+	 */
+	private static function describe_intent( string $intent_id, \WC_Order $order, string $session_id ): bool {
+		if ( '' === $intent_id ) {
+			return false;
+		}
+		$details = self::payment_details( $order, $session_id );
+		$key     = 'cucp-' . $intent_id . '-d' . substr( hash( 'sha256', (string) wp_json_encode( $details ) ), 0, 16 );
+		$cap     = static function ( $args, $url ) {
+			if ( 'api.stripe.com' === wp_parse_url( (string) $url, PHP_URL_HOST ) ) {
+				$args['timeout'] = min( (float) ( $args['timeout'] ?? self::DETAILS_TIMEOUT ), (float) self::DETAILS_TIMEOUT );
+			}
+			return $args;
+		};
+		add_filter( 'http_request_args', $cap, 100, 2 );
+		try {
+			$response = self::stripe_post( 'payment_intents/' . rawurlencode( $intent_id ), $details, $key );
+		} finally {
+			remove_filter( 'http_request_args', $cap, 100 );
+		}
+		if ( null !== $response && empty( $response->error ) ) {
+			return true;
+		}
+		( new Logger() )->warning(
+			'Order details could not be added to the Stripe payment (the payment is not affected)',
+			[
+				'order_id'   => $order->get_id(),
+				'intent_id'  => $intent_id,
+				'error_code' => null === $response ? 'no_response' : (string) ( $response->error->code ?? $response->error->type ?? 'stripe_error' ),
+			]
+		);
+		return false;
 	}
 
 	/**
@@ -2019,7 +2160,7 @@ class PaymentHandler {
 	private function create_wc_order_from_session( array $session, array $billing_address ) {
 		$order = null;
 		try {
-			$order = wc_create_order( [ 'created_via' => 'google_ucp' ] );
+			$order = wc_create_order( [ 'created_via' => OrderAttribution::CREATED_VIA ] );
 			if ( is_wp_error( $order ) ) {
 				return $order;
 			}
@@ -2065,6 +2206,7 @@ class PaymentHandler {
 				$order->delete( true );
 				return new \WP_Error( 'cucp_totals_changed', $mismatch );
 			}
+			OrderAttribution::tag( $order, (string) $session['id'] );
 			return $order;
 		} catch ( \Exception $e ) {
 			if ( $order instanceof \WC_Order && $order->get_id() ) {

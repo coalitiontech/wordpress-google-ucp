@@ -55,6 +55,8 @@ class WC_Stripe_API {
 	public static bool $create_throw = false;
 	/** The cancel endpoint fails. */
 	public static bool $cancel_fail = false;
+	/** The update endpoint (POST payment_intents/{id}) throws (network error). */
+	public static bool $update_throw = false;
 	/** @var object|null PaymentIntent returned by the Search API. */
 	public static $found = null;
 	public static bool $search_fail = false;
@@ -102,6 +104,7 @@ class WC_Stripe_API {
 		self::$create_next           = null;
 		self::$create_throw          = false;
 		self::$cancel_fail           = false;
+		self::$update_throw          = false;
 		self::$found                 = null;
 		self::$search_fail           = false;
 		self::$searches              = 0;
@@ -126,6 +129,11 @@ class WC_Stripe_API {
 	/** @return array Create calls. */
 	public static function creates(): array {
 		return array_values( array_filter( self::$calls, static fn( $c ) => 'payment_intents' === $c[0] ) );
+	}
+
+	/** @return array Update calls (POST payment_intents/{id}: description, metadata). */
+	public static function updates(): array {
+		return array_values( array_filter( self::$calls, static fn( $c ) => 1 === preg_match( '#^payment_intents/[^/]+$#', $c[0] ) ) );
 	}
 
 	/** @return array Cancel calls. */
@@ -261,6 +269,22 @@ class WC_Stripe_API {
 			return clone self::$intents[ $id ];
 		}
 
+		if ( preg_match( '#^payment_intents/([^/]+)$#', (string) $api, $m ) ) {
+			// Update: description and metadata (merged, as Stripe does), in any status.
+			if ( self::$update_throw ) {
+				throw new WC_Stripe_Exception( 'network error' );
+			}
+			$intent = self::$intents[ $m[1] ] ?? null;
+			if ( ! $intent ) {
+				return (object) [ 'error' => (object) [ 'type' => 'invalid_request_error', 'code' => 'resource_missing' ] ];
+			}
+			if ( isset( $request['description'] ) ) {
+				$intent->description = (string) $request['description'];
+			}
+			$intent->metadata = (object) array_merge( (array) $intent->metadata, (array) ( $request['metadata'] ?? [] ) );
+			return clone $intent;
+		}
+
 		if ( preg_match( '#^payment_intents/([^/]+)/cancel$#', (string) $api, $m ) ) {
 			$intent = self::$intents[ $m[1] ] ?? null;
 			if ( self::$cancel_fail ) {
@@ -275,6 +299,9 @@ class WC_Stripe_API {
 
 		if ( preg_match( '#^payment_intents/([^/]+)/confirm$#', (string) $api, $m ) ) {
 			$intent = self::$intents[ $m[1] ] ?? null;
+			if ( $intent && isset( $request['shipping'] ) && in_array( $intent->status, [ 'requires_payment_method', 'requires_confirmation', 'requires_action' ], true ) ) {
+				$intent->shipping = $request['shipping'];
+			}
 			if ( self::$throw ) {
 				throw new WC_Stripe_Exception( 'network error' );
 			}

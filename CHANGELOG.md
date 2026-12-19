@@ -5,6 +5,42 @@ All notable changes to Coalition Google UCP. The format follows
 [Semantic Versioning](https://semver.org/). Requirement-level detail, spec
 references and open questions are in [docs/ucp-status.md](docs/ucp-status.md).
 
+## [1.1.5] - 2026-12-19
+
+Google UCP orders are easy to find in Stripe and WooCommerce, and 401
+answers say how to authenticate. No database change. (Order attribution was
+tested on staging as build 1.1.2; it is released as 1.1.5, after 1.1.4.)
+
+### Added
+
+- **Stripe payment details:** each Google UCP payment shows
+  `<store name> - Google UCP order #<order number>` (store name from
+  Settings > General) and metadata `order_id`, `order_number`, `site_url`,
+  `ucp_session_id`, `customer_name` and `customer_email` (the WooCommerce
+  Stripe Gateway's key names where it has them). The shipping name and
+  address go on the payment for Stripe Radar. No `receipt_email`, so Stripe
+  sends no receipt of its own.
+  - The PaymentIntent create is unchanged, so every retry of an attempt still
+    sends identical parameters under its idempotency key. The order's details
+    are added in a separate update call before the confirm, under a key
+    derived from the exact parameters sent. A failed update is logged (order
+    and PaymentIntent ids only) and the payment goes on.
+  - The confirm's idempotency key now also covers the shipping details.
+    Without a shipping address it is the same as in 1.1.1.
+- **Orders tagged in WooCommerce:** `created_via` is `google-ucp` (was
+  `google_ucp`). WooCommerce Order Attribution is set through WooCommerce's
+  own `woocommerce_order_save_attribution_data` action: source type `utm`,
+  source "Google UCP", medium `ucp`, so the Orders list's Origin column shows
+  "Source: Google UCP". It is saved only while Order Attribution is on, never
+  over existing attribution; filter `cucp_order_attribution`.
+- An order note `Placed via Google UCP (session <id>)`.
+- An "Origin: Google UCP" filter on the Orders list (HPOS and the posts
+  table). It also finds orders from before this version.
+- **`WWW-Authenticate` on 401 answers** from the UCP API: `Bearer realm="ucp"`,
+  with `error="invalid_token"` when the request sent a bearer token that is
+  invalid or expired (RFC 6750 section 3). The token endpoint's 401 keeps
+  `Basic realm="ucp"`; a header already set is kept.
+
 ## [1.1.4] - 2026-12-19
 
 Optional verification of Google's signed requests (RFC 9421 HTTP Message
