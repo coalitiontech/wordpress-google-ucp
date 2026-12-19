@@ -195,4 +195,59 @@ class Test_Native_Checkout extends Cucp_Test_Case {
 		$config   = $handlers[ Discovery::GPAY_NAMESPACE ][0]['config'];
 		$this->assertSame( [ 'PAN_ONLY' ], $config['allowed_payment_methods'][0]['parameters']['allowed_auth_methods'] );
 	}
+
+	// ---------------------------------------------------------------------------------------
+	// 7. A missing billing address is missing_billing_info, before any order or charge.
+	// ---------------------------------------------------------------------------------------
+
+	public function test_no_billing_address_is_missing_billing_info_and_nothing_is_charged(): void {
+		$adapter = new Cucp_Fake_Real_Adapter();
+		$this->use_adapter( $adapter );
+		$session = $this->create_ready_session();
+		$body    = $this->complete_body();
+		unset( $body['payment']['instruments'][0]['billing_address'] );
+		$headers = [ 'idempotency-key' => 'billing-key-1' ];
+
+		$data = $this->rest( 'POST', $this->complete_route( $session['id'] ), $body, self::API_KEY, $headers )->get_data();
+		$this->assertSame( 'success', $data['ucp']['status'] );
+		$this->assertSame( SessionManager::STATUS_READY_FOR_COMPLETE, $data['status'] );
+		$this->assertSame( [ 'error', 'missing_billing_info', 'recoverable', '$.payment.instruments[0].billing_address' ], [ $data['messages'][0]['type'], $data['messages'][0]['code'], $data['messages'][0]['severity'], $data['messages'][0]['path'] ] );
+		$this->assertSame( 0, $adapter->charges );
+		$this->assertSame( [], wc_get_orders( [ 'limit' => -1, 'return' => 'ids', 'meta_key' => '_cucp_session_id', 'meta_value' => $session['id'] ] ), 'No order was created.' ); // phpcs:ignore WordPress.DB.SlowDBQuery
+
+		// The agent adds the address and retries with the same key: it runs again.
+		$data = $this->rest( 'POST', $this->complete_route( $session['id'] ), $this->complete_body(), self::API_KEY, $headers )->get_data();
+		$this->assertSame( SessionManager::STATUS_COMPLETED, $data['status'] );
+		$this->assertSame( 1, $adapter->charges );
+	}
+
+	public function test_one_missing_billing_field_is_named_in_the_path(): void {
+		$this->use_adapter( new Cucp_Fake_Real_Adapter() );
+		$session = $this->create_ready_session();
+		$body    = $this->complete_body();
+		unset( $body['payment']['instruments'][0]['billing_address']['postal_code'] );
+
+		$data = $this->rest( 'POST', $this->complete_route( $session['id'] ), $body )->get_data();
+		$this->assertSame( 'missing_billing_info', $data['messages'][0]['code'] );
+		$this->assertSame( '$.payment.instruments[0].billing_address.postal_code', $data['messages'][0]['path'] );
+
+		$this->assertSame( [], \Coalition\GoogleUCP\PaymentHandler::missing_billing_fields( 'gpay', [ 'postal_code' => '94043', 'address_country' => 'US', 'street_address' => '1 A St', 'address_locality' => 'X' ] ) );
+		$this->assertSame( [ 'street_address', 'address_locality' ], \Coalition\GoogleUCP\PaymentHandler::missing_billing_fields( 'gpay', [ 'postal_code' => '94043', 'address_country' => 'US' ] ) );
+	}
+
+	public function test_billing_is_not_required_when_the_handler_does_not_ask_for_it(): void {
+		$filter = static function ( array $config ): array {
+			$config['allowed_payment_methods'][0]['parameters']['billing_address_required'] = false;
+			return $config;
+		};
+		add_filter( 'cucp_gpay_handler_config', $filter );
+		$this->use_adapter( new Cucp_Fake_Real_Adapter() );
+		$session = $this->create_ready_session();
+		$body    = $this->complete_body();
+		unset( $body['payment']['instruments'][0]['billing_address'] );
+
+		$data = $this->rest( 'POST', $this->complete_route( $session['id'] ), $body )->get_data();
+		remove_filter( 'cucp_gpay_handler_config', $filter );
+		$this->assertSame( SessionManager::STATUS_COMPLETED, $data['status'] );
+	}
 }

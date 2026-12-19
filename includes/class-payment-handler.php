@@ -1416,6 +1416,47 @@ class PaymentHandler {
 	}
 
 	/**
+	 * Billing address fields a payment handler requires that the instrument lacks. Google Pay with
+	 * billing_address_required and format FULL needs the street, city, postal code and country;
+	 * format MIN needs the postal code and country (names come from the buyer).
+	 * https://developers.google.com/pay/api/web/reference/request-objects#BillingAddressParameters
+	 *
+	 * @param string $handler_id      Payment handler id.
+	 * @param array  $billing_address Sanitized billing address (UCP postal fields).
+	 * @return string[] Missing UCP field names ([] when complete or not required).
+	 */
+	public static function missing_billing_fields( string $handler_id, array $billing_address ): array {
+		$parameters = [];
+		foreach ( Discovery::get_payment_handlers() as $handlers ) {
+			foreach ( (array) $handlers as $handler ) {
+				if ( is_array( $handler ) && (string) ( $handler['id'] ?? '' ) === $handler_id ) {
+					$parameters = (array) ( $handler['config']['allowed_payment_methods'][0]['parameters'] ?? [] );
+				}
+			}
+		}
+		if ( empty( $parameters['billing_address_required'] ) ) {
+			return [];
+		}
+		$format   = strtoupper( (string) ( $parameters['billing_address_parameters']['format'] ?? 'MIN' ) );
+		$required = 'FULL' === $format
+			? [ 'street_address', 'address_locality', 'postal_code', 'address_country' ]
+			: [ 'postal_code', 'address_country' ];
+		/**
+		 * Filter the billing address fields a /complete must carry.
+		 *
+		 * @param string[] $required   UCP postal address field names.
+		 * @param string   $handler_id Payment handler id.
+		 */
+		$required = (array) apply_filters( 'cucp_required_billing_fields', $required, $handler_id );
+		return array_values(
+			array_filter(
+				$required,
+				static fn( $field ): bool => '' === trim( (string) ( $billing_address[ $field ] ?? '' ) )
+			)
+		);
+	}
+
+	/**
 	 * The instrument a /complete request pays with: the one marked `selected`, else the first.
 	 *
 	 * @param array $complete_payload /complete request body.
@@ -1454,8 +1495,8 @@ class PaymentHandler {
 			);
 		}
 
-		[ , $primary_instrument ] = self::primary_instrument( $complete_payload );
-		$token                    = $primary_instrument['credential']['token'] ?? '';
+		[ $instrument_index, $primary_instrument ] = self::primary_instrument( $complete_payload );
+		$token              = $primary_instrument['credential']['token'] ?? '';
 		$handler_id         = (string) ( $primary_instrument['handler_id'] ?? '' );
 		$billing_address    = isset( $primary_instrument['billing_address'] ) && is_array( $primary_instrument['billing_address'] )
 			? SessionManager::sanitize_address( $primary_instrument['billing_address'] )
@@ -1499,6 +1540,31 @@ class PaymentHandler {
 					'payment_failed',
 					__( 'Payment could not be processed and nothing was charged. Try again.', 'coalition-google-ucp' ),
 					UcpMessages::SEVERITY_RECOVERABLE
+				),
+			];
+		}
+
+		// The handler asks Google Pay for a billing address: without its required fields no order is
+		// created and nothing is charged. The agent can send it again (missing_billing_info).
+		$missing = self::missing_billing_fields( $handler_id, $billing_address );
+		if ( [] !== $missing ) {
+			$this->logger->warning( 'Billing address missing or incomplete at /complete; not charged', [ 'session_id' => $session['id'] ?? '', 'missing' => implode( ',', $missing ) ] );
+			Idempotency::do_not_store();
+			$path = sprintf( '$.payment.instruments[%d].billing_address', $instrument_index );
+			if ( 1 === count( $missing ) && [] !== $billing_address ) {
+				$path .= '.' . $missing[0];
+			}
+			return [
+				'is_payment_error' => true,
+				'payload'          => UcpMessages::error_response(
+					[
+						UcpMessages::error(
+							'missing_billing_info',
+							__( 'A billing address is required to pay. Add the billing address and try again.', 'coalition-google-ucp' ),
+							UcpMessages::SEVERITY_RECOVERABLE,
+							$path
+						),
+					]
 				),
 			];
 		}

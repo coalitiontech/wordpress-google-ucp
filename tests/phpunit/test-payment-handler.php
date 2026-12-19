@@ -23,8 +23,9 @@ class Test_Payment_Handler extends Cucp_Test_Case {
 			'payment' => [
 				'instruments' => [
 					[
-						'handler_id' => $handler,
-						'credential' => [ 'token' => $token ],
+						'handler_id'      => $handler,
+						'credential'      => [ 'token' => $token ],
+						'billing_address' => self::BILLING_ADDRESS,
 					],
 				],
 			],
