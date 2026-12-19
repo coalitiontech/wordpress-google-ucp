@@ -51,12 +51,17 @@ final class CartCalculator {
 
 		$wc       = WC();
 		$previous = [ $wc->session, $wc->customer, $wc->cart ];
-		$sessions = self::cart_session_ids();
+		// Other plugins' hooks run during the calculation (add to cart, totals). No cart may save
+		// itself to a session, set cart cookies or write a logged-in user's persistent cart while
+		// it runs: the hooks of every WC_Cart_Session are taken off (the real cart's, when one is
+		// loaded, are put back afterwards; the throwaway cart's never run).
+		$detached = self::detach_cart_session_hooks();
 
 		$wc->session  = new MemorySession();
 		$wc->customer = new \WC_Customer( 0, true );
 		$wc->cart     = new \WC_Cart();
 		$cart         = $wc->cart;
+		self::detach_cart_session_hooks();
 
 		try {
 			return self::run( $cart, $line_items, $destination, $codes, is_string( $selected ) ? $selected : null, $email, $on_cart );
@@ -64,7 +69,10 @@ final class CartCalculator {
 			if ( function_exists( 'wc_clear_notices' ) ) {
 				wc_clear_notices();
 			}
-			self::unhook( $cart, $sessions );
+			self::unhook( $cart );
+			foreach ( $detached as [ $hook, $function, $priority, $accepted_args ] ) {
+				add_action( $hook, $function, $priority, $accepted_args );
+			}
 			[ $wc->session, $wc->customer, $wc->cart ] = $previous;
 		}
 	}
@@ -82,26 +90,6 @@ final class CartCalculator {
 			$allowed = array_keys( WC()->countries->get_shipping_countries() );
 		}
 		return in_array( strtoupper( $country ), $allowed, true );
-	}
-
-	/**
-	 * Object ids of the WC_Cart_Session instances hooked in right now (the real cart's, if any).
-	 *
-	 * @return int[]
-	 */
-	private static function cart_session_ids(): array {
-		global $wp_filter;
-		$ids = [];
-		foreach ( $wp_filter as $wp_hook ) {
-			foreach ( $wp_hook->callbacks as $callbacks ) {
-				foreach ( $callbacks as $callback ) {
-					if ( is_array( $callback['function'] ) && $callback['function'][0] instanceof \WC_Cart_Session ) {
-						$ids[] = spl_object_id( $callback['function'][0] );
-					}
-				}
-			}
-		}
-		return array_values( array_unique( $ids ) );
 	}
 
 	/**
@@ -331,27 +319,42 @@ final class CartCalculator {
 	}
 
 	/**
-	 * Remove the hooks a WC_Cart registers on construction, so the throwaway cart is not
-	 * recalculated by later events in the same request.
+	 * Take the hooks of every WC_Cart_Session off and return them. A cart session hooks itself
+	 * into wp_loaded, shutdown (cart cookies), woocommerce_add_to_cart (cookies, persistent
+	 * cart), woocommerce_after_calculate_totals (session) and more. Left in place during the
+	 * calculation they save carts and set cookies; the throwaway cart's, left in place after
+	 * it, run on the restored (null on REST requests) WC()->cart: a fatal error after the
+	 * response.
 	 *
-	 * @param \WC_Cart $cart          Cart.
-	 * @param int[]    $keep_sessions Cart sessions hooked before the calculation (kept).
+	 * @return array<int, array{0: string, 1: callable, 2: int, 3: int}> Hook, callback, priority, accepted args.
 	 */
-	private static function unhook( \WC_Cart $cart, array $keep_sessions ): void {
-		// The throwaway cart's WC_Cart_Session hooks itself into wp_loaded, shutdown (cart cookies),
-		// woocommerce_after_calculate_totals and more. Left in place, the shutdown hook runs on the
-		// restored (null on REST requests) WC()->cart: a fatal error and HTTP 500 after the response.
+	private static function detach_cart_session_hooks(): array {
 		global $wp_filter;
+		$detached = [];
 		foreach ( $wp_filter as $hook => $wp_hook ) {
 			foreach ( $wp_hook->callbacks as $priority => $callbacks ) {
 				foreach ( $callbacks as $callback ) {
 					$function = $callback['function'];
-					if ( is_array( $function ) && $function[0] instanceof \WC_Cart_Session && ! in_array( spl_object_id( $function[0] ), $keep_sessions, true ) ) {
-						remove_action( (string) $hook, $function, (int) $priority );
+					if ( is_array( $function ) && $function[0] instanceof \WC_Cart_Session ) {
+						$detached[] = [ (string) $hook, $function, (int) $priority, (int) $callback['accepted_args'] ];
 					}
 				}
 			}
 		}
+		foreach ( $detached as [ $hook, $function, $priority ] ) {
+			remove_action( $hook, $function, $priority );
+		}
+		return $detached;
+	}
+
+	/**
+	 * Remove the hooks a WC_Cart registers on construction, so the throwaway cart is not
+	 * recalculated by later events in the same request.
+	 *
+	 * @param \WC_Cart $cart Cart.
+	 */
+	private static function unhook( \WC_Cart $cart ): void {
+		self::detach_cart_session_hooks(); // Any the calculation added.
 
 		foreach ( [ 'woocommerce_add_to_cart', 'woocommerce_applied_coupon', 'woocommerce_removed_coupon', 'woocommerce_cart_item_removed', 'woocommerce_cart_item_restored' ] as $hook ) {
 			remove_action( $hook, [ $cart, 'calculate_totals' ], 20 );

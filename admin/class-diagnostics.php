@@ -192,6 +192,42 @@ class Diagnostics {
 	}
 
 	/**
+	 * Health check: errors thrown during UCP requests in the last 7 days, by plugin. Such a
+	 * request answered a UCP error instead of HTTP 500, and /complete reconciled its payment.
+	 *
+	 * @return array{label: string, status: string, message: string}
+	 */
+	public static function third_party_errors_check(): array {
+		$groups = \Coalition\GoogleUCP\ThirdPartyErrors::summary( 7 );
+		if ( [] === $groups ) {
+			return [
+				'label'   => __( 'Errors from other plugins', 'coalition-google-ucp' ),
+				'status'  => 'ok',
+				'message' => __( 'No errors during UCP requests in the last 7 days.', 'coalition-google-ucp' ),
+			];
+		}
+		$lines = [];
+		foreach ( $groups as $group ) {
+			$last    = $group['last'];
+			$lines[] = sprintf(
+				/* translators: 1: plugin or theme name, 2: number of errors, 3: file and line, 4: error, 5: request, 6: time (UTC). */
+				__( '%1$s: %2$d error(s). Last: %3$s, %4$s (during %5$s, %6$s UTC).', 'coalition-google-ucp' ),
+				'<strong>' . esc_html( $group['name'] ) . '</strong>',
+				$group['count'],
+				'<code>' . esc_html( (string) ( $last['file'] ?? '' ) . ':' . (int) ( $last['line'] ?? 0 ) ) . '</code>',
+				esc_html( (string) ( $last['class'] ?? '' ) . ': ' . (string) ( $last['message'] ?? '' ) ),
+				esc_html( (string) ( $last['context'] ?? '' ) ),
+				esc_html( (string) ( $last['time'] ?? '' ) )
+			);
+		}
+		return [
+			'label'   => __( 'Errors from other plugins', 'coalition-google-ucp' ),
+			'status'  => 'warning',
+			'message' => esc_html__( 'Errors were thrown during UCP requests in the last 7 days. Each request answered a UCP error instead of crashing, and payments were reconciled with Stripe. Ask the plugin\'s developer, or check its settings:', 'coalition-google-ucp' ) . '<br>' . implode( '<br>', $lines ),
+		];
+	}
+
+	/**
 	 * Run and compile system health checks.
 	 *
 	 * @return array
@@ -355,6 +391,9 @@ class Diagnostics {
 			/* translators: %d: number of items. */
 			'message' => [] === $open ? __( 'All manual checks confirmed.', 'coalition-google-ucp' ) : sprintf( __( '%d manual check(s) not confirmed yet (return policy, customer support and others): see "Merchant Center setup" above.', 'coalition-google-ucp' ), count( $open ) ),
 		];
+
+		// Errors thrown during UCP requests (usually another plugin's WooCommerce hook).
+		$checks[] = self::third_party_errors_check();
 
 		// Order webhooks: Google requires order updates after checkout.
 		$checks[] = \Coalition\GoogleUCP\Options::enabled( 'cap_order' )

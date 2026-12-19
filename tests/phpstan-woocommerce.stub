@@ -1,0 +1,23 @@
+<?php
+/**
+ * PHPStan stub: corrects the type of WooCommerce properties that the WooCommerce stubs (copied
+ * from WooCommerce's docblocks) declare as never null.
+ *
+ * @package Coalition\GoogleUCP
+ */
+
+/**
+ * WooCommerce's session base class (declared so this stub resolves it; nothing is overridden).
+ */
+abstract class WC_Session {}
+
+final class WooCommerce {
+
+	/**
+	 * Null until WooCommerce loads a session: on REST requests (UCP), cron and most admin
+	 * requests, WC()->session is null (`public $session = null;` in WooCommerce).
+	 *
+	 * @var WC_Session|null
+	 */
+	public $session;
+}
