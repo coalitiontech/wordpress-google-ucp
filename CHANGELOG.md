@@ -5,10 +5,11 @@ All notable changes to Coalition Google UCP. The format follows
 [Semantic Versioning](https://semver.org/). Requirement-level detail, spec
 references and open questions are in [docs/ucp-status.md](docs/ucp-status.md).
 
-## [1.1.2] - 2026-12-19
+## [1.1.5] - 2026-12-19
 
-Google UCP orders are easy to find in Stripe and WooCommerce. No database
-change.
+Google UCP orders are easy to find in Stripe and WooCommerce, and 401
+answers say how to authenticate. No database change. (Order attribution was
+tested on staging as build 1.1.2; it is released as 1.1.5, after 1.1.4.)
 
 ### Added
 
@@ -35,6 +36,65 @@ change.
 - An order note `Placed via Google UCP (session <id>)`.
 - An "Origin: Google UCP" filter on the Orders list (HPOS and the posts
   table). It also finds orders from before this version.
+- **`WWW-Authenticate` on 401 answers** from the UCP API: `Bearer realm="ucp"`,
+  with `error="invalid_token"` when the request sent a bearer token that is
+  invalid or expired (RFC 6750 section 3). The token endpoint's 401 keeps
+  `Basic realm="ucp"`; a header already set is kept.
+
+## [1.1.4] - 2026-12-19
+
+Optional verification of Google's signed requests (RFC 9421 HTTP Message
+Signatures). Off by default: nothing changes until a merchant turns it on. No
+database change.
+
+### Added
+
+- **Security tab, "Request signature verification":**
+  - *Off* (default): signatures are not checked.
+  - *Verify when present*: a signed request must verify; an unsigned request
+    is still allowed.
+  - *Required*: an unsigned request is rejected too.
+  - In every mode the API key or OAuth token is still checked first: a request
+    must pass both.
+- **How a signature is verified** (https://ucp.dev/2026-04-08/specification/signatures/,
+  https://developers.google.com/merchant/ucp/guides/overview/authentication):
+  - the signing keys come from the platform profile named in the `UCP-Agent`
+    header, fetched only from the trusted hosts (the same allowlist and fetch
+    as version negotiation; HTTPS, no redirects, private addresses refused);
+  - every key in the profile's `signing_keys[]` is trusted (current, older and
+    new keys during rotation), not only the newest;
+  - the profile is cached for its `Cache-Control` max-age (at least 60 s, at
+    most 24 hours);
+  - an unknown key id or a failed check re-fetches a cached profile once (at
+    most once every 30 s per profile) before the request is rejected;
+  - ES256 (`ecdsa-p256-sha256`, raw r||s); `Content-Digest` (sha-256, RFC 9530)
+    must match the body of a request that has one;
+  - the signature must cover `@method`, `@authority`, `@path`, `@query` when
+    there is a query string, `content-digest` and `content-type` when there is
+    a body, and `idempotency-key`, `ucp-agent` and `signature-agent` when those
+    headers are sent.
+- **UCP errors:** `401 signature_missing`, `401 signature_invalid`,
+  `401 key_not_found`, `400 digest_mismatch`, `400 algorithm_unsupported`;
+  profile errors as for version negotiation (`400 invalid_profile_url`,
+  `424 profile_unreachable`).
+- **Overview health check** "Request signature verification": the mode and the
+  last result (verified with key id and host, unsigned, or rejected with the
+  error code), plus the last rejection after a success. Rejections are also
+  logged (code, key id, host; no request data).
+
+### Changed
+
+- The platform profile cache now keeps the profile's signing keys as well as
+  its version. Profiles cached by an older version are fetched again once.
+
+### Tests
+
+- `tests/phpunit/test-signature-verification.php`: the RFC 9421 Appendix B
+  test vectors (B.2.4 ES256 signature, B.2.6 and B.2.5 signature bases built
+  from the test request, B.2.3 `@query`), the RFC 9530 Content-Digest example,
+  RFC 8941 parsing, and end-to-end requests signed with a generated P-256 key
+  in all three modes (rotation, re-fetch, digest, coverage, algorithms, API key
+  still required, health check).
 
 ## [1.1.1] - 2026-12-19
 

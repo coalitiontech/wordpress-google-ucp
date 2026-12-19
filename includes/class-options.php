@@ -86,7 +86,8 @@ final class Options {
 		],
 		// Security tab (the secrets themselves are in Secrets::OPTION, never in a settings group).
 		'cucp_auth'     => [
-			'oauth_token_lifetime' => 3600,
+			'oauth_token_lifetime'   => 3600,
+			'signature_verification' => 'off',
 		],
 	];
 

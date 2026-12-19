@@ -15,7 +15,7 @@ defined( 'ABSPATH' ) || exit;
  * Adds an "Origin: Google UCP" dropdown to the Orders list (HPOS and legacy posts table).
  *
  * The filter matches orders carrying the checkout session id the plugin saves on every order
- * it creates (`_cucp_session_id`), so it also finds orders from before version 1.1.2, whose
+ * it creates (`_cucp_session_id`), so it also finds orders from before version 1.1.5, whose
  * created_via was `google_ucp`. Read-only: it only narrows the list, so no nonce is needed.
  */
 class OrderListFilter {

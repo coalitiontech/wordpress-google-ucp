@@ -228,6 +228,63 @@ class Diagnostics {
 	}
 
 	/**
+	 * Health check: the request signature verification mode and the last result.
+	 *
+	 * @return array{label: string, status: string, message: string}
+	 */
+	public static function signature_check(): array {
+		$label = __( 'Request signature verification', 'coalition-google-ucp' );
+		$mode  = \Coalition\GoogleUCP\SignatureVerifier::mode();
+		$names = [
+			'off'          => __( 'Off', 'coalition-google-ucp' ),
+			'when_present' => __( 'Verify when present', 'coalition-google-ucp' ),
+			'required'     => __( 'Required', 'coalition-google-ucp' ),
+		];
+		/* translators: %s: mode. */
+		$text = sprintf( esc_html__( 'Mode: %s.', 'coalition-google-ucp' ), '<strong>' . esc_html( $names[ $mode ] ?? $mode ) . '</strong>' );
+		if ( 'off' === $mode ) {
+			return [
+				'label'   => $label,
+				'status'  => 'ok',
+				'message' => $text . ' ' . esc_html__( 'Requests are authenticated by the API key or OAuth token only.', 'coalition-google-ucp' ),
+			];
+		}
+
+		$last   = \Coalition\GoogleUCP\SignatureVerifier::last_result();
+		$result = (string) ( $last['result'] ?? '' );
+		if ( '' === $result ) {
+			return [
+				'label'   => $label,
+				'status'  => 'ok',
+				'message' => $text . ' ' . esc_html__( 'No request checked yet.', 'coalition-google-ucp' ),
+			];
+		}
+
+		$when = gmdate( 'Y-m-d H:i:s', (int) ( $last['time'] ?? 0 ) );
+		if ( 'verified' === $result ) {
+			/* translators: 1: key id, 2: profile host, 3: time (UTC). */
+			$detail = sprintf( esc_html__( 'Last request: signature verified (key %1$s from %2$s), %3$s UTC.', 'coalition-google-ucp' ), '<code>' . esc_html( (string) ( $last['kid'] ?? '' ) ) . '</code>', esc_html( (string) ( $last['host'] ?? '' ) ), esc_html( $when ) );
+		} elseif ( 'unsigned' === $result ) {
+			/* translators: %s: time (UTC). */
+			$detail = sprintf( esc_html__( 'Last request: unsigned (allowed in this mode), %s UTC.', 'coalition-google-ucp' ), esc_html( $when ) );
+		} else {
+			/* translators: 1: error code, 2: message, 3: time (UTC). */
+			$detail = sprintf( esc_html__( 'Last request: rejected, %1$s (%2$s), %3$s UTC.', 'coalition-google-ucp' ), '<code>' . esc_html( $result ) . '</code>', esc_html( (string) ( $last['message'] ?? '' ) ), esc_html( $when ) );
+		}
+		$failure = is_array( $last['last_failure'] ?? null ) ? $last['last_failure'] : [];
+		if ( [] !== $failure && in_array( $result, [ 'verified', 'unsigned' ], true ) ) {
+			/* translators: 1: error code, 2: time (UTC). */
+			$detail .= ' ' . sprintf( esc_html__( 'Last rejection: %1$s, %2$s UTC.', 'coalition-google-ucp' ), '<code>' . esc_html( (string) ( $failure['result'] ?? '' ) ) . '</code>', esc_html( gmdate( 'Y-m-d H:i:s', (int) ( $failure['time'] ?? 0 ) ) ) );
+		}
+		$status = 'verified' === $result ? 'ok' : ( 'unsigned' === $result ? ( 'required' === $mode ? 'fail' : 'warning' ) : 'fail' );
+		return [
+			'label'   => $label,
+			'status'  => $status,
+			'message' => $text . ' ' . $detail,
+		];
+	}
+
+	/**
 	 * Run and compile system health checks.
 	 *
 	 * @return array
@@ -394,6 +451,9 @@ class Diagnostics {
 
 		// Errors thrown during UCP requests (usually another plugin's WooCommerce hook).
 		$checks[] = self::third_party_errors_check();
+
+		// Request signature verification (Security tab).
+		$checks[] = self::signature_check();
 
 		// Order webhooks: Google requires order updates after checkout.
 		$checks[] = \Coalition\GoogleUCP\Options::enabled( 'cap_order' )
