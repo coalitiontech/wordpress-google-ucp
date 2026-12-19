@@ -5,6 +5,37 @@ All notable changes to Coalition Google UCP. The format follows
 [Semantic Versioning](https://semver.org/). Requirement-level detail, spec
 references and open questions are in [docs/ucp-status.md](docs/ucp-status.md).
 
+## [1.1.7] - 2026-12-19
+
+Production readiness. No database change.
+
+### Added
+
+- **Production pre-flight** on the Overview tab: the setup to finish before
+  choosing Production, each open item with what is wrong, why it matters and
+  how to fix it. In Production an item fails when Google checkout breaks and
+  is a notice otherwise; in Sandbox every open item is a notice.
+  - Environment and Stripe mode, and the Google Pay merchant ID (existing
+    checks).
+  - `CUCP_ENCRYPTION_KEY` not defined in `wp-config.php`.
+  - WP Rocket active without `/.well-known/ucp` and the UCP REST API in its
+    "never cache" rules (fail).
+  - WP-Cron only (`DISABLE_WP_CRON` not set, or set while scheduled events
+    are more than 15 minutes late).
+  - Ship-to countries other than the United States only.
+  - Plugin folder other than `wordpress-google-ucp`.
+- **docs/production-checklist.md:** step-by-step go-live setup (Stripe live
+  keys, Google Pay merchant ID, encryption key, WP Rocket rules, server cron,
+  Wordfence rules following Google's Network and WAF guide, ship-to
+  countries, folder name, environment switch, post-switch checks) and
+  rollback.
+
+### Changed
+
+- Tests: the access token lifetime is covered from the Security tab form to
+  the token endpoint. Staging's 3600 s after setting 300 was not a plugin
+  bug: the value was never stored (a fresh token still says 3600).
+
 ## [1.1.6] - 2026-12-19
 
 Native checkout gaps from the audit against Google's UCP checkout guide.
