@@ -80,14 +80,13 @@ developers.google.com/merchant/ucp require it.
 - Matches the spec for the target version, with the reference cited
 - Unit/integration tests added and passing; lint and static analysis clean
 - Configurable in the dashboard, where it makes sense
-- Security checklist passed (below), except inbound RFC 9421 signature verification
-  (see the note below)
+- Security checklist passed (below)
 - `docs/ucp-status.md` and `CHANGELOG.md` updated
 
-Inbound RFC 9421 verification is **deferred post-launch** (decision 2026-12-18, see
-`docs/ucp-status.md` section 5): Google lists request signing as optional and the launch
-authentication is the `X-API-Key` header. Until it is built, a change is not blocked by that
-checklist item, but it must not make it harder to add (keep auth in `Auth::validate_rest_request`).
+Inbound RFC 9421 verification is optional (Security tab, off by default, since 1.1.4):
+Google lists request signing as optional and the launch authentication is the `X-API-Key`
+header. Keep all request auth in `Auth::validate_rest_request` (credentials, then
+`SignatureVerifier`, then `AgentProfile`).
 
 ## Architecture
 
@@ -96,7 +95,8 @@ coalition-google-ucp.php        bootstrap, constants, autoloader, Plugin coordin
 includes/
   class-activator.php           tables, rewrite rules, default options
   class-discovery.php           /.well-known/ucp rewrite + profile builder
-  class-auth.php                request auth, signing keys (JWK), RFC 9421 (to build)
+  class-auth.php                request auth, signing keys (JWK)
+  class-signature-verifier.php  inbound RFC 9421 verification (optional)
   class-rest-api.php            REST routes (thin: validate → call manager → respond)
   class-session-manager.php     sessions, line items, totals, fulfillment, state machine
   class-payment-handler.php     gateway adapters, order creation
@@ -148,7 +148,7 @@ docs/                           ucp-status.md, architecture notes
 
 - Inbound UCP requests: authenticated (`X-API-Key`, HTTPS outside localhost),
   Idempotency-Key handled on POST/PUT. RFC 9421 signature (ES256 baseline) and
-  Content-Digest verification: deferred post-launch (see Definition of done)
+  Content-Digest verification: optional, `SignatureVerifier` (see Definition of done)
 - Admin: `manage_woocommerce` capability check, nonce, sanitized input,
   escaped output
 - Secrets: never logged, encrypted at rest or kept in wp-config constants,

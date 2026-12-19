@@ -12,8 +12,11 @@
  *  - Unfetchable profile: 424 `profile_unreachable`; bad URL: 400 `invalid_profile_url`;
  *    malformed profile: 422 `profile_malformed`.
  * Google's docs do not say which UCP-Agent value Google sends, so a request without the header is
- * accepted unless "Require the UCP-Agent header" is chosen (General tab). Plain HTTP and local
- * profile URLs are accepted in the Sandbox environment only (local testing).
+ * accepted unless "Require the UCP-Agent header" is chosen (General tab). Profile URLs must be
+ * HTTPS on a trusted host in every environment.
+ *
+ * The same cached fetch supplies the platform's signing keys (`signing_keys[]`) to
+ * SignatureVerifier (https://ucp.dev/2026-04-08/specification/signatures/).
  *
  * @package Coalition\GoogleUCP
  */
@@ -55,17 +58,18 @@ final class AgentProfile {
 				: true;
 		}
 
-		$url = self::profile_url( $header );
-		if ( null === $url || ! self::url_allowed( $url ) ) {
-			return self::error( 'invalid_profile_url', __( 'The UCP-Agent profile URL is not valid.', 'coalition-google-ucp' ), 400 );
-		}
-		if ( ! self::host_trusted( (string) wp_parse_url( $url, PHP_URL_HOST ) ) ) {
-			return self::error( 'invalid_profile_url', __( 'The UCP-Agent profile URL is not on a host this business trusts.', 'coalition-google-ucp' ), 400 );
+		$url = self::resolve( $header );
+		if ( is_wp_error( $url ) ) {
+			return $url;
 		}
 
-		$version = self::platform_version( $url );
-		if ( is_wp_error( $version ) ) {
-			return $version;
+		$profile = self::fetch( $url );
+		if ( is_wp_error( $profile ) ) {
+			return $profile;
+		}
+		$version = $profile['version'];
+		if ( '' === $version ) {
+			return self::error( 'profile_malformed', __( 'The platform profile does not declare a valid ucp.version.', 'coalition-google-ucp' ), 422 );
 		}
 
 		$supported = self::supported_versions();
@@ -106,6 +110,24 @@ final class AgentProfile {
 		}
 		$url = stripcslashes( $m[1] );
 		return '' === $url ? null : $url;
+	}
+
+	/**
+	 * The profile URL of a UCP-Agent header, if it may be fetched: a valid HTTPS URL on a trusted
+	 * host.
+	 *
+	 * @param string $header UCP-Agent header value.
+	 * @return string|\WP_Error URL, or invalid_profile_url (400).
+	 */
+	public static function resolve( string $header ) {
+		$url = self::profile_url( $header );
+		if ( null === $url || ! self::url_allowed( $url ) ) {
+			return self::error( 'invalid_profile_url', __( 'The UCP-Agent profile URL is not valid.', 'coalition-google-ucp' ), 400 );
+		}
+		if ( ! self::host_trusted( (string) wp_parse_url( $url, PHP_URL_HOST ) ) ) {
+			return self::error( 'invalid_profile_url', __( 'The UCP-Agent profile URL is not on a host this business trusts.', 'coalition-google-ucp' ), 400 );
+		}
+		return $url;
 	}
 
 	/**
@@ -175,16 +197,23 @@ final class AgentProfile {
 	}
 
 	/**
-	 * The platform's protocol version, from the cache or a fresh fetch.
+	 * What this business uses from a platform profile, from the cache or a fresh fetch: its
+	 * protocol version ('' when it declares none valid) and every key in its signing_keys[]
+	 * (all of them are trusted, so key rotation never breaks verification). Cached for the
+	 * profile's Cache-Control max-age, at least 60 s and at most 24 hours.
+	 * https://developers.google.com/merchant/ucp/guides/overview/authentication
 	 *
-	 * @param string $url Profile URL.
-	 * @return string|\WP_Error
+	 * @param string $url   Profile URL (from resolve()).
+	 * @param bool   $fresh Bypass the cache (a key was not found or a signature did not verify).
+	 * @return array{version: string, keys: array<int, array<string, string>>, fetched: int}|\WP_Error
 	 */
-	private static function platform_version( string $url ) {
-		$key    = self::CACHE_PREFIX . md5( $url );
-		$cached = get_transient( $key );
-		if ( is_string( $cached ) && '' !== $cached ) {
-			return $cached;
+	public static function fetch( string $url, bool $fresh = false ) {
+		$key = self::CACHE_PREFIX . md5( $url );
+		if ( ! $fresh ) {
+			$cached = get_transient( $key );
+			if ( is_array( $cached ) && isset( $cached['version'], $cached['keys'] ) ) {
+				return $cached;
+			}
 		}
 
 		// wp_safe_remote_get() refuses private, loopback and reserved addresses (also after DNS).
@@ -203,13 +232,39 @@ final class AgentProfile {
 		}
 
 		$profile = json_decode( (string) wp_remote_retrieve_body( $response ), true );
-		$version = is_array( $profile ) && isset( $profile['ucp']['version'] ) && is_string( $profile['ucp']['version'] ) ? $profile['ucp']['version'] : '';
-		if ( ! preg_match( '/^\d{4}-\d{2}-\d{2}$/', $version ) ) {
-			return self::error( 'profile_malformed', __( 'The platform profile does not declare a valid ucp.version.', 'coalition-google-ucp' ), 422 );
+		if ( ! is_array( $profile ) ) {
+			return self::error( 'profile_malformed', __( 'The platform profile is not a JSON object.', 'coalition-google-ucp' ), 422 );
 		}
+		$version = isset( $profile['ucp']['version'] ) && is_string( $profile['ucp']['version'] ) ? $profile['ucp']['version'] : '';
+		$data    = [
+			'version' => preg_match( '/^\d{4}-\d{2}-\d{2}$/', $version ) ? $version : '',
+			'keys'    => self::signing_keys( $profile ),
+			'fetched' => time(),
+		];
 
-		set_transient( $key, $version, self::ttl( (string) wp_remote_retrieve_header( $response, 'cache-control' ) ) );
-		return $version;
+		set_transient( $key, $data, self::ttl( (string) wp_remote_retrieve_header( $response, 'cache-control' ) ) );
+		return $data;
+	}
+
+	/**
+	 * The public keys of a profile: signing_keys[] (the canonical UCP field, read when keys are
+	 * resolved through UCP-Agent), or the top-level JWK Set keys[] when a profile has no
+	 * signing_keys[]. Entries without a kid or kty are dropped; only public members are kept.
+	 * https://ucp.dev/2026-04-08/specification/overview/ (Profile Structure, Key Discovery)
+	 *
+	 * @param array $profile Decoded profile.
+	 * @return array<int, array<string, string>>
+	 */
+	public static function signing_keys( array $profile ): array {
+		$list = $profile['signing_keys'] ?? ( $profile['keys'] ?? [] );
+		$keys = [];
+		foreach ( is_array( $list ) ? $list : [] as $jwk ) {
+			if ( ! is_array( $jwk ) || ! isset( $jwk['kid'], $jwk['kty'] ) || ! is_string( $jwk['kid'] ) || '' === $jwk['kid'] || ! is_string( $jwk['kty'] ) ) {
+				continue;
+			}
+			$keys[] = array_map( 'strval', array_filter( array_intersect_key( $jwk, array_flip( [ 'kid', 'kty', 'crv', 'x', 'y', 'alg', 'use' ] ) ), 'is_string' ) );
+		}
+		return $keys;
 	}
 
 	/**
