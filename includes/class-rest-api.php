@@ -59,7 +59,7 @@ class RestApi {
 			'/checkout-sessions',
 			[
 				'methods'             => \WP_REST_Server::CREATABLE,
-				'callback'            => Idempotency::wrap( [ $this, 'create_session' ] ),
+				'callback'            => Idempotency::wrap( $this->guarded( [ $this, 'create_session' ], 'create' ) ),
 				'permission_callback' => [ $this->auth, 'validate_rest_request' ],
 			]
 		);
@@ -70,7 +70,7 @@ class RestApi {
 			'/checkout-sessions/(?P<id>[a-zA-Z0-9_\-]+)',
 			[
 				'methods'             => \WP_REST_Server::READABLE,
-				'callback'            => [ $this, 'get_session' ],
+				'callback'            => $this->guarded( [ $this, 'get_session' ], 'get' ),
 				'permission_callback' => [ $this->auth, 'validate_rest_request' ],
 			]
 		);
@@ -81,7 +81,7 @@ class RestApi {
 			'/checkout-sessions/(?P<id>[a-zA-Z0-9_\-]+)',
 			[
 				'methods'             => 'PUT',
-				'callback'            => Idempotency::wrap( [ $this, 'update_session' ] ),
+				'callback'            => Idempotency::wrap( $this->guarded( [ $this, 'update_session' ], 'update' ) ),
 				'permission_callback' => [ $this->auth, 'validate_rest_request' ],
 			]
 		);
@@ -92,7 +92,7 @@ class RestApi {
 			'/checkout-sessions/(?P<id>[a-zA-Z0-9_\-]+)/complete',
 			[
 				'methods'             => \WP_REST_Server::CREATABLE,
-				'callback'            => Idempotency::wrap( [ $this, 'complete_session' ] ),
+				'callback'            => Idempotency::wrap( $this->guarded( [ $this, 'complete_session' ], 'complete' ) ),
 				'permission_callback' => [ $this->auth, 'validate_rest_request' ],
 			]
 		);
@@ -103,7 +103,7 @@ class RestApi {
 			'/checkout-sessions/(?P<id>[a-zA-Z0-9_\-]+)/cancel',
 			[
 				'methods'             => \WP_REST_Server::CREATABLE,
-				'callback'            => Idempotency::wrap( [ $this, 'cancel_session' ] ),
+				'callback'            => Idempotency::wrap( $this->guarded( [ $this, 'cancel_session' ], 'cancel' ) ),
 				'permission_callback' => [ $this->auth, 'validate_rest_request' ],
 			]
 		);
@@ -114,7 +114,7 @@ class RestApi {
 			'/orders/(?P<id>[0-9]+)',
 			[
 				'methods'             => \WP_REST_Server::READABLE,
-				'callback'            => [ $this, 'get_order' ],
+				'callback'            => $this->guarded( [ $this, 'get_order' ], 'get_order' ),
 				'permission_callback' => [ $this->auth, 'validate_rest_request' ],
 			]
 		);
@@ -125,10 +125,49 @@ class RestApi {
 			OAuth::ROUTE,
 			[
 				'methods'             => \WP_REST_Server::CREATABLE,
-				'callback'            => [ OAuth::class, 'token_endpoint' ],
+				'callback'            => $this->guarded( [ OAuth::class, 'token_endpoint' ], 'oauth_token' ),
 				'permission_callback' => '__return_true',
 			]
 		);
+	}
+
+	/**
+	 * Run a route callback so that an error thrown inside it, usually by another plugin's
+	 * WooCommerce hook, never becomes an HTTP 500 page:
+	 * - It is logged with its source plugin, theme or file and kept for the Overview health check.
+	 * - The answer is the UCP protocol error 503 (temporary unavailability), which is not stored
+	 *   under the Idempotency-Key, so a retry runs again.
+	 * - /complete handles errors after its claim itself (complete_session): the payment is
+	 *   reconciled at once and the answer is HTTP 200, as Google requires for payments. An error
+	 *   that reaches this guard from /complete happened before the claim: nothing was charged.
+	 * Other plugins also call WC()->session during these hooks (it is null on REST requests), so
+	 * an in-memory session is in place for the request: nothing is saved, no cookie is set.
+	 * https://developers.google.com/merchant/ucp/guides/overview/error-codes
+	 *
+	 * @param callable $handler   Route callback.
+	 * @param string   $operation Operation name for the log.
+	 * @return callable
+	 */
+	private function guarded( callable $handler, string $operation ): callable {
+		return static function ( \WP_REST_Request $request ) use ( $handler, $operation ) {
+			$wc       = function_exists( 'WC' ) ? WC() : null;
+			$previous = null !== $wc ? $wc->session : null;
+			$session  = null;
+			if ( null !== $wc && null === $previous ) {
+				$session     = new MemorySession();
+				$wc->session = $session;
+			}
+			try {
+				return $handler( $request );
+			} catch ( \Throwable $e ) {
+				ThirdPartyErrors::record( $e, $operation );
+				return new \WP_Error( 'service_unavailable', __( 'The store could not handle this request right now. Try again later.', 'coalition-google-ucp' ), [ 'status' => 503 ] );
+			} finally {
+				if ( null !== $session && $wc->session === $session ) {
+					$wc->session = $previous; // Null again, as WooCommerce leaves it on REST requests.
+				}
+			}
+		};
 	}
 
 	/**
@@ -258,7 +297,6 @@ class RestApi {
 	 *
 	 * @param \WP_REST_Request $request Request.
 	 * @return \WP_REST_Response|\WP_Error
-	 * @throws \Throwable Re-thrown after logging; the session claim is kept.
 	 */
 	public function complete_session( \WP_REST_Request $request ) {
 		$session_id = sanitize_text_field( $request->get_param( 'id' ) );
@@ -320,12 +358,24 @@ class RestApi {
 		$session['claim_version'] = $claim_version;
 
 		try {
-			$completion_result = $this->payment_handler->process_payment_and_create_order( $session, $body );
+			return $this->complete_claimed( $session_id, $session, $body, $previous_status, $claim_version );
 		} catch ( \Throwable $e ) {
-			// Unknown outcome: keep the claim until the lock timeout, then recover_stuck_session() decides.
-			$this->logger->error( 'Exception during /complete; session left in complete_in_progress until the lock timeout', [ 'session_id' => $session_id ] );
-			throw $e;
+			return $this->after_complete_error( $session_id, $e );
 		}
+	}
+
+	/**
+	 * The part of /complete that runs under the claim: payment, order, and the answer.
+	 *
+	 * @param string $session_id      Session id.
+	 * @param array  $session         Session, with the claim version.
+	 * @param array  $body            Request body.
+	 * @param string $previous_status Status before the claim.
+	 * @param int    $claim_version   Row version this request's claim holds.
+	 * @return \WP_REST_Response|\WP_Error
+	 */
+	private function complete_claimed( string $session_id, array $session, array $body, string $previous_status, int $claim_version ) {
+		$completion_result = $this->payment_handler->process_payment_and_create_order( $session, $body );
 
 		if ( is_wp_error( $completion_result ) ) {
 			$this->session_manager->release_completion_claim( $session_id, $previous_status, $claim_version );
@@ -362,6 +412,58 @@ class RestApi {
 			return $completed;
 		}
 		return new \WP_REST_Response( Checkout::to_response( $completed ), 200 );
+	}
+
+	/**
+	 * An error was thrown while this request held the /complete claim (usually another plugin's
+	 * hook during order creation or payment completion). The payment is never left to guess:
+	 * the session is reconciled with the gateway now, by the PaymentIntent ids recorded before
+	 * the confirm call (the same as the stuck-session recovery, without waiting for the lock
+	 * timeout; this request is done, so no confirm is still in flight from it).
+	 * - Paid: the order is linked and the completed checkout is returned.
+	 * - Nothing charged (Stripe said so; an unconfirmed PaymentIntent is cancelled): the claim is
+	 *   released and payment_failed (recoverable) is returned, so the buyer can try again.
+	 * - Still unknown (Stripe unreachable, or the payment needs the merchant): the claim is kept,
+	 *   complete_in_progress is returned, and the sweep reconciles it later.
+	 * Always HTTP 200, as Google requires for payment outcomes.
+	 *
+	 * @param string     $session_id Session id.
+	 * @param \Throwable $error      The error.
+	 * @return \WP_REST_Response|\WP_Error
+	 */
+	private function after_complete_error( string $session_id, \Throwable $error ) {
+		ThirdPartyErrors::record( $error, 'complete' );
+		$this->logger->error( 'Error during /complete; reconciling the payment with the gateway now', [ 'session_id' => $session_id ] );
+		try {
+			$outcome = $this->session_manager->recover_stuck_session( $session_id, true );
+		} catch ( \Throwable $again ) {
+			ThirdPartyErrors::record( $again, 'complete_recovery' );
+			$outcome = 'unknown';
+		}
+		$this->logger->info( 'Payment after an error during /complete', [ 'session_id' => $session_id, 'outcome' => $outcome ] );
+
+		$current = $this->session_manager->get_session( $session_id );
+		if ( is_wp_error( $current ) ) {
+			return $current;
+		}
+		if ( SessionManager::STATUS_READY_FOR_COMPLETE === $current['status'] ) {
+			return new \WP_REST_Response(
+				UcpMessages::error_response(
+					[
+						UcpMessages::error(
+							'payment_failed',
+							__( 'The payment could not be processed and nothing was charged. Try again.', 'coalition-google-ucp' ),
+							UcpMessages::SEVERITY_RECOVERABLE,
+							'$.payment.instruments[0]'
+						),
+					]
+				),
+				200
+			);
+		}
+		// Completed (paid and linked), or complete_in_progress (unknown, or waiting for the
+		// merchant): the platform follows it with GET.
+		return new \WP_REST_Response( Checkout::to_response( $current ), 200 );
 	}
 
 	/**

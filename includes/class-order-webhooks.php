@@ -80,6 +80,9 @@ class OrderWebhooks {
 		$this->auth   = $auth;
 
 		add_action( 'woocommerce_payment_complete', [ $this, 'on_payment_complete' ], 20 );
+		// Recovery found the order paid: queue order_created if another plugin's error inside
+		// woocommerce_payment_complete stopped it (sent once: CREATED_SENT_META).
+		add_action( 'cucp_order_paid_recovered', [ $this, 'on_payment_complete' ], 10, 1 );
 		add_action( 'woocommerce_order_status_completed', [ $this, 'on_order_completed' ], 20, 2 );
 		add_action( 'woocommerce_order_status_cancelled', [ $this, 'on_order_cancelled' ], 20, 2 );
 		add_action( 'woocommerce_order_refunded', [ $this, 'on_order_refunded' ], 20, 2 );

@@ -136,7 +136,14 @@ class SessionManager {
 			if ( (string) $row['updated_at'] > $cutoff ) {
 				continue;
 			}
-			$outcome            = $this->recover_stuck_session( (string) $row['session_id'] );
+			try {
+				$outcome = $this->recover_stuck_session( (string) $row['session_id'] );
+			} catch ( \Throwable $e ) {
+				// Usually another plugin's hook while the order is marked paid: logged with its source;
+				// the session keeps its claim and is tried again on the next run.
+				ThirdPartyErrors::record( $e, 'sweep' );
+				$outcome = 'error';
+			}
 			$counts[ $outcome ] = ( $counts[ $outcome ] ?? 0 ) + 1;
 		}
 		if ( $counts ) {
@@ -797,6 +804,13 @@ class SessionManager {
 
 		if ( 'paid' === ( $result['outcome'] ?? '' ) && ! empty( $result['order_id'] ) ) {
 			$this->mark_completed( $session_id, (int) $result['order_id'] );
+			/**
+			 * A stuck checkout was found paid. Lets the order-created event be queued when another
+			 * plugin's error inside woocommerce_payment_complete stopped it (sent once).
+			 *
+			 * @param int $order_id Order id.
+			 */
+			do_action( 'cucp_order_paid_recovered', (int) $result['order_id'] );
 			$this->logger->warning( 'Stuck /complete recovered: payment confirmed, session completed', [ 'session_id' => $session_id ] );
 			return 'completed';
 		}
