@@ -133,6 +133,15 @@ class Diagnostics {
 	 * Health checks table (Overview tab).
 	 */
 	public function render_health_checks(): void {
+		self::render_checks_table( $this->run_health_checks() );
+	}
+
+	/**
+	 * A table of checks (label, Pass / Notice / Fail, details).
+	 *
+	 * @param array<int, array{label: string, status: string, message: string}> $checks Checks.
+	 */
+	public static function render_checks_table( array $checks ): void {
 		?>
 		<table class="widefat striped" style="max-width: 900px; margin-bottom: 30px;">
 			<thead>
@@ -143,7 +152,7 @@ class Diagnostics {
 				</tr>
 			</thead>
 			<tbody>
-				<?php foreach ( $this->run_health_checks() as $check ) : ?>
+				<?php foreach ( $checks as $check ) : ?>
 					<tr>
 						<td><strong><?php echo esc_html( $check['label'] ); ?></strong></td>
 						<td>

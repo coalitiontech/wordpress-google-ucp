@@ -85,7 +85,7 @@ just additions.
 | 5 Security | Admin hardening (caps, nonces, sanitize, escape) | Partial | settings.php:44-50,92 | https://developer.wordpress.org/apis/security/ | Caps + nonces present. Several gaps: see Security findings S5-S9. |
 | 5 Security | Secrets at rest | Done | includes/class-secrets.php; admin/class-settings.php (Security tab) | same | Fixed 2026-12-18, branch `feat/google-mvp`: API key stored as a hash only (shown once); private signing key AES-256-GCM encrypted; key from `CUCP_ENCRYPTION_KEY` or `wp_salt()`; options not autoloaded; changed key detected. |
 | 5 Security | No PII in logs | Done | class-pii-masker.php; class-logger.php:52-71; class-order-webhooks.php (payload_body, payload_for_display); class-retention.php | same | Every log entry masked (keys + free-text emails, phones, Luhn card numbers, Stripe keys, order keys). Webhook payloads encrypted at rest until delivered, then replaced by a masked copy; responses masked. Daily retention (default 30 days). Step 12. |
-| 5 Security | Rate limiting; WAF notes | Missing | none | https://developers.google.com/merchant/ucp/guides/overview/network-and-waf | Failed-auth rate limit **deferred post-launch**. |
+| 5 Security | Rate limiting; WAF notes | Partial | docs/production-checklist.md (step 8); admin/class-preflight.php | https://developers.google.com/merchant/ucp/guides/overview/network-and-waf | 1.1.7: WAF, rate-limit, geo-blocking and cache rules for Wordfence, WP Rocket and other firewalls in the production checklist (no IP or User-Agent allowlists, as Google says). Failed-auth rate limit **deferred post-launch**. |
 | 5 Security | PCI scope | Partial | class-payment-handler.php | same | Raw card not handled (token only). Tokens are not logged. Good. Sandbox mock accepts anything. |
 | 6 Merchant Center | Supplementary feed (generator, URL, schedule) | Done | class-supplementary-feed.php; settings.php (Products & feed tab) | https://developers.google.com/merchant/ucp/guides/overview/merchant-center ; https://support.google.com/merchants/answer/17251586 | Step 9: TSV or XML, one row per simple product/variation (variable parents and unpublished items skipped), built in batches of 200 through Action Scheduler every N hours (default 24) into a protected uploads folder, served at a secret-token URL (`/?cucp_feed=…`, rotatable). Diagnostics shows the last build. |
 | 6 Merchant Center | `native_commerce(checkout_eligibility)`, `merchant_item_id`, `consumer_notice`, `variant_option` | Partial | class-supplementary-feed.php | https://developers.google.com/merchant/ucp/guides/overview/merchant-center | `native_commerce(checkout_eligibility:cart_eligibility)` on every row, both flags always (Google overwrites the whole group per upload; `cart_eligibility` setting: true (default) / same as checkout / false); `variant_option`, `item_group_id` and `item_group_title` for variations (none of the option names for "any" variations); optional `price`/`sale_price`/`availability`. Not sent: `merchant_item_id` (checkout and feed ids are the same by design), `consumer_notice` (Google's two pages disagree on the XML element names). |
@@ -275,6 +275,15 @@ Google MVP steps 1–12 and the local part of step 13 are done on `feat/google-m
 Settings, keys, tables and sessions are kept: deactivation only flushes the rewrite rules. **Never delete the plugin to do this**: deleting runs `uninstall.php`, which removes every plugin option, the signing keys and the plugin's tables.
 
 ## 10. Change log
+
+### 2026-12-19: production readiness (branch `chore/production-readiness`, version 1.1.7)
+
+Reference: https://developers.google.com/merchant/ucp/guides/overview/network-and-waf, https://developers.google.com/merchant/ucp/guides/overview/authentication. No database change.
+
+- Token lifetime (staging reported `expires_in` 3600 after setting 300): not a bug. The Security tab form posts `cucp_auth[oauth_token_lifetime]` to options.php, `Settings::sanitize` clamps it to 300..86400 and `OAuth::lifetime()` reads the same key; a fresh staging token still returned 3600, so the value was never stored. New test `test_token_lifetime_saved_from_the_security_tab_form_reaches_the_token_endpoint` covers the whole path.
+- Production pre-flight table on the Overview tab (`Admin\Preflight`): environment and Stripe mode, Google Pay merchant ID, `CUCP_ENCRYPTION_KEY`, WP Rocket "never cache" rules (`get_rocket_cache_reject_uri()` or the saved `cache_reject_uri`), server cron (`DISABLE_WP_CRON` and events over 15 minutes late), ship-to countries (US only), plugin folder `wordpress-google-ucp`. Fail in Production when checkout breaks (environment, merchant ID, WP Rocket), notice otherwise; notice in Sandbox.
+- docs/production-checklist.md: go-live steps and rollback.
+- Tests: test-preflight.php; test-oauth.php.
 
 ### 2026-12-19: native checkout gaps from the audit (branch `feat/native-checkout-v116`, version 1.1.6)
 

@@ -1067,6 +1067,11 @@ class Settings {
 				</p>
 			</div>
 		<?php endif; ?>
+		<h2><?php esc_html_e( 'Production pre-flight', 'coalition-google-ucp' ); ?></h2>
+		<p class="description" style="max-width: 900px;">
+			<?php esc_html_e( 'The setup to finish before you choose Production on the General tab. In Production, Fail means Google checkout does not work and Notice means it works less reliably or less safely. In Sandbox every open item is a Notice. Step by step: docs/production-checklist.md in the plugin repository.', 'coalition-google-ucp' ); ?>
+		</p>
+		<?php Diagnostics::render_checks_table( Preflight::checks() ); ?>
 		<h2><?php esc_html_e( 'Health checks', 'coalition-google-ucp' ); ?></h2>
 		<?php
 		MerchantCenterChecklist::render();
