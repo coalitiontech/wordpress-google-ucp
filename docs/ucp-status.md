@@ -192,7 +192,7 @@ Order is by launch risk: money safety first, then what Google needs to call you 
 - ~~`Idempotency-Key` table for POST/PUT~~ Done 2026-12-18 (moved before launch: the conformance suite tests it).
 
 **Post-merge follow-ups (review round 5, Low findings and nits, logged 2026-12-19):**
-- Transient failures (`intent_lookup_failed`, `intent_create_failed`, `intent_not_saved`, `gateway_unavailable`) answer `payment_failed` + `unrecoverable`. Nothing was charged and a retry is safe: make them recoverable.
+- ~~Transient failures (`intent_lookup_failed`, `intent_create_failed`, `intent_not_saved`, `gateway_unavailable`) answer `payment_failed` + `unrecoverable`.~~ Done in 1.1.6: `recoverable`, and not replayed for the same Idempotency-Key.
 - `recover_stuck_session()` ignores the return value of `advance_payment_attempt()`. If it returns 0 the session is released on the old attempt and the next /complete gets one needless unrecoverable failure (no money risk).
 - `cucp_needs_merchant` entries are cleared only in `recover_stuck_session`; entries for sessions that retention deletes stay. Clear them in retention.
 - `charged_after_release_orders()` limit of 200 counts orders already linked; on a long-running store older open alerts can drop out of the list.

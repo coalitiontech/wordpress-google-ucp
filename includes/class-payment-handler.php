@@ -1437,12 +1437,15 @@ class PaymentHandler {
 				'handler_id' => (string) $handler_id,
 			] );
 
+			// Nothing was charged and the gateway may be back on the next try: recoverable, and not
+			// replayed for a retry with the same Idempotency-Key.
+			Idempotency::do_not_store();
 			return [
 				'is_payment_error' => true,
 				'payload'          => $this->build_payment_error_payload(
 					'payment_failed',
-					__( 'Payment could not be processed.', 'coalition-google-ucp' ),
-					'unrecoverable'
+					__( 'Payment could not be processed and nothing was charged. Try again.', 'coalition-google-ucp' ),
+					UcpMessages::SEVERITY_RECOVERABLE
 				),
 			];
 		}
@@ -1567,10 +1570,14 @@ class PaymentHandler {
 					'recoverable'
 				);
 			} else {
+				// A technical failure that Stripe confirmed charged nothing (an unknown outcome was
+				// handled above): the buyer can try again. Google: severity decides terminal, and
+				// unrecoverable would end the checkout. Not replayed for the same Idempotency-Key.
+				Idempotency::do_not_store();
 				$payload = $this->build_payment_error_payload(
 					'payment_failed',
-					__( 'Payment could not be processed.', 'coalition-google-ucp' ),
-					'unrecoverable'
+					__( 'Payment could not be processed and nothing was charged. Try again.', 'coalition-google-ucp' ),
+					UcpMessages::SEVERITY_RECOVERABLE
 				);
 			}
 

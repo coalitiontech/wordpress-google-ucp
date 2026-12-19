@@ -121,4 +121,39 @@ class Test_Native_Checkout extends Cucp_Test_Case {
 		$this->assertSame( 'ok', \Coalition\GoogleUCP\Admin\Diagnostics::google_pay_merchant_check()['status'] );
 		WC_Stripe_Mode::$test = true;
 	}
+
+	// ---------------------------------------------------------------------------------------
+	// 3. Payment errors: the checkout with messages; nothing charged is recoverable.
+	// ---------------------------------------------------------------------------------------
+
+	public function test_a_decline_returns_the_checkout_with_the_message_first(): void {
+		$this->use_adapter( new Cucp_Fake_Declining_Adapter() );
+		$session = $this->create_ready_session();
+
+		$data = $this->rest( 'POST', $this->complete_route( $session['id'] ), $this->complete_body() )->get_data();
+		$this->assertSame( 'success', $data['ucp']['status'] );
+		$this->assertSame( $session['id'], $data['id'] );
+		$this->assertSame( SessionManager::STATUS_READY_FOR_COMPLETE, $data['status'] );
+		$this->assertSame( [ 'error', 'payment_declined', 'recoverable', '$.payment.instruments[0]' ], [ $data['messages'][0]['type'], $data['messages'][0]['code'], $data['messages'][0]['severity'], $data['messages'][0]['path'] ] );
+		foreach ( [ 'line_items', 'totals', 'links', 'currency' ] as $key ) {
+			$this->assertArrayHasKey( $key, $data, "Full checkout: $key" );
+		}
+		$this->assertArrayNotHasKey( 'payment', $data, 'Nothing was confirmed.' );
+	}
+
+	public function test_a_technical_failure_is_recoverable_and_a_retry_with_the_same_key_runs_again(): void {
+		$this->use_adapter( new Cucp_Fake_Broken_Adapter() );
+		$session = $this->create_ready_session();
+		$headers = [ 'idempotency-key' => 'retry-key-1' ];
+
+		$first = $this->rest( 'POST', $this->complete_route( $session['id'] ), $this->complete_body(), self::API_KEY, $headers )->get_data();
+		$this->assertSame( 'payment_failed', $first['messages'][0]['code'] );
+		$this->assertSame( 'recoverable', $first['messages'][0]['severity'] );
+		$this->assertSame( SessionManager::STATUS_READY_FOR_COMPLETE, $first['status'] );
+
+		// The gateway is back: the same key is not answered from the stored failure.
+		$this->use_adapter( new Cucp_Fake_Real_Adapter() );
+		$second = $this->rest( 'POST', $this->complete_route( $session['id'] ), $this->complete_body(), self::API_KEY, $headers )->get_data();
+		$this->assertSame( SessionManager::STATUS_COMPLETED, $second['status'] );
+	}
 }
