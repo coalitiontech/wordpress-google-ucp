@@ -102,4 +102,23 @@ class Test_Native_Checkout extends Cucp_Test_Case {
 		$this->assertArrayNotHasKey( 'card_art', $clean['display'], 'HTTPS card art only.' );
 		$this->assertArrayNotHasKey( 'credential', $clean );
 	}
+
+	// ---------------------------------------------------------------------------------------
+	// 2. Google Pay merchant ID: required in Production.
+	// ---------------------------------------------------------------------------------------
+
+	public function test_missing_google_pay_merchant_id_fails_the_health_check_in_production_only(): void {
+		$this->set_settings( [ 'gpay_merchant_id' => '' ] );
+		$this->assertSame( 'warning', \Coalition\GoogleUCP\Admin\Diagnostics::google_pay_merchant_check()['status'], 'Optional in TEST.' );
+
+		WC_Stripe_Mode::$test = false;
+		$this->set_settings( [ 'environment' => 'production', 'gpay_merchant_id' => '' ] );
+		$check = \Coalition\GoogleUCP\Admin\Diagnostics::google_pay_merchant_check();
+		$this->assertSame( 'fail', $check['status'] );
+		$this->assertStringContainsString( 'PRODUCTION', $check['message'] );
+
+		$this->set_settings( [ 'environment' => 'production', 'gpay_merchant_id' => 'BCR2DN4T000000' ] );
+		$this->assertSame( 'ok', \Coalition\GoogleUCP\Admin\Diagnostics::google_pay_merchant_check()['status'] );
+		WC_Stripe_Mode::$test = true;
+	}
 }

@@ -285,6 +285,36 @@ class Diagnostics {
 	}
 
 	/**
+	 * Google Pay merchant ID: required in the PRODUCTION environment, optional (and ignored) in
+	 * TEST. https://developers.google.com/pay/api/universal-commerce-protocol/google-pay-payment-handler
+	 *
+	 * @return array{label: string, status: string, message: string}
+	 */
+	public static function google_pay_merchant_check(): array {
+		$label = __( 'Google Pay merchant ID', 'coalition-google-ucp' );
+		$id    = trim( (string) \Coalition\GoogleUCP\Options::value( 'gpay_merchant_id' ) );
+		if ( '' !== $id ) {
+			return [
+				'label'   => $label,
+				'status'  => 'ok',
+				'message' => __( 'Set (Payments tab); published in the Google Pay handler.', 'coalition-google-ucp' ),
+			];
+		}
+		if ( \Coalition\GoogleUCP\Environment::is_production() ) {
+			return [
+				'label'   => $label,
+				'status'  => 'fail',
+				'message' => __( 'Missing. Google Pay requires a merchant ID with production access (Google Pay & Wallet Console) in the PRODUCTION environment: set it on the Payments tab.', 'coalition-google-ucp' ),
+			];
+		}
+		return [
+			'label'   => $label,
+			'status'  => 'warning',
+			'message' => __( 'Not set. Optional in TEST; required before switching to Production (Payments tab).', 'coalition-google-ucp' ),
+		];
+	}
+
+	/**
 	 * Run and compile system health checks.
 	 *
 	 * @return array
@@ -382,6 +412,7 @@ class Diagnostics {
 			'status'  => '' !== $pk ? 'ok' : ( $is_production ? 'fail' : 'warning' ),
 			'message' => '' !== $pk ? __( 'Profile publishes gateway "stripe" with the Stripe publishable key.', 'coalition-google-ucp' ) : __( 'No Stripe publishable key: Google Pay cannot tokenize cards for this store.', 'coalition-google-ucp' ),
 		];
+		$checks[]      = self::google_pay_merchant_check();
 		$webhook_ready = '' !== OrderWebhooks::endpoint() && '' !== OrderWebhooks::api_key();
 		$checks[]      = [
 			'label'   => __( 'Order webhooks', 'coalition-google-ucp' ),
