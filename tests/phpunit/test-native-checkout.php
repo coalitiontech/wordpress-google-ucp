@@ -270,4 +270,55 @@ class Test_Native_Checkout extends Cucp_Test_Case {
 		}
 		$this->assertSame( 'Privacy policy', wp_list_filter( $data['links'], [ 'type' => 'privacy_policy' ] ) ? array_values( wp_list_filter( $data['links'], [ 'type' => 'privacy_policy' ] ) )[0]['title'] : '' );
 	}
+
+	// ---------------------------------------------------------------------------------------
+	// 11. continue_url while the checkout is open, and with unrecoverable errors.
+	// ---------------------------------------------------------------------------------------
+
+	public function test_open_checkouts_have_a_continue_url_and_closed_ones_do_not(): void {
+		$this->use_adapter( new Cucp_Fake_Real_Adapter() );
+		$session = $this->create_ready_session();
+		$product = wc_get_product( (int) $session['line_items'][0]['product_id'] );
+
+		$data = $this->rest( 'GET', '/ucp/v1/checkout-sessions/' . $session['id'] )->get_data();
+		$this->assertSame( $product->get_permalink(), $data['continue_url'] ?? '', 'Single item: its product page.' );
+
+		$data = $this->rest( 'POST', $this->complete_route( $session['id'] ), $this->complete_body() )->get_data();
+		$this->assertSame( SessionManager::STATUS_COMPLETED, $data['status'] );
+		$this->assertArrayNotHasKey( 'continue_url', $data );
+	}
+
+	public function test_a_multi_item_checkout_continues_at_the_shop(): void {
+		$first  = $this->create_virtual_product();
+		$second = $this->create_virtual_product( '5.00' );
+		$data   = $this->rest(
+			'POST',
+			'/ucp/v1/checkout-sessions',
+			[
+				'line_items' => [
+					[ 'item' => [ 'id' => (string) $first->get_id() ], 'quantity' => 1 ],
+					[ 'item' => [ 'id' => (string) $second->get_id() ], 'quantity' => 1 ],
+				],
+			]
+		)->get_data();
+		$this->assertSame( SessionManager::STATUS_INCOMPLETE, $data['status'] );
+		$this->assertSame( wc_get_page_permalink( 'shop' ), $data['continue_url'] );
+
+		$filter = static fn() => '';
+		add_filter( 'cucp_continue_url', $filter );
+		$again = $this->rest( 'GET', '/ucp/v1/checkout-sessions/' . $data['id'] )->get_data();
+		remove_filter( 'cucp_continue_url', $filter );
+		$this->assertArrayNotHasKey( 'continue_url', $again, 'The filter can leave it out.' );
+	}
+
+	public function test_an_unrecoverable_create_error_has_a_continue_url(): void {
+		$product = $this->create_virtual_product();
+		$product->set_stock_status( 'outofstock' );
+		$product->save();
+		$data = $this->rest( 'POST', '/ucp/v1/checkout-sessions', [ 'line_items' => [ [ 'item' => [ 'id' => (string) $product->get_id() ], 'quantity' => 1 ] ] ] )->get_data();
+
+		$this->assertSame( 'error', $data['ucp']['status'] );
+		$this->assertSame( 'unrecoverable', $data['messages'][0]['severity'] );
+		$this->assertSame( wc_get_page_permalink( 'shop' ), $data['continue_url'] ?? '' );
+	}
 }

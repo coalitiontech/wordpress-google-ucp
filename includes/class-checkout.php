@@ -88,6 +88,15 @@ final class Checkout {
 			$response['expires_at'] = (string) $session['expires_at'];
 		}
 
+		// Where the buyer can carry on at the store while the checkout is open (handoff and
+		// recovery; see https://ucp.dev/2026-04-08/specification/checkout/ ).
+		if ( ! in_array( $session['status'], [ SessionManager::STATUS_COMPLETED, SessionManager::STATUS_CANCELED ], true ) ) {
+			$continue_url = self::continue_url( $session );
+			if ( '' !== $continue_url ) {
+				$response['continue_url'] = $continue_url;
+			}
+		}
+
 		// The confirmed instrument (Google: "echoing instrument metadata and billing address, without
 		// the sensitive credential token or signals").
 		// (see https://developers.google.com/merchant/ucp/implementation/2026-04-08/native-checkout-api ).
@@ -107,6 +116,35 @@ final class Checkout {
 		}
 
 		return $response;
+	}
+
+	/**
+	 * Store page where the buyer can carry on: the product of a single-item checkout, else the
+	 * shop page (the home page when there is none). Absolute URL; '' when none can be built.
+	 *
+	 * @param array $session Internal session ([] for a request that has no checkout).
+	 * @return string
+	 */
+	public static function continue_url( array $session = [] ): string {
+		$url   = '';
+		$items = array_values( (array) ( $session['line_items'] ?? [] ) );
+		if ( 1 === count( $items ) && ! empty( $items[0]['product_id'] ) ) {
+			$product = wc_get_product( (int) $items[0]['product_id'] );
+			if ( $product instanceof \WC_Product ) {
+				$url = (string) $product->get_permalink();
+			}
+		}
+		if ( '' === $url ) {
+			$url = (string) wc_get_page_permalink( 'shop' );
+		}
+		/**
+		 * Filter the continue_url of a checkout (or of an error response, session []).
+		 *
+		 * @param string $url     Absolute URL ('' to leave it out).
+		 * @param array  $session Internal session, or [].
+		 */
+		$url = esc_url_raw( (string) apply_filters( 'cucp_continue_url', $url, $session ), [ 'http', 'https' ] );
+		return str_starts_with( $url, 'http' ) ? $url : '';
 	}
 
 	/**
