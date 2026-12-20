@@ -135,12 +135,19 @@ class Test_Native_Checkout extends Cucp_Test_Case {
 		$data = $this->rest( 'POST', $this->complete_route( $session['id'] ), $this->complete_body() )->get_data();
 		$this->assertSame( 'success', $data['ucp']['status'] );
 		$this->assertSame( $session['id'], $data['id'] );
-		$this->assertSame( SessionManager::STATUS_READY_FOR_COMPLETE, $data['status'] );
+		$this->assertSame( SessionManager::STATUS_INCOMPLETE, $data['status'], 'Google: a /complete that cannot complete answers incomplete.' );
 		$this->assertSame( [ 'error', 'payment_declined', 'recoverable', '$.payment.instruments[0]' ], [ $data['messages'][0]['type'], $data['messages'][0]['code'], $data['messages'][0]['severity'], $data['messages'][0]['path'] ] );
 		foreach ( [ 'line_items', 'totals', 'links', 'currency' ] as $key ) {
 			$this->assertArrayHasKey( $key, $data, "Full checkout: $key" );
 		}
 		$this->assertArrayNotHasKey( 'payment', $data, 'Nothing was confirmed.' );
+
+		// Only the answer says incomplete: the session stays ready, and another payment method completes it.
+		$this->assertSame( SessionManager::STATUS_READY_FOR_COMPLETE, Plugin::instance()->session_manager->get_session( $session['id'] )['status'] );
+		$get = $this->rest( 'GET', '/ucp/v1/checkout-sessions/' . $session['id'] )->get_data();
+		$this->assertSame( SessionManager::STATUS_READY_FOR_COMPLETE, $get['status'] );
+		$this->use_adapter( new Cucp_Fake_Real_Adapter() );
+		$this->assertSame( SessionManager::STATUS_COMPLETED, $this->rest( 'POST', $this->complete_route( $session['id'] ), $this->complete_body() )->get_data()['status'] );
 	}
 
 	public function test_a_technical_failure_is_recoverable_and_a_retry_with_the_same_key_runs_again(): void {
@@ -151,7 +158,7 @@ class Test_Native_Checkout extends Cucp_Test_Case {
 		$first = $this->rest( 'POST', $this->complete_route( $session['id'] ), $this->complete_body(), self::API_KEY, $headers )->get_data();
 		$this->assertSame( 'payment_failed', $first['messages'][0]['code'] );
 		$this->assertSame( 'recoverable', $first['messages'][0]['severity'] );
-		$this->assertSame( SessionManager::STATUS_READY_FOR_COMPLETE, $first['status'] );
+		$this->assertSame( SessionManager::STATUS_INCOMPLETE, $first['status'] );
 
 		// The gateway is back: the same key is not answered from the stored failure.
 		$this->use_adapter( new Cucp_Fake_Real_Adapter() );
@@ -210,7 +217,8 @@ class Test_Native_Checkout extends Cucp_Test_Case {
 
 		$data = $this->rest( 'POST', $this->complete_route( $session['id'] ), $body, self::API_KEY, $headers )->get_data();
 		$this->assertSame( 'success', $data['ucp']['status'] );
-		$this->assertSame( SessionManager::STATUS_READY_FOR_COMPLETE, $data['status'] );
+		$this->assertSame( SessionManager::STATUS_INCOMPLETE, $data['status'], 'Google: missing information at /complete answers incomplete.' );
+		$this->assertSame( SessionManager::STATUS_READY_FOR_COMPLETE, Plugin::instance()->session_manager->get_session( $session['id'] )['status'], 'Stored session stays ready.' );
 		$this->assertSame( [ 'error', 'missing_billing_info', 'recoverable', '$.payment.instruments[0].billing_address' ], [ $data['messages'][0]['type'], $data['messages'][0]['code'], $data['messages'][0]['severity'], $data['messages'][0]['path'] ] );
 		$this->assertSame( 0, $adapter->charges );
 		$this->assertSame( [], wc_get_orders( [ 'limit' => -1, 'return' => 'ids', 'meta_key' => '_cucp_session_id', 'meta_value' => $session['id'] ] ), 'No order was created.' ); // phpcs:ignore WordPress.DB.SlowDBQuery

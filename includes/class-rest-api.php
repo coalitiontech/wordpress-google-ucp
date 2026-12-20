@@ -491,12 +491,20 @@ class RestApi {
 	}
 
 	/**
-	 * A /complete that charged nothing (decline, fraud rejection, technical failure, changed
-	 * totals): HTTP 200 with the checkout as it now is (back to ready_for_complete, `ucp.status`
-	 * success) and the payment messages first in `messages[]`. The checkout exists, so the bare
-	 * error response (`ucp.status` error, no checkout) is not used: that shape is for when no
-	 * checkout could be created.
-	 * https://developers.google.com/merchant/ucp/guides/overview/error-codes ;
+	 * A /complete that could not complete and charged nothing (missing billing address, decline,
+	 * fraud rejection, technical failure, changed totals): HTTP 200 with the checkout, `ucp.status`
+	 * success, and the messages first in `messages[]`. The checkout exists, so the bare error
+	 * response (`ucp.status` error, no checkout) is not used: that shape is for when no checkout
+	 * could be created.
+	 *
+	 * The answer's `status` is `incomplete` when one of these messages is an error, as in Google's
+	 * /complete example ("set status to incomplete and include one or more messages ... with
+	 * severity set to recoverable"). Only the answer says so: the stored session stays
+	 * ready_for_complete, because what is missing (a payment method that works, its billing
+	 * address) arrives with the next /complete, which must be accepted without an update first.
+	 * A GET shows the checkout as stored.
+	 * https://developers.google.com/merchant/ucp/implementation/2026-04-08/native-checkout-api
+	 * (Complete checkout session) ; https://developers.google.com/merchant/ucp/guides/overview/error-codes ;
 	 * https://ucp.dev/2026-04-08/specification/checkout/ (Error Handling)
 	 *
 	 * @param string $session_id Session id.
@@ -510,6 +518,9 @@ class RestApi {
 		}
 		$response             = Checkout::to_response( $session );
 		$response['messages'] = array_values( array_merge( $messages, $response['messages'] ?? [] ) );
+		if ( SessionManager::STATUS_READY_FOR_COMPLETE === ( $response['status'] ?? '' ) && in_array( 'error', array_column( $messages, 'type' ), true ) ) {
+			$response['status'] = SessionManager::STATUS_INCOMPLETE;
+		}
 		return new \WP_REST_Response( $response, 200 );
 	}
 
