@@ -87,6 +87,14 @@ if ( $cucp_stripe_live ) {
 	);
 }
 
+/*
+ * CUCP_TEST_NO_STAGING=1 runs the suite as the production build: the plugin does not load
+ * staging/ (no Sandbox mode field, no simulated payments). Tests that need staging/ skip.
+ */
+if ( '1' === getenv( 'CUCP_TEST_NO_STAGING' ) ) {
+	define( 'CUCP_DISABLE_STAGING', true );
+}
+
 tests_add_filter(
 	'muplugins_loaded',
 	static function () use ( $cucp_wc_dir, $cucp_plugin_dir, $cucp_stripe_live, $cucp_stripe_dir ): void {

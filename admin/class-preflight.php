@@ -304,7 +304,7 @@ final class Preflight {
 	}
 
 	/**
-	 * A problem row: in Production with its severity, in Sandbox a Notice to fix before switching.
+	 * A problem row: in Production with its severity, in Sandbox a Notice.
 	 *
 	 * @param string $label    Label.
 	 * @param string $severity Status in Production: warning or fail.
@@ -315,10 +315,16 @@ final class Preflight {
 	private static function problem( string $label, string $severity, string $problem, string $fix ): array {
 		$production = Environment::is_production();
 		$message    = $problem . ' <strong>' . esc_html__( 'How to fix:', 'coalition-google-ucp' ) . '</strong> ' . $fix;
-		if ( ! $production ) {
-			$message = '<em>' . esc_html__( 'Fix before switching to Production.', 'coalition-google-ucp' ) . '</em> ' . $message;
-		}
-		return self::row( $label, $production ? $severity : 'warning', $message );
+		$row        = self::row( $label, $production ? $severity : 'warning', $message );
+
+		/**
+		 * Filter a pre-flight problem row (the staging/ add-on adds its "Fix before switching to
+		 * Production" wording here).
+		 *
+		 * @param array  $row      Row: label, status and message.
+		 * @param string $severity Status in Production: warning or fail.
+		 */
+		return (array) apply_filters( 'cucp_preflight_problem', $row, $severity ) + $row;
 	}
 
 	/**

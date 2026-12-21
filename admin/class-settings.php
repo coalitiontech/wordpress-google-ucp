@@ -94,7 +94,6 @@ class Settings {
 		add_action( 'admin_menu', [ $this, 'register_admin_menu' ], 99 );
 		add_action( 'admin_init', [ $this, 'register_settings' ] );
 		add_action( 'admin_init', [ $this, 'handle_form_actions' ] );
-		add_action( 'admin_notices', [ $this, 'render_sandbox_notice' ] );
 		add_action( 'admin_notices', [ $this, 'render_environment_notice' ] );
 	}
 
@@ -135,8 +134,8 @@ class Settings {
 	 * @return array<string, array<string, array<string, mixed>>>
 	 */
 	public static function fields(): array {
-		$docs = self::GOOGLE_DOCS;
-		return [
+		$docs   = self::GOOGLE_DOCS;
+		$fields = [
 			'cucp_general'  => [
 				'environment' => [
 					'label'   => __( 'Environment', 'coalition-google-ucp' ),
@@ -146,7 +145,7 @@ class Settings {
 						'sandbox'    => __( 'Sandbox (Google Pay TEST, Stripe test mode)', 'coalition-google-ucp' ),
 						'production' => __( 'Production (Google Pay PRODUCTION, Stripe live mode)', 'coalition-google-ucp' ),
 					],
-					'help'    => __( 'Required: the UCP endpoints answer 503 until you choose. It must match the WooCommerce Stripe Gateway mode (sandbox = test, production = live); a mismatch is refused. HTTPS is required in both, except on localhost. Simulated payments are only possible in sandbox with Stripe in test mode.', 'coalition-google-ucp' ),
+					'help'    => __( 'Required: the UCP endpoints answer 503 until you choose. It must match the WooCommerce Stripe Gateway mode (sandbox = test, production = live); a mismatch is refused. HTTPS is required in both, except on localhost.', 'coalition-google-ucp' ),
 					'ref'     => $docs . 'guides/overview/native-checkout',
 				],
 				'partner_id'  => [
@@ -323,12 +322,6 @@ class Settings {
 					'help'  => __( 'From the Google Pay & Wallet Console. Published in the Google Pay handler of /.well-known/ucp. Required in Production (optional and ignored in TEST): the Overview shows a failed check while it is missing.', 'coalition-google-ucp' ),
 					'ref'   => 'https://developers.google.com/pay/api/web/guides/test-and-deploy/request-prod-access',
 				],
-				'sandbox_mode'     => [
-					'label'    => __( 'Sandbox mode', 'coalition-google-ucp' ),
-					'type'     => 'checkbox',
-					'checkbox' => __( 'Simulate payments when no real gateway is available (TEST ONLY)', 'coalition-google-ucp' ),
-					'help'     => __( 'Off by default. When on and the Stripe gateway is not available, /complete skips the charge and marks the order as paid without taking money. When off, /complete returns payment_failed instead. Not allowed in Production. A real gateway is always used when available.', 'coalition-google-ucp' ),
-				],
 			],
 			'cucp_webhooks' => [
 				'webhook_url'          => [
@@ -427,6 +420,13 @@ class Settings {
 				],
 			],
 		];
+
+		/**
+		 * Filter the settings field definitions (the staging/ add-on adds its fields here).
+		 *
+		 * @param array $fields Field definitions per option group.
+		 */
+		return (array) apply_filters( 'cucp_settings_fields', $fields );
 	}
 
 	/**
@@ -503,7 +503,7 @@ class Settings {
 	 * @param string $text  Text.
 	 * @param string $type  error|warning|updated.
 	 */
-	private static function notice( string $group, string $code, string $text, string $type ): void {
+	public static function notice( string $group, string $code, string $text, string $type ): void {
 		if ( self::is_saving( $group ) && function_exists( 'add_settings_error' ) ) {
 			add_settings_error( 'cucp_messages', $code, $text, $type );
 		}
@@ -612,10 +612,6 @@ class Settings {
 				if ( '' === trim( (string) $clean['gpay_merchant_id'] ) && Environment::is_production() ) {
 					self::notice( $group, 'cucp_missing_gpay_merchant', self::missing_merchant_id_text(), 'warning' );
 				}
-				if ( 'yes' === $clean['sandbox_mode'] && ( ! Environment::is_sandbox() || 'test' !== Environment::stripe_mode() ) ) {
-					$clean['sandbox_mode'] = 'no';
-					self::notice( $group, 'cucp_sandbox_blocked', __( 'Simulated payments need the Sandbox environment and the WooCommerce Stripe Gateway in test mode. Sandbox mode was turned off.', 'coalition-google-ucp' ), 'error' );
-				}
 				break;
 			case 'cucp_webhooks':
 				// HTTPS only. esc_url_raw() drops "{" and "}", so the placeholder is encoded around it.
@@ -637,6 +633,14 @@ class Settings {
 				break;
 		}
 
+		// Stored keys of this group without a field here (e.g. sandbox_mode when staging/ is not
+		// loaded) are kept as they are: never changed, never read by core.
+		foreach ( array_keys( $defaults ) as $key ) {
+			if ( ! array_key_exists( $key, $clean ) && array_key_exists( $key, $current ) ) {
+				$clean[ $key ] = $current[ $key ];
+			}
+		}
+
 		// Fields that were neither submitted nor stored stay unstored (their default applies).
 		foreach ( $unstored as $key ) {
 			unset( $clean[ $key ] );
@@ -654,7 +658,7 @@ class Settings {
 
 	/**
 	 * General tab rules: an environment must be chosen and match the Stripe mode (else the stored
-	 * one is kept); Production turns sandbox mode off and runs pre-flight checks.
+	 * one is kept); Production runs pre-flight checks.
 	 *
 	 * @param array $clean   Sanitized values.
 	 * @param array $current Stored values.
@@ -674,10 +678,6 @@ class Settings {
 		}
 		if ( 'production' !== $clean['environment'] ) {
 			return $clean;
-		}
-		if ( 'yes' === Options::get( 'sandbox_mode', 'no' ) ) {
-			Options::update( [ 'sandbox_mode' => 'no' ] );
-			self::notice( 'cucp_general', 'cucp_sandbox_blocked', __( 'Sandbox mode (simulated payments) is not allowed in Production. It was turned off.', 'coalition-google-ucp' ), 'warning' );
 		}
 		if ( '' === trim( (string) Options::get( 'gpay_merchant_id', '' ) ) ) {
 			self::notice( 'cucp_general', 'cucp_missing_gpay_merchant', self::missing_merchant_id_text(), 'warning' );
@@ -849,32 +849,6 @@ class Settings {
 			<p><strong><?php esc_html_e( 'Google UCP is not ready.', 'coalition-google-ucp' ); ?></strong>
 			<?php echo esc_html( $text ); ?>
 			<a href="<?php echo esc_url( self::tab_url( 'general' ) ); ?>"><?php esc_html_e( 'General settings', 'coalition-google-ucp' ); ?></a></p>
-		</div>
-		<?php
-	}
-
-	/**
-	 * Persistent warning on every admin screen while simulated payments are on.
-	 */
-	public function render_sandbox_notice(): void {
-		if ( ! current_user_can( 'manage_woocommerce' ) || 'yes' !== Options::get( 'sandbox_mode', 'no' ) ) {
-			return;
-		}
-
-		if ( ! PaymentHandler::is_sandbox_mode_active() ) {
-			?>
-			<div class="notice notice-error">
-				<p><strong><?php esc_html_e( 'Google UCP: simulated payments are blocked.', 'coalition-google-ucp' ); ?></strong>
-				<?php esc_html_e( 'Sandbox mode is switched on, but it only works in the Sandbox environment with the WooCommerce Stripe Gateway in test mode, so it is ignored. Turn sandbox mode off (Payments tab).', 'coalition-google-ucp' ); ?></p>
-			</div>
-			<?php
-			return;
-		}
-
-		?>
-		<div class="notice notice-warning">
-			<p><strong><?php esc_html_e( 'Google UCP sandbox mode is ON.', 'coalition-google-ucp' ); ?></strong>
-			<?php esc_html_e( 'When no real payment gateway is available, checkouts are simulated: no card is charged, but orders are marked as paid. For testing only. Turn it off before going live.', 'coalition-google-ucp' ); ?></p>
 		</div>
 		<?php
 	}
@@ -1231,10 +1205,13 @@ class Settings {
 				<th scope="row"><?php esc_html_e( 'Publishable key', 'coalition-google-ucp' ); ?></th>
 				<td><?php echo '' !== $pk ? '<code>' . esc_html( substr( $pk, 0, 8 ) . '…' . substr( $pk, -4 ) ) . '</code>' : esc_html__( 'None', 'coalition-google-ucp' ); ?></td>
 			</tr>
-			<tr>
-				<th scope="row"><?php esc_html_e( 'Simulated payments', 'coalition-google-ucp' ); ?></th>
-				<td><?php echo PaymentHandler::is_sandbox_mode_active() ? esc_html__( 'Active', 'coalition-google-ucp' ) : esc_html__( 'Not active', 'coalition-google-ucp' ); ?></td>
-			</tr>
+			<?php
+			/**
+			 * Extra rows in the Payments tab's gateway status table (the staging/ add-on adds
+			 * its simulated payments row here).
+			 */
+			do_action( 'cucp_payments_status_rows' );
+			?>
 		</table>
 		<h2><?php esc_html_e( 'Google Pay', 'coalition-google-ucp' ); ?></h2>
 		<?php

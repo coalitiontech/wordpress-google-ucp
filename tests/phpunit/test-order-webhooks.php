@@ -524,6 +524,7 @@ class Test_Order_Webhooks extends Cucp_Test_Case {
 	}
 
 	public function test_simulated_sandbox_orders_are_never_queued(): void {
+		$this->require_staging();
 		global $wpdb;
 		$this->use_adapter(
 			new class() extends Cucp_Fake_Real_Adapter {

@@ -58,7 +58,7 @@ spl_autoload_register( function( $class ) {
 	$file_name = 'class-' . $kebab . '.php';
 
 	// Co-located interface and adapter classes within class-payment-handler.php.
-	if ( in_array( $raw_class, [ 'PaymentAdapterInterface', 'StripePaymentAdapter', 'SimulatedPaymentAdapter' ], true ) ) {
+	if ( in_array( $raw_class, [ 'PaymentAdapterInterface', 'StripePaymentAdapter' ], true ) ) {
 		$file_name = 'class-payment-handler.php';
 	}
 
@@ -76,6 +76,15 @@ spl_autoload_register( function( $class ) {
 		require_once $path;
 	}
 } );
+
+/*
+ * Staging build only: simulated payments and pre-switch wording (staging/), plugged in through
+ * hooks that core fires. The production ZIP has no staging/ folder; core works the same without
+ * it. CUCP_DISABLE_STAGING (wp-config.php or the test bootstrap) skips it on purpose.
+ */
+if ( ! ( defined( 'CUCP_DISABLE_STAGING' ) && constant( 'CUCP_DISABLE_STAGING' ) ) && is_readable( CUCP_PLUGIN_DIR . 'staging/bootstrap.php' ) ) {
+	require_once CUCP_PLUGIN_DIR . 'staging/bootstrap.php';
+}
 
 /**
  * Main Plugin Coordinator.

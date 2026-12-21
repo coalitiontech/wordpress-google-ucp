@@ -84,6 +84,7 @@ class Test_Rest_Complete extends Cucp_Test_Case {
 	}
 
 	public function test_sandbox_mode_completes_with_a_flagged_simulated_order(): void {
+		$this->require_staging();
 		$this->set_settings(
 			[
 				'environment'  => 'sandbox',

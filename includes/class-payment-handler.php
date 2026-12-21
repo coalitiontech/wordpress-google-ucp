@@ -1204,45 +1204,6 @@ class StripePaymentAdapter implements PaymentAdapterInterface {
 }
 
 /**
- * Simulated payment adapter. TEST ONLY: it never contacts a gateway and never charges anyone.
- *
- * It is not registered as a normal adapter, so an agent cannot select it through `handler_id`.
- * PaymentHandler uses it only when the "sandbox mode" setting is on (and the environment is not
- * production) and no real gateway is available.
- */
-class SimulatedPaymentAdapter implements PaymentAdapterInterface {
-
-	public function get_id(): string {
-		return 'simulated';
-	}
-
-	public function is_available(): bool {
-		return true;
-	}
-
-	public function charge( string $token, float $amount, string $currency, \WC_Order $order, array $extra_params = [] ): array {
-		// A token containing "declined" simulates a card decline.
-		if ( 'tok_chargeDeclined' === $token || str_contains( $token, 'declined' ) ) {
-			return [
-				'success'       => false,
-				'transaction_id'=> '',
-				'error_code'    => 'card_declined',
-				'error_message' => __( 'The card was declined in sandbox simulation.', 'coalition-google-ucp' ),
-				'is_decline'    => true,
-			];
-		}
-
-		return [
-			'success'       => true,
-			'transaction_id'=> 'cucp_sim_' . bin2hex( random_bytes( 8 ) ),
-			'error_code'    => '',
-			'error_message' => '',
-			'is_decline'    => false,
-		];
-	}
-}
-
-/**
  * Main Payment Handler orchestrator.
  */
 class PaymentHandler {
@@ -1351,16 +1312,20 @@ class PaymentHandler {
 	}
 
 	/**
-	 * Whether simulated (fake) payments are allowed: "sandbox mode" is on, the environment is
-	 * explicitly sandbox, and the WooCommerce Stripe Gateway is installed and in test mode. A
-	 * store whose Stripe is live, missing, or whose environment is not chosen never simulates.
+	 * Whether simulated (fake) payments are allowed. Always false in core: only the staging
+	 * build (staging/includes/class-sandbox-payments.php) answers true, and only while "sandbox
+	 * mode" is on in the Sandbox environment with the Stripe Gateway in test mode. Production
+	 * builds have no simulation, whatever the stored sandbox_mode value.
 	 *
 	 * @return bool
 	 */
 	public static function is_sandbox_mode_active(): bool {
-		return 'yes' === Options::value( 'sandbox_mode' )
-			&& Environment::is_sandbox()
-			&& 'test' === Environment::stripe_mode();
+		/**
+		 * Whether simulated payments are allowed (staging build only).
+		 *
+		 * @param bool $active False in core.
+		 */
+		return true === apply_filters( 'cucp_sandbox_mode_active', false );
 	}
 
 	/**
@@ -1381,8 +1346,9 @@ class PaymentHandler {
 	/**
 	 * Pick the adapter that will really process this payment.
 	 *
-	 * Returns the mapped real adapter if it is available, otherwise the simulated adapter only
-	 * when sandbox mode is active, otherwise null. Unknown handler ids are rejected by the caller.
+	 * Returns the mapped real adapter if it is available. Otherwise, only while sandbox mode is
+	 * active (staging build), the fallback adapter from the cucp_fallback_payment_adapter filter
+	 * (the simulated one); else null. Unknown handler ids are rejected by the caller.
 	 *
 	 * @param string $handler_id Payment handler id sent by the agent.
 	 * @return PaymentAdapterInterface|null
@@ -1394,11 +1360,18 @@ class PaymentHandler {
 			return $adapter;
 		}
 
-		if ( self::is_sandbox_mode_active() ) {
-			return new SimulatedPaymentAdapter();
+		if ( ! self::is_sandbox_mode_active() ) {
+			return null;
 		}
-
-		return null;
+		/**
+		 * Adapter used when no real gateway is available and sandbox mode is active (staging
+		 * build: the simulated adapter). Never asked otherwise.
+		 *
+		 * @param PaymentAdapterInterface|null $fallback   Null in core.
+		 * @param string                       $handler_id Payment handler id.
+		 */
+		$fallback = apply_filters( 'cucp_fallback_payment_adapter', null, $handler_id );
+		return $fallback instanceof PaymentAdapterInterface ? $fallback : null;
 	}
 
 	/**
@@ -2106,11 +2079,10 @@ class PaymentHandler {
 					break;
 				}
 			}
-		} elseif ( 'simulated' === $adapter_id ) {
-			$outcome = 'not_paid';
 		} else {
 			/**
-			 * Reconcile an unknown payment outcome for a custom adapter.
+			 * Reconcile an unknown payment outcome for a custom adapter (the staging build
+			 * answers not_paid for its simulated adapter).
 			 *
 			 * @param string    $outcome    paid (then return the charge result from the
 			 *                              cucp_reconcile_charge_result filter), not_paid or unknown.
@@ -2194,13 +2166,16 @@ class PaymentHandler {
 		$order->update_meta_data( '_cucp_session_id', $session['id'] );
 		$order->update_meta_data( '_cucp_payment_handler', $adapter_id );
 		$order->delete_meta_data( '_cucp_payment_unknown' );
-		if ( 'simulated' === $adapter_id ) {
-			// TEST ONLY: no real charge happened. Make that obvious on the order (never sent to Google).
-			$order->update_meta_data( '_cucp_simulated_payment', 'yes' );
-			$order->set_payment_method_title( 'Google Pay (UCP) - SIMULATED, NOT CHARGED' );
-			$order->add_order_note( __( 'SIMULATED PAYMENT: no card was charged (Google UCP sandbox mode).', 'coalition-google-ucp' ) );
-			$this->logger->warning( 'Simulated payment used (sandbox mode)', [ 'session_id' => $session['id'] ?? '' ] );
-		}
+		/**
+		 * Right before a paid order is saved and marked paid (payment_complete(), which sends the
+		 * order-created webhook). The staging build flags simulated payments here.
+		 *
+		 * @param \WC_Order $order      Order.
+		 * @param string    $adapter_id Adapter id that took the payment.
+		 * @param array     $session    Internal session.
+		 * @param Logger    $logger     Payment logger.
+		 */
+		do_action( 'cucp_before_payment_complete', $order, $adapter_id, $session, $this->logger );
 		$order->save();
 		$order->payment_complete( $charge_result['transaction_id'] );
 		/* translators: 1: adapter id, 2: transaction id. */

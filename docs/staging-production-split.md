@@ -262,6 +262,8 @@ Old tab URLs (`&tab=general`, `&tab=security` and so on) should redirect to the 
 
 ## Files and classes that would move to `staging/`
 
+The plan as written in step 1. For what was built, see [Step 3, as implemented](#step-3-as-implemented).
+
 | Moves to `staging/` | Today | Notes |
 |---|---|---|
 | `staging/class-simulated-payment-adapter.php` (`SimulatedPaymentAdapter`) | Inside `includes/class-payment-handler.php` | The autoloader maps it to `class-payment-handler.php` (`coalition-google-ucp.php`, co-located class list) and must learn the new path. |
@@ -344,6 +346,72 @@ These change the classification above as follows. Step 2 updates the tables when
 - **Read-only UCP version:** always reset to the plugin's version, as before.
 - **Group rules after the fields** (environment and Stripe match, Production turning sandbox mode off, ID format check, sandbox mode allowed check, webhook HTTPS check, tracking-line clean-up) run as before. The webhook URL is re-cleaned only when it was submitted.
 - Option names and keys are unchanged.
+
+Since step 3, the two sandbox mode rules (Production turning it off, and the Sandbox and Stripe test mode check) run in `staging/` on the `cucp_sanitize_settings` filter.
+
+## Step 3, as implemented
+
+The staging-only code lives in `staging/`. The main plugin file loads `staging/bootstrap.php` only if that file exists (and `CUCP_DISABLE_STAGING` isn't defined as true). Core never names a staging class: it fires hooks, and `staging/` registers on them. Without `staging/`, nothing is registered on those hooks, and every hook's default is the production behaviour.
+
+### Files
+
+| File | Contents |
+|---|---|
+| `staging/bootstrap.php` | Defines `CUCP_STAGING_LOADED`, loads the three classes below, registers their hooks. |
+| `staging/includes/class-simulated-payment-adapter.php` | `Coalition\GoogleUCP\SimulatedPaymentAdapter`, moved unchanged from `includes/class-payment-handler.php`. Removed from the autoloader's list. |
+| `staging/includes/class-sandbox-payments.php` | `Coalition\GoogleUCP\Staging\SandboxPayments`: when simulation is allowed (Sandbox mode on, Sandbox environment, Stripe in test mode), the fallback adapter, the reconcile answer for simulated payments, and the order flag (meta `_cucp_simulated_payment`, "SIMULATED, NOT CHARGED" title, order note, log warning). |
+| `staging/admin/class-sandbox-admin.php` | `Coalition\GoogleUCP\Staging\SandboxAdmin`: the Sandbox mode field, its save rules and notices, the sandbox admin notices, the "Simulated payments" row, the Sandbox mode health row, the "Fix before switching to Production." pre-flight wording, and the simulated payments sentence in the Environment help. |
+
+Core files changed: `coalition-google-ucp.php`, `includes/class-payment-handler.php`, `admin/class-settings.php`, `admin/class-diagnostics.php`, `admin/class-preflight.php`. `Settings::notice()` is now public so `staging/` can raise save notices.
+
+### Hooks
+
+| # | Hook | Type | Fired in | Default without `staging/` | `staging/` uses it for |
+|---|---|---|---|---|---|
+| 1 | `cucp_sandbox_mode_active` | filter (bool) | `PaymentHandler::is_sandbox_mode_active()` | `false` | Sandbox mode on, Sandbox environment, Stripe test mode. |
+| 2 | `cucp_fallback_payment_adapter` | filter (`?PaymentAdapterInterface`, handler id) | `PaymentHandler::resolve_adapter()`, only when no real adapter is available **and** #1 is true | `null`: `payment_failed` | The simulated adapter. |
+| 3 | `cucp_reconcile_payment` | filter (existing) | `PaymentHandler` reconciliation | unchanged | `not_paid` for adapter id `simulated`. |
+| 4 | `cucp_before_payment_complete` | action (order, adapter id, session, logger) | `PaymentHandler::finalize_paid_order()`, before `payment_complete()` | nothing | Flags simulated orders. |
+| 5 | `cucp_settings_fields` | filter (field definitions) | `Settings::fields()` | the core fields | Adds `sandbox_mode` to `cucp_payments` and the Environment help sentence. |
+| 6 | `cucp_sanitize_settings` | filter (existing) | end of `Settings::sanitize()` | unchanged | Sandbox mode refused outside Sandbox with Stripe test mode; Production turns it off. |
+| 7 | `admin_notices` | WordPress action | every admin screen | — | "Sandbox mode is ON" and "simulated payments are blocked" notices. |
+| 8 | `cucp_payments_status_rows` | action | Payments tab, gateway status table | no row | "Simulated payments: Active / Not active". |
+| 9 | `cucp_health_checks` | filter (rows) | end of `Diagnostics::run_health_checks()` | the core rows | The Sandbox mode row. |
+| 10 | `cucp_preflight_problem` | filter (row, Production severity) | `Preflight::problem()` | the row as built | The "Fix before switching to Production." prefix before the switch. |
+
+Constants: `CUCP_STAGING_LOADED` (set by `staging/bootstrap.php`), `CUCP_DISABLE_STAGING` (set it to true to run a full tree as the production build; the tests use it).
+
+### The 15 call sites
+
+| # | Call site | Now |
+|---|---|---|
+| 1 | `resolve_adapter()` | Hook #2, only when #1 is true. |
+| 2 | `is_sandbox_mode_active()` | Hook #1; `false` without `staging/`, whatever `sandbox_mode` holds. |
+| 3 | Autoloader | No longer maps `SimulatedPaymentAdapter`; `staging/bootstrap.php` requires it. |
+| 4 | `Settings::fields()` | Hook #5. |
+| 5 | `Settings::sanitize()` payments rule | Hook #6. |
+| 6 | `Settings::sanitize_general()` sandbox rule | Hook #6. |
+| 7 | Sandbox admin notice | Hook #7, registered by `staging/`. |
+| 8 | Payments "Simulated payments" row | Hook #8. |
+| 9 | Health row | Hook #9. |
+| 10 | Recent checkouts viewer | Stays in core (decision 11). |
+| 11 | `Preflight::problem()` wording | Hook #10. |
+| 12 | Reconcile branch and order flag | Hooks #3 and #4. |
+| 13 | `OrderWebhooks::is_ucp_order()` | Stays in core: a simulated order is never sent, whichever build reads it. |
+| 14 | `Options::GROUPS` default and `uninstall.php` | Stay in core; option names unchanged. |
+| 15 | Tests | Run in both modes (below). |
+
+### What stays in core, and why
+
+- **The Sandbox environment** (Environment setting, `Preflight::environment_check()` sandbox message), for rollback.
+- **Pre-flight rows show as Notice before the switch.** Decision 12 moves only the wording. Without `staging/`, a site back on Sandbox still sees Notices, without the "Fix before switching" prefix.
+- **A stored `sandbox_mode`.** `Settings::sanitize()` keeps stored keys of a group that have no field, so saving the Payments tab without `staging/` leaves `sandbox_mode` as stored. Core never reads it.
+
+### Tests in both modes
+
+- `composer test`: full tree, `staging/` loaded. `Test_Production_Build` skips.
+- `composer test:production` (`CUCP_TEST_NO_STAGING=1`): `staging/` not loaded. The six tests that need simulation skip (`require_staging()`); the pre-flight test checks the wording only when `staging/` is loaded. `tests/phpunit/test-production-build.php` checks checkout create and update, complete with Stripe, the queued order-created webhook, settings save (no Sandbox mode field, stored value kept), the Overview and Payments tabs, and that simulation is impossible even with `sandbox_mode = yes` in Sandbox with Stripe test mode.
+- `composer analyse` covers `staging/`; `composer analyse:production` checks core alone. `composer lint` covers `staging/`.
 
 ## DECIDE list
 

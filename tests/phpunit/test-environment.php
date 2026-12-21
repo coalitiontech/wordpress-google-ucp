@@ -103,6 +103,7 @@ class Test_Environment extends Cucp_Test_Case {
 	}
 
 	public function test_simulated_payments_need_sandbox_and_stripe_test_mode(): void {
+		$this->require_staging();
 		WC_Stripe_Mode::$test = true;
 		$this->set_settings( [ 'environment' => 'sandbox', 'sandbox_mode' => 'yes' ] );
 		$this->assertTrue( PaymentHandler::is_sandbox_mode_active() );

@@ -51,6 +51,24 @@ abstract class Cucp_Test_Case extends WP_UnitTestCase {
 	}
 
 	/**
+	 * Skip unless the staging/ add-on is loaded (simulated payments, Sandbox mode field).
+	 */
+	protected function require_staging(): void {
+		if ( ! defined( 'CUCP_STAGING_LOADED' ) ) {
+			$this->markTestSkipped( 'Needs staging/ (production build run).' );
+		}
+	}
+
+	/**
+	 * Skip unless the plugin runs without staging/ (CUCP_TEST_NO_STAGING=1).
+	 */
+	protected function require_no_staging(): void {
+		if ( defined( 'CUCP_STAGING_LOADED' ) ) {
+			$this->markTestSkipped( 'Production build only: run with CUCP_TEST_NO_STAGING=1.' );
+		}
+	}
+
+	/**
 	 * Replace plugin settings with known defaults plus overrides.
 	 *
 	 * @param array $overrides Settings to override.

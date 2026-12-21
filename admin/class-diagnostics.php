@@ -330,7 +330,6 @@ class Diagnostics {
 	 */
 	private function run_health_checks(): array {
 		$checks = [];
-		$settings = \Coalition\GoogleUCP\Options::all();
 
 		// 0. Environment: chosen, and matching the Stripe mode.
 		$is_production = \Coalition\GoogleUCP\Environment::is_production();
@@ -458,28 +457,6 @@ class Diagnostics {
 			'message' => 0 === $stuck ? __( 'None.', 'coalition-google-ucp' ) : sprintf( __( '%1$d session(s) in complete_in_progress, %2$d waiting for you (a payment that needs your decision). See the Tools tab.', 'coalition-google-ucp' ), $stuck, $waiting ),
 		];
 
-		// 6. Sandbox mode (simulated payments).
-		$sandbox_flag = ( $settings['sandbox_mode'] ?? 'no' ) === 'yes';
-		if ( $sandbox_flag && ! PaymentHandler::is_sandbox_mode_active() ) {
-			$checks[] = [
-				'label'   => __( 'Sandbox mode', 'coalition-google-ucp' ),
-				'status'  => 'fail',
-				'message' => __( 'Sandbox mode is on but simulated payments are blocked: they need the Sandbox environment and Stripe in test mode. Turn it off.', 'coalition-google-ucp' ),
-			];
-		} elseif ( PaymentHandler::is_sandbox_mode_active() ) {
-			$checks[] = [
-				'label'   => __( 'Sandbox mode', 'coalition-google-ucp' ),
-				'status'  => 'warning',
-				'message' => __( 'ON: when no real gateway is available, payments are simulated and orders are marked paid without charging. Test only.', 'coalition-google-ucp' ),
-			];
-		} else {
-			$checks[] = [
-				'label'   => __( 'Sandbox mode', 'coalition-google-ucp' ),
-				'status'  => 'ok',
-				'message' => __( 'Off: /complete fails with payment_failed if no real gateway is available.', 'coalition-google-ucp' ),
-			];
-		}
-
 		// Merchant Center settings the plugin cannot read (Overview checklist).
 		$open     = MerchantCenterChecklist::open_items();
 		$checks[] = [
@@ -508,7 +485,12 @@ class Diagnostics {
 				'message' => __( 'Off (Capabilities tab). Google requires order updates after checkout.', 'coalition-google-ucp' ),
 			];
 
-		return $checks;
+		/**
+		 * Filter the health check rows (the staging/ add-on adds its Sandbox mode row here).
+		 *
+		 * @param array $checks Rows of label, status (ok, warning, fail, error) and message.
+		 */
+		return (array) apply_filters( 'cucp_health_checks', $checks );
 	}
 
 	/**

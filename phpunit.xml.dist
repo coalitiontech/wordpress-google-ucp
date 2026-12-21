@@ -25,6 +25,7 @@
 			<file>./coalition-google-ucp.php</file>
 			<directory suffix=".php">./includes</directory>
 			<directory suffix=".php">./admin</directory>
+			<directory suffix=".php">./staging</directory>
 		</include>
 	</coverage>
 </phpunit>

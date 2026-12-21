@@ -33,6 +33,15 @@
 			"@putenv XDEBUG_MODE=off",
 			"phpunit"
 		],
+		"test:production": [
+			"@putenv XDEBUG_MODE=off",
+			"@putenv CUCP_TEST_NO_STAGING=1",
+			"phpunit"
+		],
+		"analyse:production": [
+			"@putenv XDEBUG_MODE=off",
+			"phpstan analyse --memory-limit=1G coalition-google-ucp.php uninstall.php includes admin"
+		],
 		"test:stripe-live": [
 			"Composer\\Config::disableProcessTimeout",
 			"@putenv XDEBUG_MODE=off",
@@ -59,6 +68,8 @@
 	},
 	"scripts-descriptions": {
 		"test": "Run the PHPUnit suite (WP_UnitTestCase; needs the ucp_test database). Xdebug is switched off for speed.",
+		"test:production": "PHPUnit as the production build: staging/ is not loaded (tests that need it skip).",
+		"analyse:production": "PHPStan on the code without staging/ (the production build).",
 		"test:coverage": "PHPUnit with code coverage (needs Xdebug; report in .phpunit.cache/coverage/index.html).",
 		"lint": "PHPCS with WordPress Coding Standards.",
 		"lint:fix": "Auto-fix PHPCS violations (rewrites files; review the diff).",

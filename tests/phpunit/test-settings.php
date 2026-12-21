@@ -146,6 +146,7 @@ class Test_Settings extends Cucp_Test_Case {
 	}
 
 	public function test_sandbox_mode_is_refused_in_production_and_production_turns_it_off(): void {
+		$this->require_staging();
 		WC_Stripe_Mode::$test = false;
 		$this->set_settings( [ 'environment' => 'production', 'sandbox_mode' => 'no' ] );
 		$this->save_tab( 'cucp_payments', [ 'sandbox_mode' => 'yes', 'gpay_merchant_id' => 'BCR2' ] );
