@@ -29,7 +29,7 @@ There are five tabs: **Overview · Setup · Products & feed · Orders & logs · 
 
 **Products & feed:** which products Google can sell, how they're identified, and the feed that tells Google about them.
 - ID format: the product ID must match the ID used in Merchant Center. A preview shows the result.
-- Ineligible categories (Google): kinds of products Google doesn't allow, such as used, personalised or age-restricted items.
+- Google rules: rules set in earlier versions for kinds of products Google doesn't allow (such as used or age-restricted items) still apply, and are listed on one line. To exclude a whole category, use Excluded categories under Advanced.
 - Feed: must be on, or no product is eligible.
 - Fetch URL: a private address to add in Merchant Center. Treat it like a password.
 - Advanced: where the product ID comes from, excluded product types and categories, what the feed contains (such as prices, only needed if the main product feed doesn't keep them up to date), how often it's rebuilt (daily by default), and creating a new feed URL.

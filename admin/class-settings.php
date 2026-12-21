@@ -310,13 +310,15 @@ class Settings {
 				'excluded_categories'    => [
 					'label' => __( 'Excluded categories', 'coalition-google-ucp' ),
 					'type'  => 'product_categories',
-					'help'  => __( 'Ctrl/Cmd-click to select several.', 'coalition-google-ucp' ),
+					'help'  => __( 'Use this to exclude a whole category: its products get the item_ineligible error and are marked ineligible in the feed. Ctrl/Cmd-click to select several.', 'coalition-google-ucp' ),
 				],
+				// Google's ineligible categories per category and tag. Not on any form (hidden):
+				// stored rules keep working and are kept when the tab is saved; the tab lists them
+				// ("Google rules active"). A whole category is excluded with Excluded categories.
 				'exclusion_rules'        => [
-					'label' => __( 'Ineligible categories (Google)', 'coalition-google-ucp' ),
-					'type'  => 'exclusion_rules',
-					'help'  => __( 'Google does not allow these kinds of products in UCP checkout. Pick the product categories and tags that hold them; single products can also be marked on their edit screen. Matching products get the item_ineligible error and checkout_eligibility false in the feed.', 'coalition-google-ucp' ),
-					'ref'   => $docs . 'guides/overview/merchant-center',
+					'label'  => __( 'Ineligible categories (Google)', 'coalition-google-ucp' ),
+					'type'   => 'exclusion_rules',
+					'hidden' => true,
 				],
 			],
 			'cucp_checkout' => [
@@ -756,7 +758,8 @@ class Settings {
 	}
 
 	/**
-	 * Render one field.
+	 * Render one field. A hidden field renders nothing (not even its present marker), so saving
+	 * keeps its stored value.
 	 *
 	 * @param array $args group, key, field.
 	 */
@@ -764,6 +767,9 @@ class Settings {
 		$group = (string) $args['group'];
 		$key   = (string) $args['key'];
 		$field = (array) $args['field'];
+		if ( ! empty( $field['hidden'] ) ) {
+			return;
+		}
 		$id    = $group . '_' . $key;
 		$name  = $group . '[' . $key . ']';
 		$value = Options::get( $key, Options::group_defaults( $group )[ $key ] ?? '' );
@@ -810,9 +816,6 @@ class Settings {
 					echo '<option value="' . esc_attr( (string) $term->term_id ) . '"' . selected( in_array( (int) $term->term_id, array_map( 'intval', (array) $value ), true ), true, false ) . '>' . esc_html( $term->name ) . '</option>';
 				}
 				echo '</select>';
-				break;
-			case 'exclusion_rules':
-				$this->render_exclusion_rules( $name, is_array( $value ) ? $value : [] );
 				break;
 			case 'countries':
 				echo '<select id="' . esc_attr( $id ) . '" name="' . esc_attr( $name ) . '[]" multiple size="8" style="min-width: 320px;">';
@@ -1172,8 +1175,9 @@ class Settings {
 	}
 
 	/**
-	 * Fields of a section that are shown: staging-only fields only while staging items are shown
-	 * (a hidden field is not posted, so saving keeps its stored value).
+	 * Fields of a section that are shown: staging-only fields only while staging items are shown,
+	 * and never a hidden field (a field that is not shown is not posted, so saving keeps its
+	 * stored value).
 	 *
 	 * @param array $section Section (Layout::sections()).
 	 * @return array<int, array{0: string, 1: string, 2: array}> [group, key, field definition].
@@ -1183,7 +1187,7 @@ class Settings {
 		$visible = [];
 		foreach ( $section['fields'] as [ $group, $key ] ) {
 			$field = $fields[ $group ][ $key ] ?? null;
-			if ( ! is_array( $field ) || ( ! empty( $field['staging'] ) && ! self::shows_staging_items() ) ) {
+			if ( ! is_array( $field ) || ! empty( $field['hidden'] ) || ( ! empty( $field['staging'] ) && ! self::shows_staging_items() ) ) {
 				continue;
 			}
 			$visible[] = [ $group, $key, $field ];
@@ -1212,7 +1216,7 @@ class Settings {
 		}
 		echo '<table class="form-table" role="presentation"><tbody>';
 		foreach ( $fields as [ $group, $key, $field ] ) {
-			$label_for = in_array( $field['type'], [ 'checkbox', 'product_types', 'events', 'exclusion_rules' ], true ) || ( ! empty( $field['locked'] ) && ! self::shows_staging_items() ) ? '' : $group . '_' . $key;
+			$label_for = in_array( $field['type'], [ 'checkbox', 'product_types', 'events' ], true ) || ( ! empty( $field['locked'] ) && ! self::shows_staging_items() ) ? '' : $group . '_' . $key;
 			echo '<tr><th scope="row">';
 			if ( '' === $label_for ) {
 				echo esc_html( (string) $field['label'] );
@@ -1281,7 +1285,51 @@ class Settings {
 			case 'webhook_endpoint':
 				$this->render_webhook_endpoint();
 				break;
+			case 'google_rules':
+				$this->render_google_rules();
+				break;
 		}
+	}
+
+	/**
+	 * Products & feed: one line listing the stored Google ineligible-category rules (the setting is
+	 * no longer on the form; stored rules still apply). Nothing when none are stored.
+	 */
+	private function render_google_rules(): void {
+		$line = self::google_rules_summary( Eligibility::exclusion_rules() );
+		if ( '' !== $line ) {
+			/* translators: %s: rules, e.g. "Used: Clearance (category), Second-hand (tag)". */
+			echo '<p class="cucp-google-rules">' . esc_html( sprintf( __( 'Google rules active: %s', 'coalition-google-ucp' ), $line ) ) . '</p>';
+		}
+	}
+
+	/**
+	 * Stored Google ineligible-category rules as text: "Reason: Term (category), Term (tag); ...".
+	 * Unknown reasons are skipped (Eligibility ignores them too); a deleted term shows its id.
+	 *
+	 * @param array $rules Rules (Eligibility::exclusion_rules()).
+	 * @return string Empty when no rule applies.
+	 */
+	public static function google_rules_summary( array $rules ): string {
+		$known = Eligibility::exclusion_reasons();
+		$parts = [];
+		foreach ( $rules as $reason => $rule ) {
+			if ( ! isset( $known[ (string) $reason ] ) || ! is_array( $rule ) ) {
+				continue;
+			}
+			$terms = [];
+			foreach ( [ 'categories' => [ 'product_cat', __( 'category', 'coalition-google-ucp' ) ], 'tags' => [ 'product_tag', __( 'tag', 'coalition-google-ucp' ) ] ] as $kind => [ $taxonomy, $label ] ) {
+				foreach ( array_map( 'intval', (array) ( $rule[ $kind ] ?? [] ) ) as $id ) {
+					$term    = get_term( $id, $taxonomy );
+					$name    = $term instanceof \WP_Term ? $term->name : '#' . $id;
+					$terms[] = $name . ' (' . $label . ')';
+				}
+			}
+			if ( $terms ) {
+				$parts[] = $known[ (string) $reason ] . ': ' . implode( ', ', $terms );
+			}
+		}
+		return implode( '; ', $parts );
 	}
 
 	/**
@@ -1864,48 +1912,6 @@ class Settings {
 			}
 		}
 		return $clean;
-	}
-
-	/**
-	 * Exclusion rules table: one row per Google reason, one multi-select of categories and tags.
-	 *
-	 * @param string $name  Field name.
-	 * @param array  $rules Saved rules.
-	 */
-	private function render_exclusion_rules( string $name, array $rules ): void {
-		$taxonomies = [
-			'cat' => [ 'product_cat', __( 'Categories', 'coalition-google-ucp' ), 'categories' ],
-			'tag' => [ 'product_tag', __( 'Tags', 'coalition-google-ucp' ), 'tags' ],
-		];
-		$terms      = [];
-		foreach ( $taxonomies as $prefix => $taxonomy ) {
-			$found            = get_terms(
-				[
-					'taxonomy'   => $taxonomy[0],
-					'hide_empty' => false,
-				]
-			);
-			$terms[ $prefix ] = is_array( $found ) ? $found : [];
-		}
-		echo '<table class="widefat striped" style="max-width: 760px;"><tbody>';
-		foreach ( Eligibility::exclusion_reasons() as $reason => $label ) {
-			$rule = isset( $rules[ $reason ] ) && is_array( $rules[ $reason ] ) ? $rules[ $reason ] : [];
-			echo '<tr><td style="width: 45%;"><label for="' . esc_attr( 'cucp_rule_' . $reason ) . '">' . esc_html( $label ) . '</label></td><td>';
-			echo '<select id="' . esc_attr( 'cucp_rule_' . $reason ) . '" name="' . esc_attr( $name . '[' . $reason . '][]' ) . '" multiple size="3" style="min-width: 300px;">';
-			foreach ( $taxonomies as $prefix => $taxonomy ) {
-				if ( ! $terms[ $prefix ] ) {
-					continue;
-				}
-				$selected = array_map( 'intval', (array) ( $rule[ $taxonomy[2] ] ?? [] ) );
-				echo '<optgroup label="' . esc_attr( $taxonomy[1] ) . '">';
-				foreach ( $terms[ $prefix ] as $term ) {
-					echo '<option value="' . esc_attr( $prefix . ':' . $term->term_id ) . '"' . selected( in_array( (int) $term->term_id, $selected, true ), true, false ) . '>' . esc_html( $term->name ) . '</option>';
-				}
-				echo '</optgroup>';
-			}
-			echo '</select></td></tr>';
-		}
-		echo '</tbody></table>';
 	}
 
 	/**

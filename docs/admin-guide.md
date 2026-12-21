@@ -2,7 +2,7 @@
 
 This guide is for the person who sets up and runs the plugin on a WooCommerce store: an agency or client admin, not a developer. It explains what each screen and setting does, in the order you see them in wp-admin.
 
-Written for plugin version 1.1.8 with the five-tab dashboard (Overview · Setup · Products & feed · Orders & logs · Tools), from the plugin's code. Where the code doesn't settle a question, the guide says **TODO: confirm** instead of guessing.
+Written for plugin version 1.2.1 with the five-tab dashboard (Overview · Setup · Products & feed · Orders & logs · Tools), from the plugin's code. Where the code doesn't settle a question, the guide says **TODO: confirm** instead of guessing.
 
 Contents:
 
@@ -111,7 +111,7 @@ Each settings tab shows the settings most stores need. The others are in a colla
 | Tab | Shown | Under **Advanced** | Also on the tab |
 |---|---|---|---|
 | **Setup** | Environment, Merchant Center account ID, Google Pay merchant ID, Ship to countries, Privacy policy URL, Terms of service URL. Stripe status (read-only). | UCP version, Profile cache, Platform version check, Trusted platform hosts, Require Idempotency-Key; Fulfillment, Discounts, Order webhooks and the capabilities table; Session lifetime, Complete lock timeout; Access token lifetime, Request signature verification. | API key, OAuth client and Google webhook API key, each with its own button. |
-| **Products & feed** | ID format, Ineligible categories (Google), Feed. | ID source, Custom meta key, Excluded product types, Excluded categories; Format, variant_option, item_group_id / item_group_title, cart_eligibility, Prices, Rebuild every. | ID preview, Fetch URL, **Generate feed now**; **New feed URL** under its own **Advanced**. |
+| **Products & feed** | ID format, Feed. The **Google rules active** line, if rules from an earlier version are stored. | ID source, Custom meta key, Excluded product types, Excluded categories; Format, variant_option, item_group_id / item_group_title, cart_eligibility, Prices, Rebuild every. | ID preview, Fetch URL, **Generate feed now**; **New feed URL** under its own **Advanced**. |
 | **Orders & logs** | Tracking URL per carrier. Order webhook endpoint (read-only). | Order webhook URL, Retry for, Events; Debug logging, Data retention. | Order webhook deliveries log, Recent checkout sessions. |
 
 The Overview and Tools tabs have no settings form: see [section 4](#4-overview-tab-health-and-pre-flight-checks) and [section 5](#5-diagnostics-and-tools). The signing key and its **Rotate signing key** button are on the Tools tab.
@@ -328,7 +328,7 @@ From top to bottom:
 
 Which id Google uses for each product, which products can't be bought through Google checkout, and the supplementary feed. From top to bottom:
 
-1. **Product IDs and eligibility:** ID format, Ineligible categories (Google).
+1. **Product IDs and eligibility:** ID format, and the **Google rules active** line if rules are stored.
 2. **Merchant Center feed:** Feed.
 3. **Advanced** (collapsed): ID source, Custom meta key, Excluded product types, Excluded categories, and the feed contents.
 4. **Save Changes.**
@@ -344,15 +344,21 @@ Saving this tab reschedules and rebuilds the supplementary feed (in the backgrou
 - **Allowed values:** must contain `{id}` or `{sku}`. Otherwise you see an error and the previous format is kept. Empty means `{id}`.
 - **Recommended:** the format your main feed plugin uses. For example, Google Listings & Ads uses `gla_{id}`, and WooCommerce Google Product Feed uses `woocommerce_gpf_{id}`. Check the preview against Merchant Center. **TODO: confirm** each feed plugin's id format on the actual store.
 
-#### Ineligible categories (Google)
+#### Keeping products out of Google checkout
 
-- **What it does:** Google doesn't allow some kinds of products in UCP checkout. For each kind (used, refurbished, final sale, pre-order, age-restricted, personalized, freight, services, rental, virtual items, subscriptions, installments, bundled services, gifting, in-store activation, software dependency, prohibited), pick the product categories and tags that hold such products. Matching products get `item_ineligible` and `checkout_eligibility` false in the feed.
-- **Default:** none.
-- **Allowed values:** your product categories and tags, per kind.
-- **Recommended:** fill in every kind that applies to your catalogue.
-- **Notes:** to keep a single product out of Google checkout, tick **Exclude from Google UCP checkout** (**Product data > General > Google UCP**) on its edit screen. It applies to all of its variations.
-  - Earlier versions could also mark a single product with a Google ineligible category on its edit screen. That list is no longer shown. A product with stored categories stays ineligible in checkout and the feed. Its edit screen shows them on one line, **Marked ineligible: <reasons>**, and saving the product keeps them.
-  - [Google: Merchant Center setup](https://developers.google.com/merchant/ucp/guides/overview/merchant-center)
+Google doesn't allow some kinds of products in UCP checkout (for example used, refurbished, final-sale, pre-order, age-restricted, personalized, freight, service, rental and subscription products). [Google: Merchant Center setup](https://developers.google.com/merchant/ucp/guides/overview/merchant-center)
+
+- **A whole category:** add it to **Excluded categories** (under **Advanced** on this tab).
+- **A whole product type:** **Excluded product types** (under **Advanced**).
+- **A single product:** tick **Exclude from Google UCP checkout** (**Product data > General > Google UCP**) on its edit screen. It applies to all of its variations.
+
+Excluded products get `item_ineligible` at checkout and `checkout_eligibility` false in the feed.
+
+#### Google rules active
+
+Earlier versions had an **Ineligible categories (Google)** setting here: a list of Google's kinds of restricted products, each with the categories and tags that hold them. It's no longer shown. Rules saved with it still apply in checkout and the feed, and saving this tab keeps them. While any are stored, the tab shows them on one line, for example **Google rules active: Used: Clearance (category), Second-hand (tag)**. To exclude more categories, use **Excluded categories**.
+
+Earlier versions could also mark a single product with a Google ineligible category on its edit screen. That list is no longer shown either. A product with stored categories stays ineligible in checkout and the feed. Its edit screen shows them on one line, **Marked ineligible: <reasons>**, and saving the product keeps them.
 
 #### Feed
 
@@ -394,10 +400,10 @@ Saving this tab reschedules and rebuilds the supplementary feed (in the backgrou
 
 *Under **Advanced**.*
 
-- **What it does:** products in these categories are ineligible.
+- **What it does:** products in these categories get `item_ineligible` at checkout and are marked ineligible in the feed. This is the place to exclude a whole category, including the kinds of products Google doesn't allow.
 - **Default:** none.
 - **Allowed values:** your product categories. Ctrl-click (Cmd-click on a Mac) to select several.
-- **Recommended:** as your business needs.
+- **Recommended:** the categories that hold products Google doesn't allow, plus any others as your business needs.
 
 #### Format
 
@@ -942,7 +948,7 @@ The `CUCP_ENCRYPTION_KEY` or the WordPress salts changed, so stored secrets can'
 ### No products are eligible
 
 - The feed is off: turn on **Feed** (Products & feed tab).
-- The **Preview** on the Products & feed tab shows "No (reason)": check the excluded types, categories, Google ineligible categories, the product's own **Google UCP** checkbox, and any **Marked ineligible** line on its edit screen.
+- The **Preview** on the Products & feed tab shows "No (reason)": check the excluded types and categories, the **Google rules active** line, the product's own **Google UCP** checkbox, and any **Marked ineligible** line on its edit screen.
 - The ids don't match Merchant Center: fix **ID format** / **ID source**.
 - **Fulfillment** is off and the products need shipping.
 
@@ -1017,7 +1023,7 @@ Every settings-form field, with the tab it's on and the WordPress option it's st
 | Setup, Advanced | Access token lifetime (seconds) | `cucp_auth[oauth_token_lifetime]` | 3600 |
 | Setup, Advanced | Request signature verification | `cucp_auth[signature_verification]` | `off` |
 | Products & feed | ID format | `cucp_products[item_id_format]` | `{id}` |
-| Products & feed | Ineligible categories (Google) | `cucp_products[exclusion_rules]` | none |
+| Products & feed (not shown; listed as **Google rules active**) | Ineligible categories (Google) | `cucp_products[exclusion_rules]` | none |
 | Products & feed | Feed | `cucp_feed[feed_enabled]` | `no` |
 | Products & feed, Advanced | ID source | `cucp_products[product_id_mapping]` | `format` |
 | Products & feed, Advanced | Custom meta key | `cucp_products[custom_meta_field]` | empty |

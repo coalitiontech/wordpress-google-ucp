@@ -13,6 +13,7 @@
 use Coalition\GoogleUCP\Admin\Diagnostics;
 use Coalition\GoogleUCP\Admin\Layout;
 use Coalition\GoogleUCP\Admin\Settings;
+use Coalition\GoogleUCP\Eligibility;
 use Coalition\GoogleUCP\Options;
 use Coalition\GoogleUCP\Plugin;
 
@@ -175,13 +176,16 @@ class Test_Dashboard_Layout extends Cucp_Test_Case {
 		}
 		$all = [];
 		foreach ( Settings::fields() as $group => $fields ) {
-			foreach ( array_keys( $fields ) as $key ) {
-				$all[] = $group . '.' . $key;
+			foreach ( $fields as $key => $field ) {
+				if ( empty( $field['hidden'] ) ) {
+					$all[] = $group . '.' . $key;
+				}
 			}
 		}
 		sort( $on );
 		sort( $all );
 		$this->assertSame( $all, $on, 'Every field once, in its tab form (Advanced included).' );
+		$this->assertNotContains( 'cucp_products.exclusion_rules', $on, 'Hidden: on no form.' );
 	}
 
 	public function test_core_fields_are_open_and_advanced_fields_collapsed_in_the_same_form(): void {
@@ -191,7 +195,7 @@ class Test_Dashboard_Layout extends Cucp_Test_Case {
 				'advanced' => [ 'cucp_general.ucp_version', 'cucp_general.profile_cache_seconds', 'cucp_general.agent_profile_check', 'cucp_general.agent_profile_hosts', 'cucp_general.idempotency_required', 'cucp_capabilities.cap_fulfillment', 'cucp_capabilities.cap_discount', 'cucp_capabilities.cap_order', 'cucp_checkout.session_ttl_hours', 'cucp_checkout.complete_lock_timeout', 'cucp_auth.oauth_token_lifetime', 'cucp_auth.signature_verification' ],
 			],
 			'products' => [
-				'core'     => [ 'cucp_products.item_id_format', 'cucp_products.exclusion_rules', 'cucp_feed.feed_enabled' ],
+				'core'     => [ 'cucp_products.item_id_format', 'cucp_feed.feed_enabled' ],
 				'advanced' => [ 'cucp_products.product_id_mapping', 'cucp_products.custom_meta_field', 'cucp_products.excluded_product_types', 'cucp_products.excluded_categories', 'cucp_feed.feed_format', 'cucp_feed.feed_variant_options', 'cucp_feed.feed_item_group', 'cucp_feed.feed_cart_eligibility', 'cucp_feed.feed_price', 'cucp_feed.feed_interval_hours' ],
 			],
 			'orders'   => [
@@ -276,7 +280,7 @@ class Test_Dashboard_Layout extends Cucp_Test_Case {
 			[
 				'cucp_products' => [
 					'item_id_format'     => 'shop-{id}',
-					Settings::PRESENT_KEY => [ 'item_id_format', 'exclusion_rules' ],
+					Settings::PRESENT_KEY => [ 'item_id_format', 'excluded_categories' ],
 				],
 				'cucp_feed'     => [
 					'feed_interval_hours' => '12',
@@ -288,7 +292,7 @@ class Test_Dashboard_Layout extends Cucp_Test_Case {
 
 		$this->assertSame( [ 'cucp_products', 'cucp_feed' ], $saved );
 		$this->assertSame( 'shop-{id}', Options::get( 'item_id_format' ) );
-		$this->assertSame( [], Options::get( 'exclusion_rules' ) );
+		$this->assertSame( [], Options::get( 'excluded_categories' ) );
 		$this->assertSame( 12, Options::get( 'feed_interval_hours' ) );
 		$this->assertSame( $before['cucp_products']['excluded_product_types'], Options::get( 'excluded_product_types' ) );
 		$this->assertSame( $before['cucp_feed']['feed_enabled'], Options::get( 'feed_enabled' ) );
@@ -569,5 +573,34 @@ class Test_Dashboard_Layout extends Cucp_Test_Case {
 		$_GET[ Settings::PREVIEW_ARG ] = '1';
 		$this->assertSame( '', $notice(), 'Preview: hidden.' );
 		$this->assertSame( 'yes', Options::get( 'sandbox_mode' ), 'Hiding it changes nothing stored.' );
+	}
+
+	public function test_google_rules_are_not_rendered_but_listed_kept_and_applied(): void {
+		$cat   = self::factory()->term->create( [ 'taxonomy' => 'product_cat', 'name' => 'Clearance' ] );
+		$tag   = self::factory()->term->create( [ 'taxonomy' => 'product_tag', 'name' => 'Second-hand' ] );
+		$rules = [ 'used' => [ 'categories' => [ $cat ], 'tags' => [ $tag ] ] ];
+
+		// None stored: no line, no field.
+		$html = $this->render( 'products' );
+		$this->assertStringNotContainsString( 'cucp_products[exclusion_rules]', $html );
+		$this->assertStringNotContainsString( 'Ineligible categories (Google)', $html );
+		$this->assertStringNotContainsString( 'Google rules active', $html );
+
+		$this->set_settings( [ 'exclusion_rules' => $rules ] );
+		$this->store_every_group();
+		$html   = $this->render( 'products' );
+		$labels = Eligibility::exclusion_reasons();
+		$this->assertStringNotContainsString( 'cucp_products[exclusion_rules]', $html, 'Not rendered.' );
+		$this->assertSame( 1, substr_count( $html, 'Google rules active:' ), 'One line.' );
+		$this->assertStringContainsString( esc_html( 'Google rules active: ' . $labels['used'] . ': Clearance (category), Second-hand (tag)' ), $html );
+
+		// Saving the tab as rendered keeps the rules.
+		$this->settings->save_tab( 'products', $this->post_from_form( $this->form( $html ) ) );
+		$this->assertSame( $rules, Options::get( 'exclusion_rules' ) );
+
+		// They still apply.
+		$product = $this->create_virtual_product();
+		wp_set_object_terms( $product->get_id(), [ $cat ], 'product_cat' );
+		$this->assertSame( 'restricted:used', Eligibility::reason( wc_get_product( $product->get_id() ) ) );
 	}
 }

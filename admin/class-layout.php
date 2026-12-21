@@ -90,7 +90,7 @@ final class Layout {
 				self::section( 'security', __( 'Security', 'coalition-google-ucp' ), true, 'cucp_auth', [ 'oauth_token_lifetime', 'signature_verification' ] ),
 			],
 			'products' => [
-				self::section( 'ids', __( 'Product IDs and eligibility', 'coalition-google-ucp' ), false, 'cucp_products', [ 'item_id_format', 'exclusion_rules' ] ),
+				self::section( 'ids', __( 'Product IDs and eligibility', 'coalition-google-ucp' ), false, 'cucp_products', [ 'item_id_format' ], 'google_rules' ),
 				self::section( 'feed', __( 'Merchant Center feed', 'coalition-google-ucp' ), false, 'cucp_feed', [ 'feed_enabled' ] ),
 				self::section( 'ids-advanced', __( 'Product IDs and exclusions', 'coalition-google-ucp' ), true, 'cucp_products', [ 'product_id_mapping', 'custom_meta_field', 'excluded_product_types', 'excluded_categories' ] ),
 				self::section( 'feed-advanced', __( 'Feed contents', 'coalition-google-ucp' ), true, 'cucp_feed', [ 'feed_format', 'feed_variant_options', 'feed_item_group', 'feed_cart_eligibility', 'feed_price', 'feed_interval_hours' ] ),
@@ -116,7 +116,8 @@ final class Layout {
 		}
 		foreach ( self::TAB_SAVE_GROUPS[ $tab ] ?? [] as $group ) {
 			foreach ( array_keys( $fields[ $group ] ?? [] ) as $key ) {
-				if ( isset( $placed[ $group . '.' . $key ] ) ) {
+				// Hidden fields (no longer on any form; their stored value is kept) are not placed.
+				if ( isset( $placed[ $group . '.' . $key ] ) || ! empty( $fields[ $group ][ $key ]['hidden'] ) ) {
 					continue;
 				}
 				foreach ( $sections as $i => $section ) {

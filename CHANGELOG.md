@@ -5,6 +5,23 @@ All notable changes to Coalition Google UCP. The format follows
 [Semantic Versioning](https://semver.org/). Requirement-level detail, spec
 references and open questions are in [docs/ucp-status.md](docs/ucp-status.md).
 
+## [1.2.1] - 2026-12-21
+
+Simpler product eligibility settings. No database change; stored values keep
+working.
+
+### Changed
+
+- **Product edit screen:** only the "Exclude from Google UCP checkout"
+  checkbox is shown. The per-product "Google ineligible category" list is
+  hidden. A product with stored categories stays ineligible in checkout and
+  the feed, its screen lists them on one line ("Marked ineligible: ..."), and
+  saving the product keeps them.
+- **Products & feed tab:** "Ineligible categories (Google)" is hidden. To
+  exclude a whole category, use "Excluded categories" (Advanced). Stored rules
+  still apply in checkout and the feed, are kept when the tab is saved, and are
+  listed on one line ("Google rules active: ...").
+
 ## [1.2.0] - 2026-12-21
 
 Staging/production split and a new dashboard layout. No database change;

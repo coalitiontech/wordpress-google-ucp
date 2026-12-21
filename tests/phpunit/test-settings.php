@@ -346,6 +346,10 @@ class Test_Settings extends Cucp_Test_Case {
 					]
 				);
 				$html = (string) ob_get_clean();
+				if ( ! empty( $field['hidden'] ) ) {
+					$this->assertSame( '', $html, "Hidden field $group [ $key ] renders nothing (no marker: saving keeps it)." );
+					continue;
+				}
 				$this->assertStringContainsString( 'name="' . $group . '[' . Settings::PRESENT_KEY . '][]" value="' . $key . '"', $html, $group . '[' . $key . ']' );
 			}
 		}
