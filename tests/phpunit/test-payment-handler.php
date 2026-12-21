@@ -106,6 +106,7 @@ class Test_Payment_Handler extends Cucp_Test_Case {
 	}
 
 	public function test_sandbox_mode_without_gateway_simulates_and_flags_the_order(): void {
+		$this->require_staging();
 		$this->set_settings(
 			[
 				'environment'  => 'sandbox',
@@ -144,6 +145,7 @@ class Test_Payment_Handler extends Cucp_Test_Case {
 	}
 
 	public function test_simulated_decline_token_returns_payment_declined(): void {
+		$this->require_staging();
 		$this->set_settings( [ 'sandbox_mode' => 'yes' ] );
 
 		$result  = $this->complete( null, $this->session( 'gpay', 'tok_chargeDeclined' ) );

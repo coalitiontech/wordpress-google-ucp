@@ -155,14 +155,17 @@ class Test_OAuth extends Cucp_Test_Case {
 		$settings = new Settings();
 		$settings->register_settings();
 
-		// The field is in the Security tab's options.php form, under the cucp_auth option.
-		$_GET['tab'] = 'security';
+		// The field is in the Setup tab's form (Advanced), under the cucp_auth option.
+		$_GET['tab'] = 'setup';
 		ob_start();
 		$settings->render_page();
 		$html = (string) ob_get_clean();
 		unset( $_GET['tab'] );
-		$this->assertMatchesRegularExpression( '#<form method="post" action="options.php">(?:(?!</form>).)*name="cucp_auth\[oauth_token_lifetime\]"#s', $html, 'The lifetime field posts to options.php.' );
-		$this->assertStringContainsString( "name='option_page' value='cucp_auth'", $html );
+		$this->assertMatchesRegularExpression( '#<form method="post" action="[^"]*admin-post\.php" class="cucp-settings-form">#', $html );
+		$form_start = (int) strpos( $html, 'class="cucp-settings-form"' );
+		$form       = substr( $html, $form_start, (int) strpos( $html, '</form>', $form_start ) - $form_start );
+		$this->assertStringContainsString( 'name="cucp_auth[oauth_token_lifetime]"', $form, 'The lifetime field is in the Setup form.' );
+		$this->assertStringContainsString( 'name="cucp_tab" value="setup"', $html );
 
 		$basic = $this->client['client_id'] . ':' . $this->client['client_secret'];
 		$cases = [
@@ -172,16 +175,16 @@ class Test_OAuth extends Cucp_Test_Case {
 			''       => DAY_IN_SECONDS,
 		];
 		foreach ( $cases as $posted => $expected ) {
-			// What options.php does with the posted form: option_page, then update_option() (sanitized).
-			$_POST = [ 'option_page' => 'cucp_auth' ];
-			update_option(
-				'cucp_auth',
+			// What the Setup tab's save handler does with the posted form.
+			$settings->save_tab(
+				'setup',
 				[
-					'oauth_token_lifetime'   => (string) $posted,
-					'signature_verification' => 'off',
+					'cucp_auth' => [
+						'oauth_token_lifetime'   => (string) $posted,
+						'signature_verification' => 'off',
+					],
 				]
 			);
-			$_POST = [];
 
 			$this->assertSame( $expected, get_option( 'cucp_auth' )['oauth_token_lifetime'], "Stored for '$posted'." );
 			$response = $this->token_request( [ 'grant_type' => 'client_credentials' ], 'form', $basic );

@@ -139,16 +139,72 @@ class Test_Exclusion_Reasons extends Cucp_Test_Case {
 		);
 	}
 
-	public function test_product_screen_saves_only_known_reasons(): void {
-		$product = $this->create_virtual_product();
-		$_POST   = [ Eligibility::REASONS_META => [ 'final_sale', 'nope', 'freight' ] ];
-		( new ProductFields() )->save( $product );
-		$product->save();
-		$this->assertSame( [ 'final_sale', 'freight' ], array_values( (array) wc_get_product( $product->get_id() )->get_meta( Eligibility::REASONS_META ) ) );
+	/**
+	 * The product screen's Google UCP block for a product.
+	 *
+	 * @param WC_Product $product Product.
+	 * @return string
+	 */
+	private function render_product_screen( WC_Product $product ): string {
+		if ( ! function_exists( 'woocommerce_wp_checkbox' ) ) {
+			require_once WC()->plugin_path() . '/includes/admin/wc-meta-box-functions.php';
+		}
+		global $post;
+		$post = get_post( $product->get_id() ); // phpcs:ignore WordPress.WP.GlobalVariablesOverride.Prohibited -- the screen reads it.
+		ob_start();
+		( new ProductFields() )->render();
+		$html = (string) ob_get_clean();
+		$post = null; // phpcs:ignore WordPress.WP.GlobalVariablesOverride.Prohibited -- reset.
+		return $html;
+	}
 
-		$_POST = [];
+	public function test_product_screen_shows_only_the_exclude_checkbox(): void {
+		$product = $this->create_virtual_product();
+		$html    = $this->render_product_screen( $product );
+		$this->assertStringContainsString( 'name="' . Eligibility::EXCLUDE_META . '"', $html );
+		$this->assertStringContainsString( 'Exclude from Google UCP checkout', $html );
+		$this->assertStringNotContainsString( Eligibility::REASONS_META, $html, 'The ineligible category list is not rendered.' );
+		$this->assertStringNotContainsString( 'Google ineligible category', $html );
+		$this->assertStringNotContainsString( 'Marked ineligible', $html, 'No line without stored reasons.' );
+	}
+
+	public function test_product_screen_lists_stored_reasons_on_one_line(): void {
+		$product = $this->create_virtual_product();
+		$product->update_meta_data( Eligibility::REASONS_META, [ 'final_sale', 'bogus', 'used' ] );
+		$product->save();
+		$html = $this->render_product_screen( $product );
+		$labels = Eligibility::exclusion_reasons();
+		$this->assertSame( 1, substr_count( $html, 'Marked ineligible:' ) );
+		$this->assertStringContainsString( 'Marked ineligible: ' . esc_html( $labels['final_sale'] . ', ' . $labels['used'] ), $html, 'Known reasons, in stored order; unknown keys ignored.' );
+		$this->assertStringNotContainsString( 'bogus', $html );
+		$this->assertStringNotContainsString( 'type="checkbox" name="' . Eligibility::REASONS_META, $html );
+	}
+
+	public function test_saving_the_product_keeps_stored_reasons_and_they_stay_ineligible(): void {
+		$this->set_settings( [] );
+		$product = $this->create_virtual_product( '12.00' );
+		$product->update_meta_data( Eligibility::REASONS_META, [ 'refurbished' ] );
+		$product->save();
+
+		// The form no longer posts reasons; a stray posted list is ignored too.
+		foreach ( [ [], [ Eligibility::REASONS_META => [ 'used' ] ] ] as $post ) {
+			$_POST = $post;
+			( new ProductFields() )->save( $product );
+			$product->save();
+			$stored = wc_get_product( $product->get_id() );
+			$this->assertSame( [ 'refurbished' ], array_values( (array) $stored->get_meta( Eligibility::REASONS_META ) ) );
+			$this->assertSame( 'no', $stored->get_meta( Eligibility::EXCLUDE_META ) );
+		}
+
+		$stored = wc_get_product( $product->get_id() );
+		$this->assertSame( 'restricted:refurbished', Eligibility::reason( $stored ) );
+		$this->assertSame( 'item_ineligible', $this->create_for( $product->get_id() )['messages'][0]['code'] );
+		$this->assertFalse( SupplementaryFeed::row( $stored, SupplementaryFeed::settings() )['eligible'] );
+
+		// The exclude checkbox still saves as before.
+		$_POST = [ Eligibility::EXCLUDE_META => 'yes' ];
 		( new ProductFields() )->save( $product );
 		$product->save();
-		$this->assertSame( '', wc_get_product( $product->get_id() )->get_meta( Eligibility::REASONS_META ) );
+		$this->assertSame( 'yes', wc_get_product( $product->get_id() )->get_meta( Eligibility::EXCLUDE_META ) );
 	}
 }

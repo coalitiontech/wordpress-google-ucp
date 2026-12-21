@@ -146,6 +146,7 @@ class Test_Settings extends Cucp_Test_Case {
 	}
 
 	public function test_sandbox_mode_is_refused_in_production_and_production_turns_it_off(): void {
+		$this->require_staging();
 		WC_Stripe_Mode::$test = false;
 		$this->set_settings( [ 'environment' => 'production', 'sandbox_mode' => 'no' ] );
 		$this->save_tab( 'cucp_payments', [ 'sandbox_mode' => 'yes', 'gpay_merchant_id' => 'BCR2' ] );
@@ -209,7 +210,7 @@ class Test_Settings extends Cucp_Test_Case {
 		}
 	}
 
-	public function test_every_tab_renders_and_settings_tabs_post_to_options_php(): void {
+	public function test_every_tab_renders_and_settings_tabs_post_to_their_save_handler(): void {
 		Plugin::instance()->diagnostics = new Diagnostics( Plugin::instance()->discovery, Plugin::instance()->auth );
 		foreach ( array_keys( Settings::tabs() ) as $tab ) {
 			$_GET['tab'] = $tab;
@@ -221,9 +222,10 @@ class Test_Settings extends Cucp_Test_Case {
 			foreach ( Settings::tabs() as $label ) {
 				$this->assertStringContainsString( esc_html( $label ), $html );
 			}
-			if ( isset( Settings::TAB_GROUPS[ $tab ] ) ) {
-				$this->assertStringContainsString( 'action="options.php"', $html, $tab );
-				$this->assertStringContainsString( "name='option_page' value='" . Settings::TAB_GROUPS[ $tab ] . "'", $html, $tab );
+			if ( isset( \Coalition\GoogleUCP\Admin\Layout::TAB_SAVE_GROUPS[ $tab ] ) ) {
+				$this->assertStringContainsString( 'action="' . esc_url( admin_url( 'admin-post.php' ) ) . '"', $html, $tab );
+				$this->assertStringContainsString( 'name="action" value="' . Settings::SAVE_ACTION . '"', $html, $tab );
+				$this->assertStringContainsString( 'name="cucp_tab" value="' . $tab . '"', $html, $tab );
 			}
 		}
 
@@ -238,16 +240,19 @@ class Test_Settings extends Cucp_Test_Case {
 		\Coalition\GoogleUCP\Secrets::update( [ 'webhook_api_key' => \Coalition\GoogleUCP\Secrets::encrypt( 'AIzaSECRET9876' ) ] );
 		$this->assertStringNotContainsString( 'AIza', (string) wp_json_encode( Options::all() ) );
 
-		$_GET['tab'] = 'webhooks';
-		ob_start();
-		$this->settings->render_page();
-		$html = (string) ob_get_clean();
-		$this->assertStringNotContainsString( 'AIzaSECRET9876', $html );
-		$this->assertStringNotContainsString( self::API_KEY, $html );
+		foreach ( array_keys( Settings::tabs() ) as $tab ) {
+			$_GET['tab'] = $tab;
+			ob_start();
+			$this->settings->render_page();
+			$html = (string) ob_get_clean();
+			$this->assertStringNotContainsString( 'AIzaSECRET9876', $html, $tab );
+			$this->assertStringNotContainsString( self::API_KEY, $html, $tab );
+		}
 	}
 
 	public function test_capabilities_events_and_countries_are_sanitized(): void {
-		$this->save_tab( 'cucp_capabilities', [ 'cap_fulfillment' => 'yes', 'cap_order' => '' ] );
+		// As the browser posts it: present markers for all three, no value for the unticked box.
+		$this->save_tab( 'cucp_capabilities', [ 'cap_fulfillment' => 'yes', 'cap_order' => '', Settings::PRESENT_KEY => [ 'cap_fulfillment', 'cap_discount', 'cap_order' ] ] );
 		$this->assertSame( [ 'cap_fulfillment' => 'yes', 'cap_discount' => 'no', 'cap_order' => 'no' ], get_option( 'cucp_capabilities' ) );
 		$this->assertContains( 'cucp_order_off', $this->notice_codes(), 'Google requires order webhooks: the admin is warned.' );
 
@@ -259,5 +264,94 @@ class Test_Settings extends Cucp_Test_Case {
 
 		$this->save_tab( 'cucp_general', [ 'profile_cache_seconds' => '5' ] );
 		$this->assertSame( 60, get_option( 'cucp_general' )['profile_cache_seconds'] );
+	}
+
+	public function test_a_field_missing_from_the_form_keeps_its_stored_value(): void {
+		$this->set_settings(
+			[
+				'privacy_policy_url'   => 'https://example.org/privacy',
+				'terms_of_service_url' => 'https://example.org/terms',
+				'allowed_countries'    => [ 'US' ],
+				'session_ttl_hours'    => 12,
+				'webhook_url'          => 'https://hooks.example.org/{partner_id}',
+				'webhook_events'       => [ 'refund' ],
+				'exclusion_rules'      => [ 'used' => [ 'categories' => [ 3 ], 'tags' => [] ] ],
+			]
+		);
+
+		// Each form posts only some of its group's fields.
+		$this->save_tab( 'cucp_checkout', [ 'session_ttl_hours' => '6', Settings::PRESENT_KEY => [ 'session_ttl_hours' ] ] );
+		$this->save_tab( 'cucp_webhooks', [ 'webhook_retry_hours' => '5' ] );
+		$this->save_tab( 'cucp_products', [ 'item_id_format' => 'gla_{id}' ] );
+
+		$checkout = get_option( 'cucp_checkout' );
+		$this->assertSame( 6, $checkout['session_ttl_hours'], 'The submitted field changes.' );
+		$this->assertSame( 'https://example.org/privacy', $checkout['privacy_policy_url'], 'URL not on the form is kept.' );
+		$this->assertSame( 'https://example.org/terms', $checkout['terms_of_service_url'] );
+		$this->assertSame( [ 'US' ], $checkout['allowed_countries'], 'Multi-select not on the form is kept.' );
+		$this->assertSame( 'https://hooks.example.org/{partner_id}', get_option( 'cucp_webhooks' )['webhook_url'], 'Webhook URL not on the form is kept.' );
+		$this->assertSame( [ 'refund' ], get_option( 'cucp_webhooks' )['webhook_events'] );
+		$this->assertSame( 5, get_option( 'cucp_webhooks' )['webhook_retry_hours'] );
+		$this->assertSame( 'gla_{id}', Options::get( 'item_id_format' ) );
+		$this->assertSame( [ 'used' => [ 'categories' => [ 3 ], 'tags' => [] ] ], Options::get( 'exclusion_rules' ), 'Rules not on the form are kept.' );
+		$this->assertSame( '2026-04-08', Options::get( 'ucp_version' ), 'Read-only field untouched.' );
+	}
+
+	public function test_an_unticked_checkbox_on_the_form_saves_as_off(): void {
+		$this->set_settings( [ 'cap_fulfillment' => 'yes', 'cap_discount' => 'yes', 'cap_order' => 'yes', 'webhook_events' => [ 'refund', 'dispute' ], 'allowed_countries' => [ 'US' ] ] );
+
+		// The browser posts the present markers but nothing for unticked boxes and empty selects.
+		$this->save_tab( 'cucp_capabilities', [ 'cap_order' => 'yes', Settings::PRESENT_KEY => [ 'cap_fulfillment', 'cap_discount', 'cap_order' ] ] );
+		$this->save_tab( 'cucp_webhooks', [ Settings::PRESENT_KEY => [ 'webhook_events' ] ] );
+		$this->save_tab( 'cucp_checkout', [ Settings::PRESENT_KEY => [ 'allowed_countries' ] ] );
+
+		$this->assertSame( 'no', Options::get( 'cap_fulfillment' ) );
+		$this->assertSame( 'no', Options::get( 'cap_discount' ) );
+		$this->assertSame( 'yes', Options::get( 'cap_order' ) );
+		$this->assertSame( [], Options::get( 'webhook_events' ), 'All optional events unticked.' );
+		$this->assertSame( [], Options::get( 'allowed_countries' ), 'Multi-select emptied.' );
+	}
+
+	public function test_a_checkbox_not_on_the_form_stays_unchanged(): void {
+		$this->set_settings( [ 'cap_fulfillment' => 'no', 'cap_discount' => 'yes', 'cap_order' => 'yes', 'feed_enabled' => 'yes', 'feed_price' => 'no' ] );
+
+		$this->save_tab( 'cucp_capabilities', [ 'cap_discount' => 'yes', Settings::PRESENT_KEY => [ 'cap_discount' ] ] );
+		$this->save_tab( 'cucp_feed', [ 'feed_interval_hours' => '12', Settings::PRESENT_KEY => [ 'feed_interval_hours' ] ] );
+
+		$this->assertSame( 'no', Options::get( 'cap_fulfillment' ), 'Stored off stays off.' );
+		$this->assertSame( 'yes', Options::get( 'cap_order' ), 'Stored on stays on: order webhooks are not switched off.' );
+		$this->assertSame( 'yes', Options::get( 'feed_enabled' ) );
+		$this->assertSame( 'no', Options::get( 'feed_price' ) );
+		$this->assertSame( 12, Options::get( 'feed_interval_hours' ) );
+	}
+
+	public function test_a_field_never_stored_and_not_submitted_stays_unstored(): void {
+		delete_option( 'cucp_logs' );
+
+		$this->save_tab( 'cucp_logs', [ 'log_retention_days' => '10' ] );
+
+		$this->assertSame( [ 'log_retention_days' => 10 ], get_option( 'cucp_logs' ), 'Only the submitted key is written.' );
+		$this->assertSame( Options::group_defaults( 'cucp_logs' )['debug_logging'], Options::value( 'debug_logging' ), 'Its default still applies.' );
+	}
+
+	public function test_every_rendered_field_carries_a_present_marker(): void {
+		foreach ( Settings::fields() as $group => $fields ) {
+			foreach ( $fields as $key => $field ) {
+				ob_start();
+				$this->settings->render_field(
+					[
+						'group' => $group,
+						'key'   => $key,
+						'field' => $field,
+					]
+				);
+				$html = (string) ob_get_clean();
+				if ( ! empty( $field['hidden'] ) ) {
+					$this->assertSame( '', $html, "Hidden field $group [ $key ] renders nothing (no marker: saving keeps it)." );
+					continue;
+				}
+				$this->assertStringContainsString( 'name="' . $group . '[' . Settings::PRESENT_KEY . '][]" value="' . $key . '"', $html, $group . '[' . $key . ']' );
+			}
+		}
 	}
 }

@@ -6,6 +6,7 @@
 	<file>./uninstall.php</file>
 	<file>./includes</file>
 	<file>./admin</file>
+	<file>./staging</file>
 	<file>./tests</file>
 
 	<exclude-pattern>*/vendor/*</exclude-pattern>

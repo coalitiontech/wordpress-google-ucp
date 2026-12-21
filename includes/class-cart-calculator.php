@@ -79,7 +79,7 @@ final class CartCalculator {
 	}
 
 	/**
-	 * Whether the store ships to a country: the "Allowed countries" setting (Checkout tab), or
+	 * Whether the store ships to a country: the "Allowed countries" setting (Setup tab), or
 	 * WooCommerce's shipping countries when it is empty.
 	 *
 	 * @param string $country ISO 3166-1 alpha-2 code.

@@ -2,7 +2,7 @@
 /**
  * Verification of signed requests from the platform (RFC 9421 HTTP Message Signatures).
  *
- * Optional (Security tab, "Request signature verification"): off, verify when present, or
+ * Optional (Setup tab, "Request signature verification"): off, verify when present, or
  * required. It works together with the API key / OAuth check: a request must pass both.
  *
  * Spec:

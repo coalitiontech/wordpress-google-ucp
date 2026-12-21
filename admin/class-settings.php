@@ -2,14 +2,16 @@
 /**
  * Google UCP admin page (WooCommerce > Google UCP).
  *
- * Tabs: Overview · General · Capabilities · Products & eligibility · Checkout · Payments ·
- * Security · Webhooks · Merchant Center feed · Logs & debugging · Tools.
+ * Tabs: Overview · Setup · Products & feed · Orders & logs · Tools (see Layout). Rarely changed
+ * settings sit in a collapsed "Advanced" section of their tab, still inside the tab's form.
  *
- * Each settings tab is one Settings API option group whose option has the same name
- * (`cucp_general`, `cucp_products`, ...; see Options::GROUPS). Its form posts to options.php,
- * which checks the nonce and the capability (manage_woocommerce) and runs the group's sanitize
- * callback. Secrets (API keys) and one-off actions (rotate, rebuild, release) use their own
- * forms with their own nonces and are never stored in these options.
+ * Settings are stored per option group (`cucp_general`, `cucp_products`, ...; see
+ * Options::GROUPS), each registered with the Settings API and its sanitize callback. A tab's
+ * form can hold fields of several groups: it posts to admin-post.php (handle_save_tab()), which
+ * checks the nonce and the capability (manage_woocommerce) and saves each group separately with
+ * update_option(), so each group's own sanitize callback runs. Secrets (API keys) and one-off
+ * actions (rotate, rebuild, release) use their own forms with their own nonces and are never
+ * stored in these options.
  *
  * @package Coalition\GoogleUCP\Admin
  */
@@ -52,7 +54,25 @@ class Settings {
 	private const GOOGLE_DOCS = 'https://developers.google.com/merchant/ucp/';
 
 	/**
-	 * Settings tab slug => option group (option name).
+	 * Hidden form key listing the fields a form rendered (`<group>[_present][]`). Checkboxes,
+	 * checkbox lists and multi-selects post nothing when empty; the marker tells sanitize() that
+	 * such a field was on the form (so it saves as off/empty) rather than absent (kept as stored).
+	 */
+	public const PRESENT_KEY = '_present';
+
+	/**
+	 * Action of the tab forms on admin-post.php (nonce action: SAVE_ACTION . '_' . tab).
+	 */
+	public const SAVE_ACTION = 'cucp_save_tab';
+
+	/**
+	 * Query argument of the staging build's "Preview production view" (view only; never stored).
+	 */
+	public const PREVIEW_ARG = 'cucp_preview';
+
+	/**
+	 * Option groups registered with the Settings API, by the slug of the tab that held each one
+	 * in earlier versions (old tab URLs redirect: see Layout::LEGACY_TABS).
 	 */
 	public const TAB_GROUPS = [
 		'general'      => 'cucp_general',
@@ -81,13 +101,20 @@ class Settings {
 	private array $new_oauth_client = [];
 
 	/**
+	 * Option groups being saved by a tab form in this request (save notices are shown for them).
+	 *
+	 * @var string[]
+	 */
+	private static array $saving_groups = [];
+
+	/**
 	 * Constructor.
 	 */
 	public function __construct() {
 		add_action( 'admin_menu', [ $this, 'register_admin_menu' ], 99 );
 		add_action( 'admin_init', [ $this, 'register_settings' ] );
 		add_action( 'admin_init', [ $this, 'handle_form_actions' ] );
-		add_action( 'admin_notices', [ $this, 'render_sandbox_notice' ] );
+		add_action( 'admin_post_' . self::SAVE_ACTION, [ $this, 'handle_save_tab' ] );
 		add_action( 'admin_notices', [ $this, 'render_environment_notice' ] );
 	}
 
@@ -97,29 +124,44 @@ class Settings {
 	 * @return array<string, string>
 	 */
 	public static function tabs(): array {
-		return [
-			'overview'     => __( 'Overview', 'coalition-google-ucp' ),
-			'general'      => __( 'General', 'coalition-google-ucp' ),
-			'capabilities' => __( 'Capabilities', 'coalition-google-ucp' ),
-			'products'     => __( 'Products & eligibility', 'coalition-google-ucp' ),
-			'checkout'     => __( 'Checkout', 'coalition-google-ucp' ),
-			'payments'     => __( 'Payments', 'coalition-google-ucp' ),
-			'security'     => __( 'Security', 'coalition-google-ucp' ),
-			'webhooks'     => __( 'Webhooks', 'coalition-google-ucp' ),
-			'feed'         => __( 'Merchant Center feed', 'coalition-google-ucp' ),
-			'logs'         => __( 'Logs & debugging', 'coalition-google-ucp' ),
-			'tools'        => __( 'Tools', 'coalition-google-ucp' ),
-		];
+		return Layout::tabs();
 	}
 
 	/**
-	 * URL of a tab.
+	 * Dashboard view: 'production' (the production build), 'staging' (the staging build), or
+	 * 'preview' (the staging build showing the production view). Set by the staging/ add-on
+	 * through the internal cucp_admin_view filter.
+	 *
+	 * @return string
+	 */
+	public static function view(): string {
+		/**
+		 * Filter the dashboard view (internal: used by the staging/ add-on).
+		 *
+		 * @param string $view production, staging or preview.
+		 */
+		$view = apply_filters( 'cucp_admin_view', 'production' );
+		return in_array( $view, [ 'production', 'staging', 'preview' ], true ) ? (string) $view : 'production';
+	}
+
+	/**
+	 * Whether staging-only items are shown (the staging build, outside the preview).
+	 *
+	 * @return bool
+	 */
+	public static function shows_staging_items(): bool {
+		return 'staging' === self::view();
+	}
+
+	/**
+	 * URL of a tab (keeps the production preview on while it is on).
 	 *
 	 * @param string $tab Tab slug.
 	 * @return string
 	 */
 	public static function tab_url( string $tab ): string {
-		return admin_url( 'admin.php?page=' . self::MENU_SLUG . '&tab=' . $tab );
+		$url = admin_url( 'admin.php?page=' . self::MENU_SLUG . '&tab=' . $tab );
+		return 'preview' === self::view() ? $url . '&' . self::PREVIEW_ARG . '=1' : $url;
 	}
 
 	/**
@@ -128,8 +170,8 @@ class Settings {
 	 * @return array<string, array<string, array<string, mixed>>>
 	 */
 	public static function fields(): array {
-		$docs = self::GOOGLE_DOCS;
-		return [
+		$docs   = self::GOOGLE_DOCS;
+		$fields = [
 			'cucp_general'  => [
 				'environment' => [
 					'label'   => __( 'Environment', 'coalition-google-ucp' ),
@@ -139,7 +181,7 @@ class Settings {
 						'sandbox'    => __( 'Sandbox (Google Pay TEST, Stripe test mode)', 'coalition-google-ucp' ),
 						'production' => __( 'Production (Google Pay PRODUCTION, Stripe live mode)', 'coalition-google-ucp' ),
 					],
-					'help'    => __( 'Required: the UCP endpoints answer 503 until you choose. It must match the WooCommerce Stripe Gateway mode (sandbox = test, production = live); a mismatch is refused. HTTPS is required in both, except on localhost. Simulated payments are only possible in sandbox with Stripe in test mode.', 'coalition-google-ucp' ),
+					'help'    => __( 'Required: the UCP endpoints answer 503 until you choose. It must match the WooCommerce Stripe Gateway mode (sandbox = test, production = live); a mismatch is refused. HTTPS is required in both, except on localhost.', 'coalition-google-ucp' ),
 					'ref'     => $docs . 'guides/overview/native-checkout',
 				],
 				'partner_id'  => [
@@ -206,7 +248,7 @@ class Settings {
 						'when_present' => __( 'Verify when present: reject invalid signatures, allow unsigned requests', 'coalition-google-ucp' ),
 						'required'     => __( 'Required: reject unsigned requests too', 'coalition-google-ucp' ),
 					],
-					'help'    => __( 'Google can sign its requests (RFC 9421 HTTP Message Signatures, ES256). The keys come from the platform profile named in the UCP-Agent header, fetched only from the trusted platform hosts (General tab); every key in the profile is trusted and cached for the profile\'s Cache-Control max-age (at most 24 hours). An unknown key or a failed check re-fetches the profile once before the request is rejected. This is checked in addition to the API key or OAuth token: a request must pass both. Try "Verify when present" first and check the result on the Overview tab before choosing "Required".', 'coalition-google-ucp' ),
+					'help'    => __( 'Google can sign its requests (RFC 9421 HTTP Message Signatures, ES256). The keys come from the platform profile named in the UCP-Agent header, fetched only from the trusted platform hosts (Setup tab, Advanced); every key in the profile is trusted and cached for the profile\'s Cache-Control max-age (at most 24 hours). An unknown key or a failed check re-fetches the profile once before the request is rejected. This is checked in addition to the API key or OAuth token: a request must pass both. Try "Verify when present" first and check the result on the Overview tab before choosing "Required".', 'coalition-google-ucp' ),
 					'ref'     => 'https://ucp.dev/2026-04-08/specification/signatures/',
 				],
 			],
@@ -229,8 +271,10 @@ class Settings {
 					'label'    => __( 'Order webhooks', 'coalition-google-ucp' ),
 					'type'     => 'checkbox',
 					'checkbox' => __( 'Advertise dev.ucp.shopping.order and send order updates to Google', 'coalition-google-ucp' ),
-					'help'     => __( 'Google requires order updates after checkout (order created, shipped, delivered). Turn off only for testing. Which optional events are sent is set on the Webhooks tab.', 'coalition-google-ucp' ),
+					'help'     => __( 'Google requires order updates after checkout (order created, shipped, delivered). Turn off only for testing. Which optional events are sent is set on the Orders & logs tab (Advanced).', 'coalition-google-ucp' ),
 					'ref'      => $docs . 'guides/overview/order-lifecycle',
+					// Production build: locked on, shown as status only (decision 3).
+					'locked'   => true,
 				],
 			],
 			'cucp_products' => [
@@ -266,13 +310,15 @@ class Settings {
 				'excluded_categories'    => [
 					'label' => __( 'Excluded categories', 'coalition-google-ucp' ),
 					'type'  => 'product_categories',
-					'help'  => __( 'Ctrl/Cmd-click to select several.', 'coalition-google-ucp' ),
+					'help'  => __( 'Use this to exclude a whole category: its products get the item_ineligible error and are marked ineligible in the feed. Ctrl/Cmd-click to select several.', 'coalition-google-ucp' ),
 				],
+				// Google's ineligible categories per category and tag. Not on any form (hidden):
+				// stored rules keep working and are kept when the tab is saved; the tab lists them
+				// ("Google rules active"). A whole category is excluded with Excluded categories.
 				'exclusion_rules'        => [
-					'label' => __( 'Ineligible categories (Google)', 'coalition-google-ucp' ),
-					'type'  => 'exclusion_rules',
-					'help'  => __( 'Google does not allow these kinds of products in UCP checkout. Pick the product categories and tags that hold them; single products can also be marked on their edit screen. Matching products get the item_ineligible error and checkout_eligibility false in the feed.', 'coalition-google-ucp' ),
-					'ref'   => $docs . 'guides/overview/merchant-center',
+					'label'  => __( 'Ineligible categories (Google)', 'coalition-google-ucp' ),
+					'type'   => 'exclusion_rules',
+					'hidden' => true,
 				],
 			],
 			'cucp_checkout' => [
@@ -316,19 +362,13 @@ class Settings {
 					'help'  => __( 'From the Google Pay & Wallet Console. Published in the Google Pay handler of /.well-known/ucp. Required in Production (optional and ignored in TEST): the Overview shows a failed check while it is missing.', 'coalition-google-ucp' ),
 					'ref'   => 'https://developers.google.com/pay/api/web/guides/test-and-deploy/request-prod-access',
 				],
-				'sandbox_mode'     => [
-					'label'    => __( 'Sandbox mode', 'coalition-google-ucp' ),
-					'type'     => 'checkbox',
-					'checkbox' => __( 'Simulate payments when no real gateway is available (TEST ONLY)', 'coalition-google-ucp' ),
-					'help'     => __( 'Off by default. When on and the Stripe gateway is not available, /complete skips the charge and marks the order as paid without taking money. When off, /complete returns payment_failed instead. Not allowed in Production. A real gateway is always used when available.', 'coalition-google-ucp' ),
-				],
 			],
 			'cucp_webhooks' => [
 				'webhook_url'          => [
 					'label'       => __( 'Order webhook URL', 'coalition-google-ucp' ),
 					'type'        => 'url',
 					'placeholder' => OrderWebhooks::DEFAULT_URL,
-					'help'        => __( 'Leave empty for Google\'s endpoint. {partner_id} is replaced with the Merchant Center account ID (General tab). HTTPS only.', 'coalition-google-ucp' ),
+					'help'        => __( 'Leave empty for Google\'s endpoint. {partner_id} is replaced with the Merchant Center account ID (Setup tab). HTTPS only.', 'coalition-google-ucp' ),
 					'ref'         => $docs . 'implementation/2026-04-08/order-lifecycle',
 				],
 				'webhook_retry_hours'  => [
@@ -341,7 +381,7 @@ class Settings {
 				'webhook_events'       => [
 					'label' => __( 'Events', 'coalition-google-ucp' ),
 					'type'  => 'events',
-					'help'  => __( 'Order created, shipped and delivered are required by Google and always sent while order webhooks are on (Capabilities tab). Cancellations, refunds, returns and disputes are recommended.', 'coalition-google-ucp' ),
+					'help'  => __( 'Order created, shipped and delivered are required by Google and always sent while order webhooks are on (Setup tab, Advanced). Cancellations, refunds, returns and disputes are recommended.', 'coalition-google-ucp' ),
 					'ref'   => $docs . 'guides/overview/order-lifecycle',
 				],
 				'tracking_url_templates' => [
@@ -420,43 +460,31 @@ class Settings {
 				],
 			],
 		];
+
+		/**
+		 * Filter the settings field definitions (internal: the staging/ add-on adds its fields).
+		 *
+		 * @param array $fields Field definitions per option group.
+		 */
+		return (array) apply_filters( 'cucp_settings_fields', $fields );
 	}
 
 	/**
 	 * Register one option group per settings tab, with sections and fields.
 	 */
 	public function register_settings(): void {
-		$fields = self::fields();
-		foreach ( self::TAB_GROUPS as $tab => $group ) {
+		foreach ( self::TAB_GROUPS as $group ) {
 			register_setting(
 				$group,
 				$group,
 				[
 					'type'              => 'array',
-					'default'           => Options::GROUPS[ $group ],
+					'default'           => Options::group_defaults( $group ),
 					'sanitize_callback' => fn( $input ) => $this->sanitize( $group, $input ),
 					'show_in_rest'      => false,
 				]
 			);
 			add_filter( 'option_page_capability_' . $group, static fn() => 'manage_woocommerce' );
-
-			$page = self::MENU_SLUG . '-' . $tab;
-			add_settings_section( $group . '_main', '', '__return_false', $page );
-			foreach ( $fields[ $group ] as $key => $field ) {
-				add_settings_field(
-					$group . '_' . $key,
-					(string) $field['label'],
-					[ $this, 'render_field' ],
-					$page,
-					$group . '_main',
-					[
-						'group'     => $group,
-						'key'       => $key,
-						'field'     => $field,
-						'label_for' => in_array( $field['type'], [ 'checkbox', 'product_types', 'events' ], true ) ? '' : $group . '_' . $key,
-					]
-				);
-			}
 		}
 
 		// Rebuild the feed when its settings or the item ids change.
@@ -469,12 +497,16 @@ class Settings {
 	}
 
 	/**
-	 * Whether this request is the options.php save of a group (notices only then).
+	 * Whether this request saves a group from a form: a tab form (save_tab()) or options.php
+	 * (notices only then).
 	 *
 	 * @param string $group Option group.
 	 * @return bool
 	 */
 	private static function is_saving( string $group ): bool {
+		if ( in_array( $group, self::$saving_groups, true ) ) {
+			return true;
+		}
 		// phpcs:ignore WordPress.Security.NonceVerification.Missing -- options.php verified the nonce.
 		return isset( $_POST['option_page'] ) && sanitize_key( wp_unslash( $_POST['option_page'] ) ) === $group;
 	}
@@ -485,7 +517,7 @@ class Settings {
 	 * @return string
 	 */
 	private static function missing_merchant_id_text(): string {
-		return __( 'The Google Pay merchant ID is missing (Payments tab). Google Pay requires it in the PRODUCTION environment: buyers cannot pay until it is set.', 'coalition-google-ucp' );
+		return __( 'The Google Pay merchant ID is missing (Setup tab). Google Pay requires it in the PRODUCTION environment: buyers cannot pay until it is set.', 'coalition-google-ucp' );
 	}
 
 	/**
@@ -496,14 +528,38 @@ class Settings {
 	 * @param string $text  Text.
 	 * @param string $type  error|warning|updated.
 	 */
-	private static function notice( string $group, string $code, string $text, string $type ): void {
-		if ( self::is_saving( $group ) && function_exists( 'add_settings_error' ) ) {
-			add_settings_error( 'cucp_messages', $code, $text, $type );
+	public static function notice( string $group, string $code, string $text, string $type ): void {
+		if ( ! self::is_saving( $group ) || ! function_exists( 'add_settings_error' ) ) {
+			return;
 		}
+		// One tab form saves several groups: the same notice is shown once.
+		if ( in_array( $code, wp_list_pluck( get_settings_errors( 'cucp_messages' ), 'code' ), true ) ) {
+			return;
+		}
+		add_settings_error( 'cucp_messages', $code, $text, $type );
+	}
+
+	/**
+	 * Whether a field was submitted: its key is in the input, or the form's present marker
+	 * names it (an unticked checkbox or an empty multi-select posts no value of its own).
+	 *
+	 * @param string $key   Field key.
+	 * @param array  $input Submitted values.
+	 * @return bool
+	 */
+	private static function was_submitted( string $key, array $input ): bool {
+		if ( array_key_exists( $key, $input ) ) {
+			return true;
+		}
+		$present = $input[ self::PRESENT_KEY ] ?? [];
+		return is_array( $present ) && in_array( $key, array_map( 'strval', $present ), true );
 	}
 
 	/**
 	 * Sanitize callback of every group: known keys only, by field type, then group rules.
+	 *
+	 * Only submitted fields change (see was_submitted()). A field that was not submitted keeps
+	 * its stored value; one that was never stored stays unstored, so readers keep its default.
 	 *
 	 * @param string $group Option group.
 	 * @param mixed  $input Submitted (or programmatically saved) values.
@@ -513,10 +569,21 @@ class Settings {
 		$input    = is_array( $input ) ? $input : [];
 		$current  = get_option( $group, [] );
 		$current  = is_array( $current ) ? $current : [];
-		$defaults = Options::GROUPS[ $group ] ?? [];
+		$defaults = Options::group_defaults( $group );
 		$clean    = [];
+		$unstored = [];
 
 		foreach ( self::fields()[ $group ] ?? [] as $key => $field ) {
+			if ( empty( $field['readonly'] ) && ! self::was_submitted( $key, $input ) ) {
+				// Not on the form: keep what is stored. The group rules below still see a value.
+				if ( array_key_exists( $key, $current ) ) {
+					$clean[ $key ] = $current[ $key ];
+				} else {
+					$clean[ $key ] = $defaults[ $key ] ?? '';
+					$unstored[]    = $key;
+				}
+				continue;
+			}
 			$value = $input[ $key ] ?? null;
 			switch ( $field['type'] ) {
 				case 'checkbox':
@@ -575,17 +642,16 @@ class Settings {
 				if ( '' === trim( (string) $clean['gpay_merchant_id'] ) && Environment::is_production() ) {
 					self::notice( $group, 'cucp_missing_gpay_merchant', self::missing_merchant_id_text(), 'warning' );
 				}
-				if ( 'yes' === $clean['sandbox_mode'] && ( ! Environment::is_sandbox() || 'test' !== Environment::stripe_mode() ) ) {
-					$clean['sandbox_mode'] = 'no';
-					self::notice( $group, 'cucp_sandbox_blocked', __( 'Simulated payments need the Sandbox environment and the WooCommerce Stripe Gateway in test mode. Sandbox mode was turned off.', 'coalition-google-ucp' ), 'error' );
-				}
 				break;
 			case 'cucp_webhooks':
 				// HTTPS only. esc_url_raw() drops "{" and "}", so the placeholder is encoded around it.
-				$raw                  = str_replace( [ '{partner_id}', '%7Bpartner_id%7D', '%7bpartner_id%7d' ], '%7Bpartner_id%7D', trim( (string) ( $input['webhook_url'] ?? '' ) ) );
-				$clean['webhook_url'] = str_replace( '%7Bpartner_id%7D', '{partner_id}', esc_url_raw( $raw, [ 'https' ] ) );
-				if ( '' !== trim( (string) ( $input['webhook_url'] ?? '' ) ) && '' === $clean['webhook_url'] ) {
-					self::notice( $group, 'cucp_webhook_https', __( 'The webhook URL must use HTTPS. Google\'s endpoint is used.', 'coalition-google-ucp' ), 'error' );
+				// Only when submitted: a stored URL that is not on the form is kept as it is.
+				if ( self::was_submitted( 'webhook_url', $input ) ) {
+					$raw                  = str_replace( [ '{partner_id}', '%7Bpartner_id%7D', '%7bpartner_id%7d' ], '%7Bpartner_id%7D', trim( (string) ( $input['webhook_url'] ?? '' ) ) );
+					$clean['webhook_url'] = str_replace( '%7Bpartner_id%7D', '{partner_id}', esc_url_raw( $raw, [ 'https' ] ) );
+					if ( '' !== trim( (string) ( $input['webhook_url'] ?? '' ) ) && '' === $clean['webhook_url'] ) {
+						self::notice( $group, 'cucp_webhook_https', __( 'The webhook URL must use HTTPS. Google\'s endpoint is used.', 'coalition-google-ucp' ), 'error' );
+					}
 				}
 				// Keep only well-formed "Carrier | https://...{tracking_number}..." lines.
 				[ $templates, $dropped ]         = OrderWebhooks::parse_tracking_templates( (string) $clean['tracking_url_templates'] );
@@ -595,6 +661,19 @@ class Settings {
 					self::notice( $group, 'cucp_tracking_templates', sprintf( __( '%d tracking URL line(s) were ignored: each line needs a carrier, "|", and an HTTPS URL containing {tracking_number}.', 'coalition-google-ucp' ), $dropped ), 'error' );
 				}
 				break;
+		}
+
+		// Stored keys of this group without a field here (e.g. sandbox_mode when staging/ is not
+		// loaded) are kept as they are: never changed, never read by core.
+		foreach ( array_keys( $defaults ) as $key ) {
+			if ( ! array_key_exists( $key, $clean ) && array_key_exists( $key, $current ) ) {
+				$clean[ $key ] = $current[ $key ];
+			}
+		}
+
+		// Fields that were neither submitted nor stored stay unstored (their default applies).
+		foreach ( $unstored as $key ) {
+			unset( $clean[ $key ] );
 		}
 
 		/**
@@ -608,8 +687,8 @@ class Settings {
 	}
 
 	/**
-	 * General tab rules: an environment must be chosen and match the Stripe mode (else the stored
-	 * one is kept); Production turns sandbox mode off and runs pre-flight checks.
+	 * Setup tab rules: an environment must be chosen and match the Stripe mode (else the stored
+	 * one is kept); Production runs pre-flight checks.
 	 *
 	 * @param array $clean   Sanitized values.
 	 * @param array $current Stored values.
@@ -629,10 +708,6 @@ class Settings {
 		}
 		if ( 'production' !== $clean['environment'] ) {
 			return $clean;
-		}
-		if ( 'yes' === Options::get( 'sandbox_mode', 'no' ) ) {
-			Options::update( [ 'sandbox_mode' => 'no' ] );
-			self::notice( 'cucp_general', 'cucp_sandbox_blocked', __( 'Sandbox mode (simulated payments) is not allowed in Production. It was turned off.', 'coalition-google-ucp' ), 'warning' );
 		}
 		if ( '' === trim( (string) Options::get( 'gpay_merchant_id', '' ) ) ) {
 			self::notice( 'cucp_general', 'cucp_missing_gpay_merchant', self::missing_merchant_id_text(), 'warning' );
@@ -683,7 +758,8 @@ class Settings {
 	}
 
 	/**
-	 * Render one field.
+	 * Render one field. A hidden field renders nothing (not even its present marker), so saving
+	 * keeps its stored value.
 	 *
 	 * @param array $args group, key, field.
 	 */
@@ -691,9 +767,15 @@ class Settings {
 		$group = (string) $args['group'];
 		$key   = (string) $args['key'];
 		$field = (array) $args['field'];
+		if ( ! empty( $field['hidden'] ) ) {
+			return;
+		}
 		$id    = $group . '_' . $key;
 		$name  = $group . '[' . $key . ']';
-		$value = Options::get( $key, Options::GROUPS[ $group ][ $key ] ?? '' );
+		$value = Options::get( $key, Options::group_defaults( $group )[ $key ] ?? '' );
+
+		// Present marker: this field is on the form, so saving it empty (unticked) means off.
+		echo '<input type="hidden" name="' . esc_attr( $group . '[' . self::PRESENT_KEY . '][]' ) . '" value="' . esc_attr( $key ) . '" />';
 
 		switch ( $field['type'] ) {
 			case 'select':
@@ -734,9 +816,6 @@ class Settings {
 					echo '<option value="' . esc_attr( (string) $term->term_id ) . '"' . selected( in_array( (int) $term->term_id, array_map( 'intval', (array) $value ), true ), true, false ) . '>' . esc_html( $term->name ) . '</option>';
 				}
 				echo '</select>';
-				break;
-			case 'exclusion_rules':
-				$this->render_exclusion_rules( $name, is_array( $value ) ? $value : [] );
 				break;
 			case 'countries':
 				echo '<select id="' . esc_attr( $id ) . '" name="' . esc_attr( $name ) . '[]" multiple size="8" style="min-width: 320px;">';
@@ -790,7 +869,7 @@ class Settings {
 		}
 		$environment = Environment::current();
 		if ( '' === $environment ) {
-			$text = __( 'Choose Sandbox or Production on the General tab. Until then the UCP endpoints answer 503.', 'coalition-google-ucp' );
+			$text = __( 'Choose Sandbox or Production on the Setup tab. Until then the UCP endpoints answer 503.', 'coalition-google-ucp' );
 		} elseif ( Environment::mismatch() ) {
 			$text = Environment::mismatch_message( $environment ) . ' ' . __( 'Until then the UCP endpoints answer 503.', 'coalition-google-ucp' );
 		} else {
@@ -800,33 +879,7 @@ class Settings {
 		<div class="notice notice-error">
 			<p><strong><?php esc_html_e( 'Google UCP is not ready.', 'coalition-google-ucp' ); ?></strong>
 			<?php echo esc_html( $text ); ?>
-			<a href="<?php echo esc_url( self::tab_url( 'general' ) ); ?>"><?php esc_html_e( 'General settings', 'coalition-google-ucp' ); ?></a></p>
-		</div>
-		<?php
-	}
-
-	/**
-	 * Persistent warning on every admin screen while simulated payments are on.
-	 */
-	public function render_sandbox_notice(): void {
-		if ( ! current_user_can( 'manage_woocommerce' ) || 'yes' !== Options::get( 'sandbox_mode', 'no' ) ) {
-			return;
-		}
-
-		if ( ! PaymentHandler::is_sandbox_mode_active() ) {
-			?>
-			<div class="notice notice-error">
-				<p><strong><?php esc_html_e( 'Google UCP: simulated payments are blocked.', 'coalition-google-ucp' ); ?></strong>
-				<?php esc_html_e( 'Sandbox mode is switched on, but it only works in the Sandbox environment with the WooCommerce Stripe Gateway in test mode, so it is ignored. Turn sandbox mode off (Payments tab).', 'coalition-google-ucp' ); ?></p>
-			</div>
-			<?php
-			return;
-		}
-
-		?>
-		<div class="notice notice-warning">
-			<p><strong><?php esc_html_e( 'Google UCP sandbox mode is ON.', 'coalition-google-ucp' ); ?></strong>
-			<?php esc_html_e( 'When no real payment gateway is available, checkouts are simulated: no card is charged, but orders are marked as paid. For testing only. Turn it off before going live.', 'coalition-google-ucp' ); ?></p>
+			<a href="<?php echo esc_url( self::tab_url( 'setup' ) ); ?>"><?php esc_html_e( 'Setup', 'coalition-google-ucp' ); ?></a></p>
 		</div>
 		<?php
 	}
@@ -835,7 +888,7 @@ class Settings {
 	 * Register submenu under WooCommerce menu.
 	 */
 	public function register_admin_menu(): void {
-		add_submenu_page(
+		$hook = add_submenu_page(
 			'woocommerce',
 			__( 'Google UCP Settings', 'coalition-google-ucp' ),
 			__( 'Google UCP', 'coalition-google-ucp' ),
@@ -843,6 +896,97 @@ class Settings {
 			self::MENU_SLUG,
 			[ $this, 'render_page' ]
 		);
+		if ( is_string( $hook ) && '' !== $hook ) {
+			add_action( 'load-' . $hook, [ $this, 'maybe_redirect_legacy_tab' ] );
+		}
+	}
+
+	/**
+	 * Old tab URLs (?tab=general, ?tab=payments, ...) open the tab that holds those settings now.
+	 */
+	public function maybe_redirect_legacy_tab(): void {
+		$target = self::legacy_redirect_url();
+		if ( null !== $target ) {
+			wp_safe_redirect( $target );
+			exit;
+		}
+	}
+
+	/**
+	 * Where an old tab URL of this request redirects to (null when it is not one). GET only, so a
+	 * form posted to an old URL is still handled; only the log search is carried over.
+	 *
+	 * @return string|null
+	 */
+	public static function legacy_redirect_url(): ?string {
+		$method = isset( $_SERVER['REQUEST_METHOD'] ) ? strtoupper( sanitize_key( wp_unslash( $_SERVER['REQUEST_METHOD'] ) ) ) : 'GET';
+		// phpcs:disable WordPress.Security.NonceVerification.Recommended -- navigation only.
+		$tab = isset( $_GET['tab'] ) ? sanitize_key( wp_unslash( $_GET['tab'] ) ) : '';
+		if ( 'GET' !== $method || ! isset( Layout::LEGACY_TABS[ $tab ] ) ) {
+			return null;
+		}
+		$url = self::tab_url( Layout::LEGACY_TABS[ $tab ] );
+		if ( isset( $_GET['cucp_search'] ) && '' !== $_GET['cucp_search'] ) {
+			$url = add_query_arg( 'cucp_search', rawurlencode( sanitize_text_field( wp_unslash( $_GET['cucp_search'] ) ) ), $url );
+		}
+		// phpcs:enable WordPress.Security.NonceVerification.Recommended
+		return $url;
+	}
+
+	/**
+	 * Save a tab form (admin-post.php): capability, nonce, then save_tab(), then back to the
+	 * tab with the save notices, as options.php does.
+	 */
+	public function handle_save_tab(): void {
+		if ( ! current_user_can( 'manage_woocommerce' ) ) {
+			wp_die( esc_html__( 'Sorry, you are not allowed to manage these settings.', 'coalition-google-ucp' ), 403 );
+		}
+		// phpcs:ignore WordPress.Security.NonceVerification.Missing -- the nonce of this tab is checked below.
+		$tab = isset( $_POST['cucp_tab'] ) ? sanitize_key( wp_unslash( $_POST['cucp_tab'] ) ) : '';
+		if ( ! isset( Layout::TAB_SAVE_GROUPS[ $tab ] ) ) {
+			wp_die( esc_html__( 'Unknown settings tab.', 'coalition-google-ucp' ), 400 );
+		}
+		check_admin_referer( self::SAVE_ACTION . '_' . $tab );
+
+		// Each group's values are sanitized by its Settings API sanitize callback (sanitize()).
+		$this->save_tab( $tab, (array) wp_unslash( $_POST ) ); // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized
+
+		if ( ! count( get_settings_errors() ) ) {
+			add_settings_error( 'general', 'settings_updated', __( 'Settings saved.', 'coalition-google-ucp' ), 'success' );
+		}
+		set_transient( 'settings_errors', get_settings_errors(), 30 );
+		$back = wp_get_referer();
+		wp_safe_redirect( add_query_arg( 'settings-updated', 'true', false !== $back ? $back : self::tab_url( $tab ) ) );
+		exit;
+	}
+
+	/**
+	 * Save the option groups of a tab from posted values: each group separately, in
+	 * Layout::TAB_SAVE_GROUPS order, through update_option() (so its sanitize callback runs:
+	 * only submitted fields change, the present markers apply). Groups not posted are left
+	 * alone.
+	 *
+	 * @param string $tab  Tab slug.
+	 * @param array  $post Posted values (unslashed): group => values.
+	 * @return string[] The groups saved.
+	 */
+	public function save_tab( string $tab, array $post ): array {
+		if ( ! isset( get_registered_settings()['cucp_general'] ) ) {
+			$this->register_settings();
+		}
+		$saved               = [];
+		self::$saving_groups = Layout::TAB_SAVE_GROUPS[ $tab ] ?? [];
+		try {
+			foreach ( self::$saving_groups as $group ) {
+				if ( isset( $post[ $group ] ) && is_array( $post[ $group ] ) ) {
+					update_option( $group, $post[ $group ] );
+					$saved[] = $group;
+				}
+			}
+		} finally {
+			self::$saving_groups = [];
+		}
+		return $saved;
 	}
 
 	/**
@@ -878,7 +1022,7 @@ class Settings {
 			}
 		}
 
-		// OAuth 2.0 client (Security tab): the secret is shown once, then only its hash is kept.
+		// OAuth 2.0 client (Setup tab): the secret is shown once, then only its hash is kept.
 		if ( isset( $_POST['cucp_oauth_action'] ) ) {
 			check_admin_referer( 'cucp_oauth_action', 'cucp_oauth_nonce' );
 			if ( OAuth::client_from_constants() ) {
@@ -892,7 +1036,7 @@ class Settings {
 			}
 		}
 
-		// Google order-webhook API key (Webhooks tab): stored encrypted, never shown again.
+		// Google order-webhook API key (Orders & logs tab): stored encrypted, never shown again.
 		if ( isset( $_POST['cucp_save_webhook_key'] ) ) {
 			check_admin_referer( 'cucp_webhook_key_action', 'cucp_webhook_key_nonce' );
 			$webhook_key = sanitize_text_field( wp_unslash( $_POST['cucp_webhook_api_key'] ?? '' ) );
@@ -932,9 +1076,8 @@ class Settings {
 	 */
 	private static function active_tab(): string {
 		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- navigation only.
-		$tab    = isset( $_GET['tab'] ) ? sanitize_key( wp_unslash( $_GET['tab'] ) ) : 'overview';
-		$legacy = [ 'diagnostics' => 'overview' ];
-		$tab    = $legacy[ $tab ] ?? $tab;
+		$tab = isset( $_GET['tab'] ) ? sanitize_key( wp_unslash( $_GET['tab'] ) ) : 'overview';
+		$tab = Layout::current_tab( $tab );
 		return array_key_exists( $tab, self::tabs() ) ? $tab : 'overview';
 	}
 
@@ -956,6 +1099,16 @@ class Settings {
 
 			<?php settings_errors(); ?>
 
+			<?php
+			/**
+			 * Above the tabs (internal: the staging/ add-on prints its "Preview production view"
+			 * toggle here).
+			 *
+			 * @param string $active_tab Active tab slug.
+			 */
+			do_action( 'cucp_admin_before_tabs', $active_tab );
+			?>
+
 			<nav class="nav-tab-wrapper">
 				<?php foreach ( self::tabs() as $tab => $label ) : ?>
 					<a href="<?php echo esc_url( self::tab_url( $tab ) ); ?>" class="nav-tab <?php echo $tab === $active_tab ? 'nav-tab-active' : ''; ?>"><?php echo esc_html( $label ); ?></a>
@@ -975,20 +1128,208 @@ class Settings {
 	}
 
 	/**
-	 * A settings tab's form (Settings API).
+	 * A tab's settings form: its core sections, then its Advanced sections collapsed (still in
+	 * the form, so saving keeps them). Posts to admin-post.php (handle_save_tab()).
 	 *
 	 * @param string $tab Tab slug.
 	 */
-	private function render_settings_form( string $tab ): void {
+	private function render_tab_form( string $tab ): void {
+		$sections = Layout::sections( $tab );
+		$core     = array_filter( $sections, static fn( $section ) => ! $section['advanced'] );
+		$advanced = array_filter( $sections, static fn( $section ) => $section['advanced'] );
+		$count    = 0;
+		foreach ( $advanced as $section ) {
+			$count += count( $this->visible_fields( $section ) );
+		}
 		?>
-		<form method="post" action="options.php">
+		<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" class="cucp-settings-form">
+			<input type="hidden" name="action" value="<?php echo esc_attr( self::SAVE_ACTION ); ?>" />
+			<input type="hidden" name="cucp_tab" value="<?php echo esc_attr( $tab ); ?>" />
+			<?php wp_nonce_field( self::SAVE_ACTION . '_' . $tab ); ?>
 			<?php
-			settings_fields( self::TAB_GROUPS[ $tab ] );
-			do_settings_sections( self::MENU_SLUG . '-' . $tab );
-			submit_button();
+			foreach ( $core as $section ) {
+				$this->render_section( $section, 'h2' );
+			}
 			?>
+			<?php if ( [] !== $advanced ) : ?>
+				<details class="cucp-advanced" id="<?php echo esc_attr( 'cucp-advanced-' . $tab ); ?>" style="margin: 24px 0 8px; max-width: 1100px; padding: 0 16px; background: #fff; border: 1px solid #c3c4c7;">
+					<summary style="cursor: pointer; padding: 12px 0; font-size: 14px;">
+						<strong><?php esc_html_e( 'Advanced', 'coalition-google-ucp' ); ?></strong>
+						<span class="description">
+							<?php
+							/* translators: %d: number of settings. */
+							echo esc_html( sprintf( _n( '%d setting; the defaults suit most stores.', '%d settings; the defaults suit most stores.', $count, 'coalition-google-ucp' ), $count ) );
+							?>
+						</span>
+					</summary>
+					<?php
+					foreach ( $advanced as $section ) {
+						$this->render_section( $section, 'h3' );
+					}
+					?>
+				</details>
+			<?php endif; ?>
+			<?php submit_button(); ?>
 		</form>
 		<?php
+	}
+
+	/**
+	 * Fields of a section that are shown: staging-only fields only while staging items are shown,
+	 * and never a hidden field (a field that is not shown is not posted, so saving keeps its
+	 * stored value).
+	 *
+	 * @param array $section Section (Layout::sections()).
+	 * @return array<int, array{0: string, 1: string, 2: array}> [group, key, field definition].
+	 */
+	private function visible_fields( array $section ): array {
+		$fields  = self::fields();
+		$visible = [];
+		foreach ( $section['fields'] as [ $group, $key ] ) {
+			$field = $fields[ $group ][ $key ] ?? null;
+			if ( ! is_array( $field ) || ! empty( $field['hidden'] ) || ( ! empty( $field['staging'] ) && ! self::shows_staging_items() ) ) {
+				continue;
+			}
+			$visible[] = [ $group, $key, $field ];
+		}
+		return $visible;
+	}
+
+	/**
+	 * One section of a tab form: heading, its read-only block, its fields.
+	 *
+	 * @param array  $section Section (Layout::sections()).
+	 * @param string $heading h2 or h3.
+	 */
+	private function render_section( array $section, string $heading ): void {
+		$fields = $this->visible_fields( $section );
+		if ( [] === $fields && empty( $section['block'] ) ) {
+			return;
+		}
+		$tag = 'h3' === $heading ? 'h3' : 'h2';
+		echo '<' . esc_attr( $tag ) . ' id="' . esc_attr( 'cucp-section-' . $section['id'] ) . '">' . esc_html( (string) $section['title'] ) . '</' . esc_attr( $tag ) . '>';
+		if ( ! empty( $section['block'] ) ) {
+			$this->render_block( (string) $section['block'] );
+		}
+		if ( [] === $fields ) {
+			return;
+		}
+		echo '<table class="form-table" role="presentation"><tbody>';
+		foreach ( $fields as [ $group, $key, $field ] ) {
+			$label_for = in_array( $field['type'], [ 'checkbox', 'product_types', 'events' ], true ) || ( ! empty( $field['locked'] ) && ! self::shows_staging_items() ) ? '' : $group . '_' . $key;
+			echo '<tr><th scope="row">';
+			if ( '' === $label_for ) {
+				echo esc_html( (string) $field['label'] );
+			} else {
+				echo '<label for="' . esc_attr( $label_for ) . '">' . esc_html( (string) $field['label'] ) . '</label>';
+			}
+			echo '</th><td>';
+			if ( ! empty( $field['locked'] ) && ! self::shows_staging_items() ) {
+				$this->render_locked_field( $group, $key, $field );
+			} else {
+				$this->render_field(
+					[
+						'group' => $group,
+						'key'   => $key,
+						'field' => $field,
+					]
+				);
+			}
+			echo '</td></tr>';
+		}
+		echo '</tbody></table>';
+	}
+
+	/**
+	 * A switch that the production build keeps on (Order webhooks, decision 3): its status only.
+	 * In the production build the form posts "yes", so saving the tab turns it back on if it
+	 * was off. The production preview of the staging build posts nothing (view only).
+	 *
+	 * @param string $group Option group.
+	 * @param string $key   Key.
+	 * @param array  $field Field definition.
+	 */
+	private function render_locked_field( string $group, string $key, array $field ): void {
+		$on = 'yes' === (string) Options::value( $key );
+		if ( 'production' === self::view() ) {
+			echo '<input type="hidden" name="' . esc_attr( $group . '[' . self::PRESENT_KEY . '][]' ) . '" value="' . esc_attr( $key ) . '" />';
+			echo '<input type="hidden" name="' . esc_attr( $group . '[' . $key . ']' ) . '" value="yes" />';
+		}
+		echo '<p><strong>' . ( $on ? esc_html__( 'On', 'coalition-google-ucp' ) : esc_html__( 'Off', 'coalition-google-ucp' ) ) . '</strong> ';
+		if ( $on ) {
+			esc_html_e( 'Always on: Google requires order updates after checkout.', 'coalition-google-ucp' );
+		} elseif ( 'production' === self::view() ) {
+			esc_html_e( 'Google requires order updates after checkout. Save this tab to turn it back on.', 'coalition-google-ucp' );
+		} else {
+			esc_html_e( 'Google requires order updates after checkout. The production build keeps it on.', 'coalition-google-ucp' );
+		}
+		echo '</p>';
+		if ( ! empty( $field['ref'] ) ) {
+			echo '<p class="description"><a href="' . esc_url( (string) $field['ref'] ) . '" target="_blank" rel="noopener noreferrer">' . esc_html__( 'Reference', 'coalition-google-ucp' ) . '</a></p>';
+		}
+	}
+
+	/**
+	 * A read-only block at the top of a form section.
+	 *
+	 * @param string $block Block name (Layout::sections()).
+	 */
+	private function render_block( string $block ): void {
+		switch ( $block ) {
+			case 'payment_status':
+				$this->render_payment_status();
+				break;
+			case 'capabilities_table':
+				$this->render_capabilities_table();
+				break;
+			case 'webhook_endpoint':
+				$this->render_webhook_endpoint();
+				break;
+			case 'google_rules':
+				$this->render_google_rules();
+				break;
+		}
+	}
+
+	/**
+	 * Products & feed: one line listing the stored Google ineligible-category rules (the setting is
+	 * no longer on the form; stored rules still apply). Nothing when none are stored.
+	 */
+	private function render_google_rules(): void {
+		$line = self::google_rules_summary( Eligibility::exclusion_rules() );
+		if ( '' !== $line ) {
+			/* translators: %s: rules, e.g. "Used: Clearance (category), Second-hand (tag)". */
+			echo '<p class="cucp-google-rules">' . esc_html( sprintf( __( 'Google rules active: %s', 'coalition-google-ucp' ), $line ) ) . '</p>';
+		}
+	}
+
+	/**
+	 * Stored Google ineligible-category rules as text: "Reason: Term (category), Term (tag); ...".
+	 * Unknown reasons are skipped (Eligibility ignores them too); a deleted term shows its id.
+	 *
+	 * @param array $rules Rules (Eligibility::exclusion_rules()).
+	 * @return string Empty when no rule applies.
+	 */
+	public static function google_rules_summary( array $rules ): string {
+		$known = Eligibility::exclusion_reasons();
+		$parts = [];
+		foreach ( $rules as $reason => $rule ) {
+			if ( ! isset( $known[ (string) $reason ] ) || ! is_array( $rule ) ) {
+				continue;
+			}
+			$terms = [];
+			foreach ( [ 'categories' => [ 'product_cat', __( 'category', 'coalition-google-ucp' ) ], 'tags' => [ 'product_tag', __( 'tag', 'coalition-google-ucp' ) ] ] as $kind => [ $taxonomy, $label ] ) {
+				foreach ( array_map( 'intval', (array) ( $rule[ $kind ] ?? [] ) ) as $id ) {
+					$term    = get_term( $id, $taxonomy );
+					$name    = $term instanceof \WP_Term ? $term->name : '#' . $id;
+					$terms[] = $name . ' (' . $label . ')';
+				}
+			}
+			if ( $terms ) {
+				$parts[] = $known[ (string) $reason ] . ': ' . implode( ', ', $terms );
+			}
+		}
+		return implode( '; ', $parts );
 	}
 
 	/**
@@ -1024,7 +1365,7 @@ class Settings {
 					/* translators: 1: failed events, 2: days, 3: events being retried. */
 					echo esc_html( sprintf( __( '%1$d event(s) failed in the last %2$d days; %3$d are being retried.', 'coalition-google-ucp' ), $problems['failed'], OrderWebhooks::ALERT_DAYS, $problems['retrying'] ) );
 					?>
-					<a href="<?php echo esc_url( self::tab_url( 'logs' ) ); ?>"><?php esc_html_e( 'View webhook logs', 'coalition-google-ucp' ); ?></a>
+					<a href="<?php echo esc_url( self::tab_url( 'orders' ) ); ?>"><?php esc_html_e( 'View webhook logs', 'coalition-google-ucp' ); ?></a>
 				</p>
 			</div>
 		<?php endif; ?>
@@ -1059,7 +1400,7 @@ class Settings {
 			<div class="notice notice-warning inline">
 				<p>
 					<strong><?php esc_html_e( 'Shipped orders were sent to Google without tracking.', 'coalition-google-ucp' ); ?></strong>
-					<?php esc_html_e( 'Google requires a tracking number and URL on shipped events (it uses them to group items on "My orders"). Add tracking with WooCommerce Shipment Tracking or a carrier URL template (Webhooks tab), then use the order action "Google UCP: send shipped again with tracking". Last 30 days:', 'coalition-google-ucp' ); ?>
+					<?php esc_html_e( 'Google requires a tracking number and URL on shipped events (it uses them to group items on "My orders"). Add tracking with WooCommerce Shipment Tracking or a carrier URL template (Orders & logs tab), then use the order action "Google UCP: send shipped again with tracking". Last 30 days:', 'coalition-google-ucp' ); ?>
 					<?php
 					$links = array_map( [ self::class, 'order_link' ], $untracked );
 					echo wp_kses_post( implode( ', ', $links ) );
@@ -1069,7 +1410,7 @@ class Settings {
 		<?php endif; ?>
 		<h2><?php esc_html_e( 'Production pre-flight', 'coalition-google-ucp' ); ?></h2>
 		<p class="description" style="max-width: 900px;">
-			<?php esc_html_e( 'The setup to finish before you choose Production on the General tab. In Production, Fail means Google checkout does not work and Notice means it works less reliably or less safely. In Sandbox every open item is a Notice. Step by step: docs/production-checklist.md in the plugin repository.', 'coalition-google-ucp' ); ?>
+			<?php esc_html_e( 'The setup to finish before you choose Production on the Setup tab. In Production, Fail means Google checkout does not work and Notice means it works less reliably or less safely. In Sandbox every open item is a Notice. Step by step: docs/production-checklist.md in the plugin repository.', 'coalition-google-ucp' ); ?>
 		</p>
 		<?php Diagnostics::render_checks_table( Preflight::checks() ); ?>
 		<h2><?php esc_html_e( 'Health checks', 'coalition-google-ucp' ); ?></h2>
@@ -1094,18 +1435,30 @@ class Settings {
 	}
 
 	/**
-	 * General settings.
+	 * Setup: environment, account, payments, checkout (Advanced: protocol, capabilities, sessions,
+	 * security settings), then Google's credentials (API key, OAuth, webhook API key).
 	 */
-	private function render_general_tab(): void {
-		$this->render_settings_form( 'general' );
+	private function render_setup_tab(): void {
+		$this->render_tab_form( 'setup' );
+		?>
+		<hr style="margin: 30px 0;" />
+		<?php
+		$this->render_api_key_section();
+		?>
+		<hr style="margin: 30px 0;" />
+		<?php
+		$this->render_oauth_section();
+		?>
+		<hr style="margin: 30px 0;" />
+		<?php
+		$this->render_webhook_key_section();
 	}
 
 	/**
-	 * Capabilities advertised in the profile: switches, then what is advertised now.
+	 * Capabilities advertised in the profile (Setup tab, Advanced).
 	 */
-	private function render_capabilities_tab(): void {
-		$this->render_settings_form( 'capabilities' );
-		$on = [
+	private function render_capabilities_table(): void {
+		$on   = [
 			'dev.ucp.shopping.checkout'    => true,
 			'dev.ucp.shopping.fulfillment' => Options::enabled( 'cap_fulfillment' ),
 			'dev.ucp.shopping.discount'    => Options::enabled( 'cap_discount' ),
@@ -1141,28 +1494,22 @@ class Settings {
 	}
 
 	/**
-	 * Products & eligibility: item ids and exclusions, with a preview.
+	 * Products & feed: item ids and eligibility, the feed (Advanced: id source, exclusions, feed
+	 * contents), the id preview, then the feed URL and its actions.
 	 */
 	private function render_products_tab(): void {
-		$this->render_settings_form( 'products' );
+		$this->render_tab_form( 'products' );
 		$this->render_id_preview();
+		$this->render_feed_status();
 	}
 
 	/**
-	 * Checkout settings.
+	 * Payment gateway status (Setup tab, read-only).
 	 */
-	private function render_checkout_tab(): void {
-		$this->render_settings_form( 'checkout' );
-	}
-
-	/**
-	 * Payments: Stripe status (read-only) and Google Pay settings.
-	 */
-	private function render_payments_tab(): void {
+	private function render_payment_status(): void {
 		$stripe = ( new StripePaymentAdapter() )->is_available();
 		$pk     = StripePaymentAdapter::publishable_key();
 		?>
-		<h2><?php esc_html_e( 'Payment gateway', 'coalition-google-ucp' ); ?></h2>
 		<p class="description"><?php esc_html_e( 'Google Pay tokens are charged through the WooCommerce Stripe Gateway plugin (its keys and test/live mode are set in WooCommerce > Settings > Payments > Stripe).', 'coalition-google-ucp' ); ?></p>
 		<table class="form-table" role="presentation">
 			<tr>
@@ -1183,21 +1530,22 @@ class Settings {
 				<th scope="row"><?php esc_html_e( 'Publishable key', 'coalition-google-ucp' ); ?></th>
 				<td><?php echo '' !== $pk ? '<code>' . esc_html( substr( $pk, 0, 8 ) . '…' . substr( $pk, -4 ) ) . '</code>' : esc_html__( 'None', 'coalition-google-ucp' ); ?></td>
 			</tr>
-			<tr>
-				<th scope="row"><?php esc_html_e( 'Simulated payments', 'coalition-google-ucp' ); ?></th>
-				<td><?php echo PaymentHandler::is_sandbox_mode_active() ? esc_html__( 'Active', 'coalition-google-ucp' ) : esc_html__( 'Not active', 'coalition-google-ucp' ); ?></td>
-			</tr>
+			<?php
+			/**
+			 * Extra rows in the gateway status table (internal: the staging/ add-on adds its
+			 * simulated payments row here).
+			 */
+			do_action( 'cucp_payments_status_rows' );
+			?>
 		</table>
-		<h2><?php esc_html_e( 'Google Pay', 'coalition-google-ucp' ); ?></h2>
 		<?php
-		$this->render_settings_form( 'payments' );
 	}
 
 	/**
-	 * Security: inbound API key and signing key. Secrets are never printed, except a new API key
-	 * once, right after it is generated.
+	 * Inbound API key (Setup tab). Secrets are never printed, except a new API key once, right
+	 * after it is generated.
 	 */
-	private function render_security_tab(): void {
+	private function render_api_key_section(): void {
 		$from_constant = Secrets::api_key_from_constant();
 		$has_key       = Secrets::has_api_key();
 		$last4         = (string) Secrets::get( 'api_key_last4', '' );
@@ -1209,7 +1557,7 @@ class Settings {
 			</p></div>
 		<?php endif; ?>
 
-		<h2><?php esc_html_e( 'API key (X-API-Key)', 'coalition-google-ucp' ); ?></h2>
+		<h2 id="cucp-section-api-key"><?php esc_html_e( 'API key (X-API-Key)', 'coalition-google-ucp' ); ?></h2>
 		<p class="description">
 			<?php esc_html_e( 'Google sends this shared secret in the X-API-Key header of every UCP request. Give it to Google in Merchant Center. Only a hash is stored, so the key cannot be shown again after it is generated.', 'coalition-google-ucp' ); ?>
 			<a href="<?php echo esc_url( self::GOOGLE_DOCS . 'guides/overview/authentication' ); ?>" target="_blank" rel="noopener noreferrer"><?php esc_html_e( 'Google: authentication', 'coalition-google-ucp' ); ?></a>
@@ -1262,7 +1610,7 @@ class Settings {
 		</table>
 
 		<?php if ( ! $from_constant ) : ?>
-			<form method="post" action="<?php echo esc_url( self::tab_url( 'security' ) ); ?>">
+			<form method="post" action="<?php echo esc_url( self::tab_url( 'setup' ) ); ?>">
 				<?php wp_nonce_field( 'cucp_security_action', 'cucp_security_nonce' ); ?>
 				<?php
 				submit_button(
@@ -1275,14 +1623,15 @@ class Settings {
 				?>
 			</form>
 		<?php endif; ?>
+		<?php
+	}
 
-		<hr style="margin: 30px 0;" />
-
-		<?php $this->render_oauth_section(); ?>
-
-		<hr style="margin: 30px 0;" />
-
-		<h2><?php esc_html_e( 'Signing key (ES256)', 'coalition-google-ucp' ); ?></h2>
+	/**
+	 * Signing key (Tools tab): active key and rotation, with a confirm dialog.
+	 */
+	private function render_signing_key_section(): void {
+		?>
+		<h2 id="cucp-section-signing-key"><?php esc_html_e( 'Signing key (ES256)', 'coalition-google-ucp' ); ?></h2>
 		<?php
 		Auth::ensure_keys();
 		$key_info = Auth::get_active_key_info();
@@ -1305,7 +1654,7 @@ class Settings {
 				</span>
 			<?php endif; ?>
 		</p>
-		<form method="post" action="<?php echo esc_url( self::tab_url( 'security' ) ); ?>">
+		<form method="post" action="<?php echo esc_url( self::tab_url( 'tools' ) ); ?>">
 			<?php wp_nonce_field( 'cucp_rotate_keys_action', 'cucp_rotate_keys_nonce' ); ?>
 			<?php submit_button( __( 'Rotate signing key', 'coalition-google-ucp' ), 'secondary', 'cucp_rotate_keys', false, [ 'onclick' => "return confirm('" . esc_js( __( 'Create a new signing key? The current key stays published for 7 days.', 'coalition-google-ucp' ) ) . "');" ] ); ?>
 		</form>
@@ -1313,7 +1662,7 @@ class Settings {
 	}
 
 	/**
-	 * Security tab: OAuth 2.0 client credentials for Google (token endpoint, client id, secret).
+	 * Setup tab: OAuth 2.0 client credentials for Google (token endpoint, client id, secret).
 	 */
 	private function render_oauth_section(): void {
 		$from_constants = OAuth::client_from_constants();
@@ -1321,7 +1670,7 @@ class Settings {
 		$last4          = (string) Secrets::get( 'oauth_client_last4', '' );
 		$created        = (string) Secrets::get( 'oauth_client_created', '' );
 		?>
-		<h2><?php esc_html_e( 'OAuth 2.0 (Authorization: Bearer)', 'coalition-google-ucp' ); ?></h2>
+		<h2 id="cucp-section-oauth"><?php esc_html_e( 'OAuth 2.0 (Authorization: Bearer)', 'coalition-google-ucp' ); ?></h2>
 		<p class="description">
 			<?php esc_html_e( 'Google recommends OAuth 2.0: it gets an access token from the token endpoint below with the client id and secret (client credentials grant), then sends "Authorization: Bearer <token>" on every UCP request. Give Google the token endpoint, client id and client secret in Merchant Center. The API key above keeps working; either credential is accepted. Only a hash of the secret and of each token is stored.', 'coalition-google-ucp' ); ?>
 			<a href="<?php echo esc_url( self::GOOGLE_DOCS . 'guides/overview/authentication' ); ?>" target="_blank" rel="noopener noreferrer"><?php esc_html_e( 'Google: authentication', 'coalition-google-ucp' ); ?></a>
@@ -1374,50 +1723,50 @@ class Settings {
 		</table>
 
 		<?php if ( ! $from_constants ) : ?>
-			<form method="post" action="<?php echo esc_url( self::tab_url( 'security' ) ); ?>" style="display: inline-block;">
+			<form method="post" action="<?php echo esc_url( self::tab_url( 'setup' ) ); ?>" style="display: inline-block;">
 				<?php wp_nonce_field( 'cucp_oauth_action', 'cucp_oauth_nonce' ); ?>
 				<input type="hidden" name="cucp_oauth_action" value="rotate" />
 				<?php submit_button( '' !== $client_id ? __( 'Rotate client secret', 'coalition-google-ucp' ) : __( 'Create OAuth client', 'coalition-google-ucp' ), 'secondary', 'cucp_oauth_submit', false, [ 'onclick' => "return confirm('" . esc_js( __( 'Create a new client secret? The current secret and all access tokens stop working immediately; update the secret in Google Merchant Center.', 'coalition-google-ucp' ) ) . "');" ] ); ?>
 			</form>
 			<?php if ( '' !== $client_id ) : ?>
-				<form method="post" action="<?php echo esc_url( self::tab_url( 'security' ) ); ?>" style="display: inline-block; margin-left: 8px;">
+				<form method="post" action="<?php echo esc_url( self::tab_url( 'setup' ) ); ?>" style="display: inline-block; margin-left: 8px;">
 					<?php wp_nonce_field( 'cucp_oauth_action', 'cucp_oauth_nonce' ); ?>
 					<input type="hidden" name="cucp_oauth_action" value="remove" />
 					<?php submit_button( __( 'Remove OAuth client', 'coalition-google-ucp' ), 'delete', 'cucp_oauth_remove', false, [ 'onclick' => "return confirm('" . esc_js( __( 'Remove the OAuth client? Google requests with access tokens stop working.', 'coalition-google-ucp' ) ) . "');" ] ); ?>
 				</form>
 			<?php endif; ?>
 		<?php endif; ?>
-
-		<?php $this->render_settings_form( 'security' ); ?>
 		<?php
 	}
 
 	/**
-	 * Webhooks: endpoint settings and the Google API key used to post them.
+	 * Order webhook endpoint (Orders & logs tab, read-only).
 	 */
-	private function render_webhooks_tab(): void {
+	private function render_webhook_endpoint(): void {
 		$endpoint = OrderWebhooks::endpoint();
 		?>
 		<p class="description">
-			<?php esc_html_e( 'Order events (created, shipped, delivered, canceled, refunds) are sent to Google with the full order, signed with the ES256 key (Security tab), through Action Scheduler. Delivery logs are on the Logs & debugging tab.', 'coalition-google-ucp' ); ?>
+			<?php esc_html_e( 'Order events (created, shipped, delivered, canceled, refunds) are sent to Google with the full order, signed with the ES256 key (Tools tab), through Action Scheduler. Delivery logs are below.', 'coalition-google-ucp' ); ?>
 		</p>
 		<p><strong><?php esc_html_e( 'Endpoint:', 'coalition-google-ucp' ); ?></strong>
-			<?php echo '' !== $endpoint ? '<code>' . esc_html( $endpoint ) . '</code>' : esc_html__( 'Not configured: set the Merchant Center account ID on the General tab.', 'coalition-google-ucp' ); ?>
+			<?php echo '' !== $endpoint ? '<code>' . esc_html( $endpoint ) . '</code>' : esc_html__( 'Not configured: set the Merchant Center account ID on the Setup tab.', 'coalition-google-ucp' ); ?>
 		</p>
-		<?php $this->render_settings_form( 'webhooks' ); ?>
-
-		<hr style="margin: 30px 0;" />
-
-		<h2><?php esc_html_e( 'Google webhook API key', 'coalition-google-ucp' ); ?></h2>
 		<?php
+	}
+
+	/**
+	 * Google webhook API key (Setup tab): its own form; stored encrypted, never shown again.
+	 */
+	private function render_webhook_key_section(): void {
 		$webhook_last4    = (string) Secrets::get( 'webhook_api_key_last4', '' );
 		$webhook_constant = defined( 'CUCP_WEBHOOK_API_KEY' ) && '' !== (string) constant( 'CUCP_WEBHOOK_API_KEY' );
 		?>
+		<h2 id="cucp-section-webhook-key"><?php esc_html_e( 'Google webhook API key', 'coalition-google-ucp' ); ?></h2>
 		<p class="description"><?php esc_html_e( 'The API key Google gives you at onboarding for posting order webhooks. Sent in the X-Goog-Api-Key header. Stored encrypted; it can be replaced but not shown.', 'coalition-google-ucp' ); ?></p>
 		<?php if ( $webhook_constant ) : ?>
 			<p><?php esc_html_e( 'Defined in wp-config.php (CUCP_WEBHOOK_API_KEY).', 'coalition-google-ucp' ); ?></p>
 		<?php else : ?>
-			<form method="post" action="<?php echo esc_url( self::tab_url( 'webhooks' ) ); ?>">
+			<form method="post" action="<?php echo esc_url( self::tab_url( 'setup' ) ); ?>">
 				<?php wp_nonce_field( 'cucp_webhook_key_action', 'cucp_webhook_key_nonce' ); ?>
 				<p>
 					<?php
@@ -1437,70 +1786,84 @@ class Settings {
 	}
 
 	/**
-	 * Merchant Center supplementary feed: settings, URL, status and actions.
+	 * Merchant Center feed (Products & feed tab): how to add it, the fetch URL, last build,
+	 * Generate feed now; New feed URL under Advanced (decision 7).
 	 */
-	private function render_feed_tab(): void {
+	private function render_feed_status(): void {
 		$feed  = SupplementaryFeed::settings();
 		$state = SupplementaryFeed::state();
 		?>
+		<hr style="margin: 30px 0;" />
+		<h2 id="cucp-section-feed-url"><?php esc_html_e( 'Merchant Center supplementary feed', 'coalition-google-ucp' ); ?></h2>
 		<p class="description">
 			<?php esc_html_e( 'In Merchant Center: turn on the "Advanced data source management" add-on, add a supplemental data source, choose scheduled fetch with the URL below, and link it to your main product data source (same feed label and language).', 'coalition-google-ucp' ); ?>
 			<a href="<?php echo esc_url( self::GOOGLE_DOCS . 'guides/overview/merchant-center' ); ?>" target="_blank" rel="noopener noreferrer"><?php esc_html_e( 'Google: Merchant Center setup', 'coalition-google-ucp' ); ?></a>
 		</p>
-		<?php $this->render_settings_form( 'feed' ); ?>
-
-		<?php if ( $feed['enabled'] ) : ?>
-			<h2><?php esc_html_e( 'Fetch URL (secret)', 'coalition-google-ucp' ); ?></h2>
-			<input type="text" readonly class="large-text code" value="<?php echo esc_attr( SupplementaryFeed::url() ); ?>" onclick="this.select();" />
-			<p class="description">
-				<?php
-				if ( ! empty( $state['built_at'] ) ) {
-					/* translators: 1: date, 2: rows, 3: eligible rows. */
-					echo esc_html( sprintf( __( 'Last built %1$s: %2$d items, %3$d eligible.', 'coalition-google-ucp' ), wp_date( 'Y-m-d H:i', (int) $state['built_at'] ), (int) ( $state['rows'] ?? 0 ), (int) ( $state['eligible'] ?? 0 ) ) );
-				} else {
-					esc_html_e( 'Not built yet.', 'coalition-google-ucp' );
-				}
-				?>
-			</p>
-			<form method="post" action="<?php echo esc_url( self::tab_url( 'feed' ) ); ?>" style="display: inline-block; margin-right: 8px;">
-				<?php wp_nonce_field( 'cucp_feed_action', 'cucp_feed_nonce' ); ?>
-				<button type="submit" class="button" name="cucp_feed_action" value="build"><?php esc_html_e( 'Generate feed now', 'coalition-google-ucp' ); ?></button>
-			</form>
-			<form method="post" action="<?php echo esc_url( self::tab_url( 'feed' ) ); ?>" style="display: inline-block;">
+		<?php if ( ! $feed['enabled'] ) : ?>
+			<p><?php esc_html_e( 'The feed is off. Turn it on above and save to get its fetch URL.', 'coalition-google-ucp' ); ?></p>
+			<?php
+			return;
+		endif;
+		?>
+		<h3><?php esc_html_e( 'Fetch URL (secret)', 'coalition-google-ucp' ); ?></h3>
+		<input type="text" readonly class="large-text code" value="<?php echo esc_attr( SupplementaryFeed::url() ); ?>" onclick="this.select();" />
+		<p class="description">
+			<?php
+			if ( ! empty( $state['built_at'] ) ) {
+				/* translators: 1: date, 2: rows, 3: eligible rows. */
+				echo esc_html( sprintf( __( 'Last built %1$s: %2$d items, %3$d eligible.', 'coalition-google-ucp' ), wp_date( 'Y-m-d H:i', (int) $state['built_at'] ), (int) ( $state['rows'] ?? 0 ), (int) ( $state['eligible'] ?? 0 ) ) );
+			} else {
+				esc_html_e( 'Not built yet.', 'coalition-google-ucp' );
+			}
+			?>
+		</p>
+		<form method="post" action="<?php echo esc_url( self::tab_url( 'products' ) ); ?>" style="display: inline-block; margin-right: 8px;">
+			<?php wp_nonce_field( 'cucp_feed_action', 'cucp_feed_nonce' ); ?>
+			<button type="submit" class="button" name="cucp_feed_action" value="build"><?php esc_html_e( 'Generate feed now', 'coalition-google-ucp' ); ?></button>
+		</form>
+		<details class="cucp-advanced" id="cucp-advanced-feed-url" style="margin: 16px 0; max-width: 1100px; padding: 0 16px; background: #fff; border: 1px solid #c3c4c7;">
+			<summary style="cursor: pointer; padding: 12px 0; font-size: 14px;"><strong><?php esc_html_e( 'Advanced', 'coalition-google-ucp' ); ?></strong> <span class="description"><?php esc_html_e( 'New feed URL', 'coalition-google-ucp' ); ?></span></summary>
+			<p class="description"><?php esc_html_e( 'Only if the fetch URL leaked: a new URL is created and the current one stops working, so Merchant Center must be updated.', 'coalition-google-ucp' ); ?></p>
+			<form method="post" action="<?php echo esc_url( self::tab_url( 'products' ) ); ?>" style="margin-bottom: 12px;">
 				<?php wp_nonce_field( 'cucp_feed_action', 'cucp_feed_nonce' ); ?>
 				<button type="submit" class="button" name="cucp_feed_action" value="rotate" onclick="return confirm('<?php echo esc_js( __( 'Create a new secret feed URL? The current URL stops working.', 'coalition-google-ucp' ) ); ?>');"><?php esc_html_e( 'New feed URL', 'coalition-google-ucp' ); ?></button>
 			</form>
-		<?php endif; ?>
+		</details>
 		<?php
 	}
 
 	/**
-	 * Logs & debugging: log settings, webhook delivery log, recent sessions.
+	 * Orders & logs: tracking URLs and webhook endpoint (Advanced: webhook URL, retries, events,
+	 * debug logging, retention), then the webhook delivery log and recent checkout sessions.
 	 */
-	private function render_logs_tab(): void {
-		$this->render_settings_form( 'logs' );
+	private function render_orders_tab(): void {
+		$this->render_tab_form( 'orders' );
 		$diagnostics = $this->diagnostics();
 		if ( ! $diagnostics ) {
 			return;
 		}
 		?>
 		<hr style="margin: 30px 0;" />
-		<h2><?php esc_html_e( 'Order webhook deliveries', 'coalition-google-ucp' ); ?></h2>
+		<h2 id="cucp-section-webhook-log"><?php esc_html_e( 'Order webhook deliveries', 'coalition-google-ucp' ); ?></h2>
 		<?php $diagnostics->render_webhook_logs(); ?>
 		<hr style="margin: 30px 0;" />
-		<h2><?php esc_html_e( 'Recent checkout sessions', 'coalition-google-ucp' ); ?></h2>
+		<h2 id="cucp-section-recent-sessions"><?php esc_html_e( 'Recent checkout sessions', 'coalition-google-ucp' ); ?></h2>
 		<?php
 		$diagnostics->render_recent_sessions();
 	}
 
 	/**
-	 * Tools: stuck sessions, maintenance actions, live profile.
+	 * Tools: stuck sessions, maintenance actions, live profile, signing key rotation.
 	 */
 	private function render_tools_tab(): void {
 		$diagnostics = $this->diagnostics();
 		if ( $diagnostics ) {
 			$diagnostics->render_tools();
 		}
+		?>
+		<hr style="margin: 30px 0;" />
+		<?php
+		$this->render_signing_key_section();
 	}
 
 	/**
@@ -1549,48 +1912,6 @@ class Settings {
 			}
 		}
 		return $clean;
-	}
-
-	/**
-	 * Exclusion rules table: one row per Google reason, one multi-select of categories and tags.
-	 *
-	 * @param string $name  Field name.
-	 * @param array  $rules Saved rules.
-	 */
-	private function render_exclusion_rules( string $name, array $rules ): void {
-		$taxonomies = [
-			'cat' => [ 'product_cat', __( 'Categories', 'coalition-google-ucp' ), 'categories' ],
-			'tag' => [ 'product_tag', __( 'Tags', 'coalition-google-ucp' ), 'tags' ],
-		];
-		$terms      = [];
-		foreach ( $taxonomies as $prefix => $taxonomy ) {
-			$found            = get_terms(
-				[
-					'taxonomy'   => $taxonomy[0],
-					'hide_empty' => false,
-				]
-			);
-			$terms[ $prefix ] = is_array( $found ) ? $found : [];
-		}
-		echo '<table class="widefat striped" style="max-width: 760px;"><tbody>';
-		foreach ( Eligibility::exclusion_reasons() as $reason => $label ) {
-			$rule = isset( $rules[ $reason ] ) && is_array( $rules[ $reason ] ) ? $rules[ $reason ] : [];
-			echo '<tr><td style="width: 45%;"><label for="' . esc_attr( 'cucp_rule_' . $reason ) . '">' . esc_html( $label ) . '</label></td><td>';
-			echo '<select id="' . esc_attr( 'cucp_rule_' . $reason ) . '" name="' . esc_attr( $name . '[' . $reason . '][]' ) . '" multiple size="3" style="min-width: 300px;">';
-			foreach ( $taxonomies as $prefix => $taxonomy ) {
-				if ( ! $terms[ $prefix ] ) {
-					continue;
-				}
-				$selected = array_map( 'intval', (array) ( $rule[ $taxonomy[2] ] ?? [] ) );
-				echo '<optgroup label="' . esc_attr( $taxonomy[1] ) . '">';
-				foreach ( $terms[ $prefix ] as $term ) {
-					echo '<option value="' . esc_attr( $prefix . ':' . $term->term_id ) . '"' . selected( in_array( (int) $term->term_id, $selected, true ), true, false ) . '>' . esc_html( $term->name ) . '</option>';
-				}
-				echo '</optgroup>';
-			}
-			echo '</select></td></tr>';
-		}
-		echo '</tbody></table>';
 	}
 
 	/**

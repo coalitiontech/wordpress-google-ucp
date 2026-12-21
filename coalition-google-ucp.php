@@ -3,7 +3,7 @@
  * Plugin Name: Coalition Google UCP
  * Plugin URI: https://coalitiontechnologies.com
  * Description: Production-ready implementation of the Google Universal Commerce Protocol (UCP) for WooCommerce.
- * Version: 1.1.8
+ * Version: 1.2.1
  * Author: Coalition
  * Author URI: https://coalitiontechnologies.com
  * Text Domain: coalition-google-ucp
@@ -22,7 +22,7 @@ namespace Coalition\GoogleUCP;
 defined( 'ABSPATH' ) || exit;
 
 // Plugin constants.
-define( 'CUCP_VERSION', '1.1.8' );
+define( 'CUCP_VERSION', '1.2.1' );
 define( 'CUCP_PLUGIN_FILE', __FILE__ );
 define( 'CUCP_PLUGIN_DIR', plugin_dir_path( __FILE__ ) );
 define( 'CUCP_PLUGIN_URL', plugin_dir_url( __FILE__ ) );
@@ -58,7 +58,7 @@ spl_autoload_register( function( $class ) {
 	$file_name = 'class-' . $kebab . '.php';
 
 	// Co-located interface and adapter classes within class-payment-handler.php.
-	if ( in_array( $raw_class, [ 'PaymentAdapterInterface', 'StripePaymentAdapter', 'SimulatedPaymentAdapter' ], true ) ) {
+	if ( in_array( $raw_class, [ 'PaymentAdapterInterface', 'StripePaymentAdapter' ], true ) ) {
 		$file_name = 'class-payment-handler.php';
 	}
 
@@ -76,6 +76,15 @@ spl_autoload_register( function( $class ) {
 		require_once $path;
 	}
 } );
+
+/*
+ * Staging build only: simulated payments and pre-switch wording (staging/), plugged in through
+ * hooks that core fires. The production ZIP has no staging/ folder; core works the same without
+ * it. CUCP_DISABLE_STAGING (wp-config.php or the test bootstrap) skips it on purpose.
+ */
+if ( ! ( defined( 'CUCP_DISABLE_STAGING' ) && constant( 'CUCP_DISABLE_STAGING' ) ) && is_readable( CUCP_PLUGIN_DIR . 'staging/bootstrap.php' ) ) {
+	require_once CUCP_PLUGIN_DIR . 'staging/bootstrap.php';
+}
 
 /**
  * Main Plugin Coordinator.

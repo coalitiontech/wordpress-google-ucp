@@ -51,7 +51,7 @@ class OrderWebhooks {
 	public const MANDATORY_EVENTS = [ 'order_created', 'shipped', 'delivered' ];
 
 	/**
-	 * Recommended or optional events, each with its own switch (Webhooks tab).
+	 * Recommended or optional events, each with its own switch (Orders & logs tab).
 	 */
 	public const OPTIONAL_EVENTS = [ 'cancellation', 'refund', 'return', 'dispute' ];
 
@@ -336,7 +336,7 @@ class OrderWebhooks {
 	public function order_action_send_tracking( \WC_Order $order ): void {
 		$tracking = self::tracking_for( $order );
 		if ( empty( $tracking['tracking_number'] ) || empty( $tracking['tracking_url'] ) ) {
-			$order->add_order_note( __( 'Google UCP: no tracking number and URL found yet. Add tracking (WooCommerce Shipment Tracking), or a tracking URL template for the carrier on the Webhooks tab, then try again.', 'coalition-google-ucp' ) );
+			$order->add_order_note( __( 'Google UCP: no tracking number and URL found yet. Add tracking (WooCommerce Shipment Tracking), or a tracking URL template for the carrier on the Orders & logs tab, then try again.', 'coalition-google-ucp' ) );
 			return;
 		}
 		$this->record_fulfillment( $order, 'shipped', $tracking );
@@ -388,7 +388,7 @@ class OrderWebhooks {
 	 * Tracking for a shipped event. From WooCommerce Shipment Tracking (first item): its custom
 	 * link, else the provider link it builds for its built-in carriers (formatted_tracking_link;
 	 * it stores none for UPS, USPS and so on). Without a link, the carrier's URL template from the
-	 * Webhooks tab is filled in with the tracking number.
+	 * Orders & logs tab is filled in with the tracking number.
 	 *
 	 * @param \WC_Order $order Order.
 	 * @return array

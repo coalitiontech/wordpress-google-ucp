@@ -94,8 +94,13 @@ class Test_Preflight extends Cucp_Test_Case {
 
 		$this->set_settings( [ 'environment' => 'sandbox' ] );
 		$check = Preflight::encryption_key_check();
-		$this->assertSame( 'warning', $check['status'] );
-		$this->assertStringContainsString( 'Fix before switching to Production', $check['message'] );
+		$this->assertSame( 'warning', $check['status'], 'Before Production every open item is a Notice.' );
+		$this->assertStringContainsString( 'How to fix', $check['message'] );
+		if ( defined( 'CUCP_STAGING_LOADED' ) ) {
+			$this->assertStringContainsString( 'Fix before switching to Production', $check['message'] );
+		} else {
+			$this->assertStringNotContainsString( 'Fix before switching', $check['message'], 'The wording is in staging/.' );
+		}
 	}
 
 	public function test_wp_rocket_not_active_passes(): void {

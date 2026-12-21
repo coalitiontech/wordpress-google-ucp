@@ -12,7 +12,7 @@
  *  - Unfetchable profile: 424 `profile_unreachable`; bad URL: 400 `invalid_profile_url`;
  *    malformed profile: 422 `profile_malformed`.
  * Google's docs do not say which UCP-Agent value Google sends, so a request without the header is
- * accepted unless "Require the UCP-Agent header" is chosen (General tab). Profile URLs must be
+ * accepted unless "Require the UCP-Agent header" is chosen (Setup tab). Profile URLs must be
  * HTTPS on a trusted host in every environment.
  *
  * The same cached fetch supplies the platform's signing keys (`signing_keys[]`) to

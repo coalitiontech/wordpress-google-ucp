@@ -191,7 +191,7 @@ class Diagnostics {
 			<?php wp_nonce_field( 'cucp_run_retention_action', 'cucp_run_retention_nonce' ); ?>
 			<?php submit_button( __( 'Run data retention cleanup now', 'coalition-google-ucp' ), 'secondary', 'cucp_run_retention', false ); ?>
 		</form>
-		<p class="description"><?php esc_html_e( 'Flush rewrite rules if /.well-known/ucp returns 404. The retention cleanup also runs daily (Logs & debugging tab).', 'coalition-google-ucp' ); ?></p>
+		<p class="description"><?php esc_html_e( 'Flush rewrite rules if /.well-known/ucp returns 404. The retention cleanup also runs daily (its period is on the Orders & logs tab, Advanced).', 'coalition-google-ucp' ); ?></p>
 
 		<hr style="margin: 30px 0;" />
 
@@ -306,20 +306,20 @@ class Diagnostics {
 			return [
 				'label'   => $label,
 				'status'  => 'ok',
-				'message' => __( 'Set (Payments tab); published in the Google Pay handler.', 'coalition-google-ucp' ),
+				'message' => __( 'Set (Setup tab); published in the Google Pay handler.', 'coalition-google-ucp' ),
 			];
 		}
 		if ( \Coalition\GoogleUCP\Environment::is_production() ) {
 			return [
 				'label'   => $label,
 				'status'  => 'fail',
-				'message' => __( 'Missing. Google Pay requires a merchant ID with production access (Google Pay & Wallet Console) in the PRODUCTION environment: set it on the Payments tab.', 'coalition-google-ucp' ),
+				'message' => __( 'Missing. Google Pay requires a merchant ID with production access (Google Pay & Wallet Console) in the PRODUCTION environment: set it on the Setup tab.', 'coalition-google-ucp' ),
 			];
 		}
 		return [
 			'label'   => $label,
 			'status'  => 'warning',
-			'message' => __( 'Not set. Optional in TEST; required before switching to Production (Payments tab).', 'coalition-google-ucp' ),
+			'message' => __( 'Not set. Optional in TEST; required before switching to Production (Setup tab).', 'coalition-google-ucp' ),
 		];
 	}
 
@@ -330,7 +330,6 @@ class Diagnostics {
 	 */
 	private function run_health_checks(): array {
 		$checks = [];
-		$settings = \Coalition\GoogleUCP\Options::all();
 
 		// 0. Environment: chosen, and matching the Stripe mode.
 		$is_production = \Coalition\GoogleUCP\Environment::is_production();
@@ -339,7 +338,7 @@ class Diagnostics {
 			'label'   => __( 'Environment', 'coalition-google-ucp' ),
 			'status'  => '' !== $environment && ! \Coalition\GoogleUCP\Environment::mismatch() ? 'ok' : 'fail',
 			'message' => '' === $environment
-				? __( 'Not chosen: the UCP endpoints answer 503 until you choose Sandbox or Production (General tab).', 'coalition-google-ucp' )
+				? __( 'Not chosen: the UCP endpoints answer 503 until you choose Sandbox or Production (Setup tab).', 'coalition-google-ucp' )
 				: ( \Coalition\GoogleUCP\Environment::mismatch()
 					? \Coalition\GoogleUCP\Environment::mismatch_message( $environment ) . ' ' . __( 'The UCP endpoints answer 503.', 'coalition-google-ucp' )
 					/* translators: 1: environment, 2: Stripe mode. */
@@ -381,12 +380,12 @@ class Diagnostics {
 			'label'   => __( 'Signing key (ES256)', 'coalition-google-ucp' ),
 			'status'  => null !== $key_info ? 'ok' : 'fail',
 			/* translators: %s: key ID. */
-			'message' => null !== $key_info ? sprintf( __( 'Key ready. Active Key ID: <code>%s</code>', 'coalition-google-ucp' ), esc_html( $key_info['kid'] ) ) : __( 'No usable signing key. Open the Security tab to create one.', 'coalition-google-ucp' ),
+			'message' => null !== $key_info ? sprintf( __( 'Key ready. Active Key ID: <code>%s</code>', 'coalition-google-ucp' ), esc_html( $key_info['kid'] ) ) : __( 'No usable signing key. Open the Tools tab to create one.', 'coalition-google-ucp' ),
 		];
 		$checks[] = [
 			'label'   => __( 'Secrets encryption key', 'coalition-google-ucp' ),
 			'status'  => \Coalition\GoogleUCP\Secrets::key_changed() ? 'fail' : 'ok',
-			'message' => \Coalition\GoogleUCP\Secrets::key_changed() ? __( 'The encryption key or WordPress salts changed: generate a new API key on the Security tab.', 'coalition-google-ucp' ) : __( 'Stored secrets can be read.', 'coalition-google-ucp' ),
+			'message' => \Coalition\GoogleUCP\Secrets::key_changed() ? __( 'The encryption key or WordPress salts changed: generate a new API key on the Setup tab.', 'coalition-google-ucp' ) : __( 'Stored secrets can be read.', 'coalition-google-ucp' ),
 		];
 
 		if ( \Coalition\GoogleUCP\Secrets::api_key_constant_too_short() ) {
@@ -426,7 +425,7 @@ class Diagnostics {
 		$checks[]      = [
 			'label'   => __( 'Order webhooks', 'coalition-google-ucp' ),
 			'status'  => $webhook_ready ? 'ok' : ( $is_production ? 'fail' : 'warning' ),
-			'message' => $webhook_ready ? __( 'Endpoint and Google API key configured; events are signed with the ES256 key.', 'coalition-google-ucp' ) : __( 'Set the Merchant Center account ID (General tab) and the Google webhook API key (Webhooks tab). Until then events are kept and retried, not sent.', 'coalition-google-ucp' ),
+			'message' => $webhook_ready ? __( 'Endpoint and Google API key configured; events are signed with the ES256 key.', 'coalition-google-ucp' ) : __( 'Set the Merchant Center account ID and the Google webhook API key (Setup tab). Until then events are kept and retried, not sent.', 'coalition-google-ucp' ),
 		];
 		$problems = OrderWebhooks::delivery_problems();
 		$checks[] = [
@@ -445,7 +444,7 @@ class Diagnostics {
 			'label'   => __( 'Supplementary feed', 'coalition-google-ucp' ),
 			'status'  => $feed_ok ? 'ok' : 'warning',
 			'message' => ! $feed_settings['enabled']
-				? __( 'Off. Without native_commerce(checkout_eligibility) no product is eligible for Google checkout (Merchant Center feed tab).', 'coalition-google-ucp' )
+				? __( 'Off. Without native_commerce(checkout_eligibility) no product is eligible for Google checkout (Products & feed tab).', 'coalition-google-ucp' )
 				/* translators: 1: rows, 2: eligible. */
 				: ( $feed_ok ? sprintf( __( 'Built: %1$d items, %2$d eligible.', 'coalition-google-ucp' ), (int) ( $feed_state['rows'] ?? 0 ), (int) ( $feed_state['eligible'] ?? 0 ) ) : __( 'Enabled but not built recently. Check Action Scheduler (WooCommerce > Status > Scheduled Actions, group cucp).', 'coalition-google-ucp' ) ),
 		];
@@ -457,28 +456,6 @@ class Diagnostics {
 			/* translators: 1: number of sessions, 2: sessions with a payment only the merchant can settle. */
 			'message' => 0 === $stuck ? __( 'None.', 'coalition-google-ucp' ) : sprintf( __( '%1$d session(s) in complete_in_progress, %2$d waiting for you (a payment that needs your decision). See the Tools tab.', 'coalition-google-ucp' ), $stuck, $waiting ),
 		];
-
-		// 6. Sandbox mode (simulated payments).
-		$sandbox_flag = ( $settings['sandbox_mode'] ?? 'no' ) === 'yes';
-		if ( $sandbox_flag && ! PaymentHandler::is_sandbox_mode_active() ) {
-			$checks[] = [
-				'label'   => __( 'Sandbox mode', 'coalition-google-ucp' ),
-				'status'  => 'fail',
-				'message' => __( 'Sandbox mode is on but simulated payments are blocked: they need the Sandbox environment and Stripe in test mode. Turn it off.', 'coalition-google-ucp' ),
-			];
-		} elseif ( PaymentHandler::is_sandbox_mode_active() ) {
-			$checks[] = [
-				'label'   => __( 'Sandbox mode', 'coalition-google-ucp' ),
-				'status'  => 'warning',
-				'message' => __( 'ON: when no real gateway is available, payments are simulated and orders are marked paid without charging. Test only.', 'coalition-google-ucp' ),
-			];
-		} else {
-			$checks[] = [
-				'label'   => __( 'Sandbox mode', 'coalition-google-ucp' ),
-				'status'  => 'ok',
-				'message' => __( 'Off: /complete fails with payment_failed if no real gateway is available.', 'coalition-google-ucp' ),
-			];
-		}
 
 		// Merchant Center settings the plugin cannot read (Overview checklist).
 		$open     = MerchantCenterChecklist::open_items();
@@ -492,7 +469,7 @@ class Diagnostics {
 		// Errors thrown during UCP requests (usually another plugin's WooCommerce hook).
 		$checks[] = self::third_party_errors_check();
 
-		// Request signature verification (Security tab).
+		// Request signature verification (Setup tab).
 		$checks[] = self::signature_check();
 
 		// Order webhooks: Google requires order updates after checkout.
@@ -505,10 +482,27 @@ class Diagnostics {
 			: [
 				'label'   => __( 'Order webhooks', 'coalition-google-ucp' ),
 				'status'  => $is_production ? 'fail' : 'warning',
-				'message' => __( 'Off (Capabilities tab). Google requires order updates after checkout.', 'coalition-google-ucp' ),
+				'message' => __( 'Off (Setup tab, Advanced). Google requires order updates after checkout.', 'coalition-google-ucp' ),
 			];
 
-		return $checks;
+		// Debug logging (decision 9): off by default in the production build; a Notice while on.
+		if ( ! Settings::shows_staging_items() ) {
+			$debug    = \Coalition\GoogleUCP\Options::enabled( 'debug_logging' );
+			$checks[] = [
+				'label'   => __( 'Debug logging', 'coalition-google-ucp' ),
+				'status'  => $debug ? 'warning' : 'ok',
+				'message' => $debug
+					? __( 'On: every UCP request writes debug entries to the WooCommerce log (personal data masked). Turn it off when you are not investigating a problem (Orders & logs tab, Advanced).', 'coalition-google-ucp' )
+					: __( 'Off.', 'coalition-google-ucp' ),
+			];
+		}
+
+		/**
+		 * Filter the health check rows (internal: the staging/ add-on adds its Sandbox mode row).
+		 *
+		 * @param array $checks Rows of label, status (ok, warning, fail, error) and message.
+		 */
+		return (array) apply_filters( 'cucp_health_checks', $checks );
 	}
 
 	/**
@@ -650,11 +644,14 @@ class Diagnostics {
 		?>
 		<form method="get" action="" style="margin-bottom: 15px;">
 			<input type="hidden" name="page" value="<?php echo esc_attr( Settings::MENU_SLUG ); ?>" />
-			<input type="hidden" name="tab" value="logs" />
+			<input type="hidden" name="tab" value="orders" />
+			<?php if ( 'preview' === Settings::view() ) : ?>
+				<input type="hidden" name="<?php echo esc_attr( Settings::PREVIEW_ARG ); ?>" value="1" />
+			<?php endif; ?>
 			<input type="search" name="cucp_search" value="<?php echo esc_attr( $search_query ); ?>" placeholder="<?php esc_attr_e( 'Search by Event ID, Idempotency Key, or Order #...', 'coalition-google-ucp' ); ?>" class="regular-text" style="width: 320px;" />
 			<button type="submit" class="button button-secondary"><?php esc_html_e( 'Search Webhook Logs', 'coalition-google-ucp' ); ?></button>
 			<?php if ( ! empty( $search_query ) ) : ?>
-				<a href="<?php echo esc_url( Settings::tab_url( 'logs' ) ); ?>" class="button button-link" style="margin-left: 8px;">
+				<a href="<?php echo esc_url( Settings::tab_url( 'orders' ) ); ?>" class="button button-link" style="margin-left: 8px;">
 					<?php esc_html_e( 'Clear Filter', 'coalition-google-ucp' ); ?>
 				</a>
 			<?php endif; ?>
@@ -679,7 +676,7 @@ class Diagnostics {
 				<tbody>
 					<?php foreach ( $logs as $log ) :
 						$retry_url = wp_nonce_url(
-							Settings::tab_url( 'logs' ) . '&cucp_retry_log=' . (int) $log['id'],
+							Settings::tab_url( 'orders' ) . '&cucp_retry_log=' . (int) $log['id'],
 							'cucp_retry_' . (int) $log['id']
 						);
 						$is_success = ( (int) $log['http_status'] >= 200 && (int) $log['http_status'] < 300 );
