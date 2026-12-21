@@ -5,6 +5,43 @@ All notable changes to Coalition Google UCP. The format follows
 [Semantic Versioning](https://semver.org/). Requirement-level detail, spec
 references and open questions are in [docs/ucp-status.md](docs/ucp-status.md).
 
+## [1.2.0] - 2026-12-21
+
+Staging/production split and a new dashboard layout. No database change;
+option names, validation and behavior are unchanged.
+
+### Added
+
+- **Five-tab dashboard:** Overview · Setup · Products & feed · Orders & logs ·
+  Tools. Each settings tab shows its core fields; the rest are in a collapsed
+  **Advanced** section of the same form, saved with it. Each tab has one save
+  handler that saves its option groups separately with their existing rules.
+  Old tab links (`&tab=general`, `&tab=payments` and so on) redirect to the
+  tab that now holds those settings. Signing key rotation is on the Tools tab,
+  with a confirm dialog. In the production build, Order webhooks are locked on
+  and shown as status.
+- **Preview production view** (staging build): a link above the tabs that
+  shows the dashboard as the production build does. View only: it changes no
+  setting and not the Environment.
+- **Release build script:** `php bin/build-release.php <tag>` builds the
+  production ZIP (`wordpress-google-ucp`, without `staging/`) and the staging
+  ZIP (`wordpress-google-ucp-main`, with `staging/`) from committed files, and
+  verifies both.
+
+### Changed
+
+- **Staging-only code moved to `staging/`:** simulated payments (sandbox mode)
+  and the pre-switch wording. The production ZIP leaves the folder out; core
+  works the same without it.
+- **Debug logging is off by default in production** (on in the staging
+  build). Only installs without a stored value are affected. A health check
+  Notice shows while it's on in production.
+
+### Fixed
+
+- **Saving settings keeps fields that are not on the form:** only submitted
+  fields change. An unticked checkbox still saves as off.
+
 ## [1.1.8] - 2026-12-20
 
 Checkout status after a failed /complete. No database change.
