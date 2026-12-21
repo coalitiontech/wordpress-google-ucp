@@ -64,6 +64,9 @@
 		"analyse": [
 			"@putenv XDEBUG_MODE=off",
 			"phpstan analyse --memory-limit=1G"
+		],
+		"build": [
+			"@php bin/build-release.php"
 		]
 	},
 	"scripts-descriptions": {
@@ -71,6 +74,7 @@
 		"test:production": "PHPUnit as the production build: staging/ is not loaded (tests that need it skip).",
 		"analyse:production": "PHPStan on the code without staging/ (the production build).",
 		"test:coverage": "PHPUnit with code coverage (needs Xdebug; report in .phpunit.cache/coverage/index.html).",
+		"build": "Build the production and staging release ZIPs from a tag or commit (see docs/staging-production-split.md).",
 		"lint": "PHPCS with WordPress Coding Standards.",
 		"lint:fix": "Auto-fix PHPCS violations (rewrites files; review the diff).",
 		"analyse": "PHPStan static analysis."

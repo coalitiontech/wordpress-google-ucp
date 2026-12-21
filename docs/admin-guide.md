@@ -538,7 +538,7 @@ Above the tabs, the staging build shows **Preview production view**. It shows th
 
 - It changes no setting and not the Environment. It isn't remembered either: it's part of the page address, and the tab links keep it until you select **Back to the staging view**.
 - Saving a tab while you preview keeps the hidden items exactly as they are, including Sandbox mode and Order webhooks.
-- The "sandbox mode is ON" notice still shows on every admin screen, because simulated payments are still on.
+- The "sandbox mode is ON" (or "simulated payments are blocked") notice is hidden on the plugin page while you preview, as on the production build. Sandbox mode itself stays as it is, and the notice still shows on other admin screens.
 
 #### Sandbox mode
 

@@ -553,4 +553,21 @@ class Test_Dashboard_Layout extends Cucp_Test_Case {
 		$this->assertSame( 'no', Options::get( 'cap_order' ) );
 		$this->assertEquals( $before[0], $snapshot()[0] );
 	}
+
+	public function test_sandbox_notice_is_hidden_in_the_preview_only(): void {
+		$this->require_staging();
+		$this->set_settings( [ 'sandbox_mode' => 'yes' ] );
+		$notice = static function (): string {
+			ob_start();
+			\Coalition\GoogleUCP\Staging\SandboxAdmin::render_notice();
+			return (string) ob_get_clean();
+		};
+
+		$_GET = [ 'page' => Settings::MENU_SLUG ];
+		$this->assertStringContainsString( 'Google UCP', $notice(), 'Staging view: the notice shows.' );
+
+		$_GET[ Settings::PREVIEW_ARG ] = '1';
+		$this->assertSame( '', $notice(), 'Preview: hidden.' );
+		$this->assertSame( 'yes', Options::get( 'sandbox_mode' ), 'Hiding it changes nothing stored.' );
+	}
 }

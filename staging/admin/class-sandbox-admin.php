@@ -5,8 +5,8 @@
  * Plugs into hooks fired by core (admin/class-settings.php, admin/class-diagnostics.php,
  * admin/class-preflight.php). Without this file the dashboard has no Sandbox mode field, no
  * sandbox notices or rows, and no "Fix before switching to Production." wording. In the
- * "Preview production view" (StagingView) the field, rows and wording are hidden too; the
- * admin notices stay, because simulated payments are still on.
+ * "Preview production view" (StagingView) the field, rows, wording and the sandbox admin notices
+ * are hidden too. The preview changes nothing stored: simulated payments stay as they are.
  *
  * @package Coalition\GoogleUCP\Staging
  */
@@ -84,10 +84,11 @@ final class SandboxAdmin {
 	}
 
 	/**
-	 * Persistent warning on every admin screen while simulated payments are on.
+	 * Persistent warning on every admin screen while simulated payments are on. Hidden in the
+	 * "Preview production view", which shows the dashboard as the production build does.
 	 */
 	public static function render_notice(): void {
-		if ( ! current_user_can( 'manage_woocommerce' ) || 'yes' !== Options::get( 'sandbox_mode', 'no' ) ) {
+		if ( ! current_user_can( 'manage_woocommerce' ) || 'yes' !== Options::get( 'sandbox_mode', 'no' ) || ! Settings::shows_staging_items() ) {
 			return;
 		}
 

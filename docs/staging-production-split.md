@@ -447,7 +447,7 @@ The same tabs and sections, plus:
 | Simulated payments sentence in the Environment help | Setup |
 | Debug logging default `yes` (decision 9) | Orders & logs > Advanced (default only) |
 | **Preview production view** toggle | Above the tabs |
-| Sandbox ON / blocked admin notices | Every admin screen (shown in the preview too: simulation is still on) |
+| Sandbox ON / blocked admin notices | Every admin screen (hidden on the plugin page in the preview; simulation itself is unchanged) |
 
 **Preview production view** is view only. It is a URL argument (`cucp_preview=1`), carried by the tab links, the log search and the forms' return address, and never stored: no option, no user meta, no Environment change. In the preview the staging-only fields are not rendered, so saving a tab from the preview keeps their stored values (decision 2), and the Order webhooks lock is shown as status without posting anything.
 
@@ -473,6 +473,67 @@ The step 3 hooks are unchanged. `staging/` reads the view with `Settings::shows_
 ### Files
 
 New: `admin/class-layout.php`, `staging/admin/class-staging-view.php`, `tests/phpunit/test-dashboard-layout.php`. Changed: `admin/class-settings.php` (tabs, forms, save handler, redirect, view), `admin/class-diagnostics.php` (debug logging row, log links), `admin/class-preflight.php`, `admin/class-merchant-center-checklist.php` and `includes/*` (texts naming tabs), `includes/class-options.php` (`group_defaults()`, debug default), `staging/bootstrap.php`, `staging/admin/class-sandbox-admin.php`, the admin guide and summary.
+
+## Step 5, as implemented: release build
+
+Decisions 13 and 14. `bin/build-release.php` builds both ZIPs from a tag or commit. It uses `git archive`, so only committed files are included, with the line endings as committed.
+
+### Build command
+
+From the plugin folder, with a clean working tree:
+
+```
+php bin/build-release.php v1.1.9
+```
+
+| Argument | Meaning |
+|---|---|
+| `<tag-or-commit>` | What to build. Default `HEAD`. |
+| `--out=<dir>` | Where the ZIPs go. Default: the `CUCP_RELEASE_DIR` environment variable, else `ucp-releases` in your home folder (for example `C:\Users\<you>\ucp-releases`). |
+| `--force` | Replace ZIPs that already exist. Without it, the build refuses. |
+
+`composer build -- v1.1.9` runs the same command.
+
+It writes:
+
+| ZIP | Top folder | Contents |
+|---|---|---|
+| `wordpress-google-ucp-<version>-<shortsha>.zip` (production) | `wordpress-google-ucp` | The plugin without `staging/` and without the excluded files below. |
+| `wordpress-google-ucp-main-<version>-<shortsha>.zip` (staging) | `wordpress-google-ucp-main` | The production files plus `staging/`. |
+
+`<shortsha>` is the first 7 characters of the commit.
+
+### Checks before building
+
+The build refuses when:
+- the working tree has uncommitted or untracked files;
+- the plugin header `Version` and `CUCP_VERSION` differ;
+- the tag named on the command line, or any version tag (`v1.2.3` or `1.2.3`) on the commit, doesn't match that version. A commit without a version tag builds with a note;
+- a ZIP of that name already exists (unless `--force`).
+
+### Left out of both ZIPs
+
+- Folders: `tests/`, `bin/`, `vendor/`, `node_modules/`, `.github/`, `.claude/`, `.phpunit.cache/`.
+- Dev and config files: `composer.json`, `composer.lock`, `package.json`, `package-lock.json`, `phpunit.xml(.dist)`, `.phpcs.xml(.dist)` / `phpcs.xml(.dist)`, `phpstan*.neon(.dist)` (including the baseline), `.gitignore`, `.gitattributes`, `.gitmodules`, `.editorconfig`, `.env*`, `.DS_Store`.
+- Agent files: `AGENTS.md`, `CLAUDE.md`, `UCP_AUDIT_PROMPT.md`.
+- Internal docs: `docs/review-round*.md`, `docs/staging-production-split.md` (this file), `docs/ucp-status.md` (the dev status tracker).
+
+Both ZIPs keep `README.md`, `CHANGELOG.md`, `uninstall.php`, `docs/admin-guide.md`, `docs/admin-dashboard-summary.md` and `docs/production-checklist.md`. `vendor/` holds only dev tools (PHPUnit, PHPCS, PHPStan): the plugin loads nothing from it, and it isn't committed. The list lives in `CUCP_BUILD_EXCLUDE` at the top of the script: update both together.
+
+### Checks after building
+
+The script reopens both ZIPs and checks that:
+- every entry is in the ZIP's top folder;
+- both contain `coalition-google-ucp.php` with the expected version;
+- the production ZIP has no `staging/` file, and no file that names a staging class. The class names are read from the `staging/` PHP files (today `SandboxAdmin`, `StagingView`, `SandboxPayments`, `SimulatedPaymentAdapter`), plus the `Coalition\GoogleUCP\Staging` namespace;
+- the staging ZIP is exactly the production files plus `staging/` (with `staging/bootstrap.php`);
+- neither ZIP holds a test, dev or config file, and each matches the exported files byte for byte.
+
+If any check fails, it deletes both ZIPs and exits with an error.
+
+### Also in step 5
+
+In **Preview production view**, the "sandbox mode is ON" and "simulated payments are blocked" notices are hidden on the plugin page, as on the production build. Sandbox mode itself isn't changed, and the notice still shows on other admin screens.
 
 ## DECIDE list
 
