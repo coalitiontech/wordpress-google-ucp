@@ -210,7 +210,7 @@ class Test_Settings extends Cucp_Test_Case {
 		}
 	}
 
-	public function test_every_tab_renders_and_settings_tabs_post_to_options_php(): void {
+	public function test_every_tab_renders_and_settings_tabs_post_to_their_save_handler(): void {
 		Plugin::instance()->diagnostics = new Diagnostics( Plugin::instance()->discovery, Plugin::instance()->auth );
 		foreach ( array_keys( Settings::tabs() ) as $tab ) {
 			$_GET['tab'] = $tab;
@@ -222,9 +222,10 @@ class Test_Settings extends Cucp_Test_Case {
 			foreach ( Settings::tabs() as $label ) {
 				$this->assertStringContainsString( esc_html( $label ), $html );
 			}
-			if ( isset( Settings::TAB_GROUPS[ $tab ] ) ) {
-				$this->assertStringContainsString( 'action="options.php"', $html, $tab );
-				$this->assertStringContainsString( "name='option_page' value='" . Settings::TAB_GROUPS[ $tab ] . "'", $html, $tab );
+			if ( isset( \Coalition\GoogleUCP\Admin\Layout::TAB_SAVE_GROUPS[ $tab ] ) ) {
+				$this->assertStringContainsString( 'action="' . esc_url( admin_url( 'admin-post.php' ) ) . '"', $html, $tab );
+				$this->assertStringContainsString( 'name="action" value="' . Settings::SAVE_ACTION . '"', $html, $tab );
+				$this->assertStringContainsString( 'name="cucp_tab" value="' . $tab . '"', $html, $tab );
 			}
 		}
 
@@ -239,12 +240,14 @@ class Test_Settings extends Cucp_Test_Case {
 		\Coalition\GoogleUCP\Secrets::update( [ 'webhook_api_key' => \Coalition\GoogleUCP\Secrets::encrypt( 'AIzaSECRET9876' ) ] );
 		$this->assertStringNotContainsString( 'AIza', (string) wp_json_encode( Options::all() ) );
 
-		$_GET['tab'] = 'webhooks';
-		ob_start();
-		$this->settings->render_page();
-		$html = (string) ob_get_clean();
-		$this->assertStringNotContainsString( 'AIzaSECRET9876', $html );
-		$this->assertStringNotContainsString( self::API_KEY, $html );
+		foreach ( array_keys( Settings::tabs() ) as $tab ) {
+			$_GET['tab'] = $tab;
+			ob_start();
+			$this->settings->render_page();
+			$html = (string) ob_get_clean();
+			$this->assertStringNotContainsString( 'AIzaSECRET9876', $html, $tab );
+			$this->assertStringNotContainsString( self::API_KEY, $html, $tab );
+		}
 	}
 
 	public function test_capabilities_events_and_countries_are_sanitized(): void {
@@ -328,7 +331,7 @@ class Test_Settings extends Cucp_Test_Case {
 		$this->save_tab( 'cucp_logs', [ 'log_retention_days' => '10' ] );
 
 		$this->assertSame( [ 'log_retention_days' => 10 ], get_option( 'cucp_logs' ), 'Only the submitted key is written.' );
-		$this->assertSame( 'yes', Options::value( 'debug_logging' ), 'Its default still applies.' );
+		$this->assertSame( Options::group_defaults( 'cucp_logs' )['debug_logging'], Options::value( 'debug_logging' ), 'Its default still applies.' );
 	}
 
 	public function test_every_rendered_field_carries_a_present_marker(): void {

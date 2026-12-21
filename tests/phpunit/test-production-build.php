@@ -160,12 +160,12 @@ class Test_Production_Build extends Cucp_Test_Case {
 		$this->assertSame( 'yes', get_option( 'cucp_payments' )['sandbox_mode'] );
 	}
 
-	public function test_overview_and_payments_tab_render_without_staging_content(): void {
+	public function test_overview_and_setup_tab_render_without_staging_content(): void {
 		$this->set_settings( [ 'sandbox_mode' => 'yes' ] );
 		$settings                       = $this->admin();
 		Plugin::instance()->diagnostics = new Diagnostics( Plugin::instance()->discovery, Plugin::instance()->auth );
 
-		foreach ( [ 'overview', 'payments' ] as $tab ) {
+		foreach ( [ 'overview', 'setup' ] as $tab ) {
 			$_GET['tab'] = $tab;
 			ob_start();
 			$settings->render_page();

@@ -54,7 +54,7 @@ final class MerchantCenterChecklist {
 			],
 			'supplementary'    => [
 				__( 'Supplementary feed added in Merchant Center', 'coalition-google-ucp' ),
-				__( 'The feed URL from the Merchant Center feed tab is added as a scheduled-fetch supplementary source.', 'coalition-google-ucp' ),
+				__( 'The feed URL from the Products & feed tab is added as a scheduled-fetch supplementary source.', 'coalition-google-ucp' ),
 				'https://support.google.com/merchants/answer/17251586',
 			],
 			'program_addendum' => [

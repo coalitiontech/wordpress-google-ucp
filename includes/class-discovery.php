@@ -93,7 +93,7 @@ class Discovery {
 	 * Build the business profile served at /.well-known/ucp (UCP 2026-04-08 shape).
 	 *
 	 * Capabilities: checkout, plus the fulfillment and discount extensions and order when switched
-	 * on (Capabilities tab). Cart,
+	 * on (Setup tab). Cart,
 	 * catalog and identity linking are out of scope and never advertised.
 	 * https://developers.google.com/merchant/ucp/implementation/2026-04-08/publish-profile
 	 * https://ucp.dev/2026-04-08/specification/overview/
@@ -236,7 +236,7 @@ class Discovery {
 	}
 
 	/**
-	 * Profile cache lifetime (General tab), 60 s to 1 day.
+	 * Profile cache lifetime (Setup tab), 60 s to 1 day.
 	 *
 	 * @return int
 	 */

@@ -244,6 +244,8 @@ Every one of the 38 settings fields in `Settings::fields()` appears once above. 
 
 ## Proposed production tab layout
 
+The plan as written in step 1. Step 4 built it with the Decisions applied, and the staging build uses the same five tabs: see [Step 4, as implemented](#step-4-as-implemented).
+
 Production shows five tabs plus a collapsed **Advanced** section. Staging keeps today's eleven tabs unchanged.
 
 | Production tab | Contents | Advanced (collapsed, same tab) |
@@ -366,6 +368,8 @@ Core files changed: `coalition-google-ucp.php`, `includes/class-payment-handler.
 
 ### Hooks
 
+**All of these hooks are internal.** They exist so that `staging/` can plug into core. They are not a public API for other plugins or themes: their names, arguments and the places they fire may change in any release without notice. The same applies to the step 4 hooks below.
+
 | # | Hook | Type | Fired in | Default without `staging/` | `staging/` uses it for |
 |---|---|---|---|---|---|
 | 1 | `cucp_sandbox_mode_active` | filter (bool) | `PaymentHandler::is_sandbox_mode_active()` | `false` | Sandbox mode on, Sandbox environment, Stripe test mode. |
@@ -412,6 +416,63 @@ Constants: `CUCP_STAGING_LOADED` (set by `staging/bootstrap.php`), `CUCP_DISABLE
 - `composer test`: full tree, `staging/` loaded. `Test_Production_Build` skips.
 - `composer test:production` (`CUCP_TEST_NO_STAGING=1`): `staging/` not loaded. The six tests that need simulation skip (`require_staging()`); the pre-flight test checks the wording only when `staging/` is loaded. `tests/phpunit/test-production-build.php` checks checkout create and update, complete with Stripe, the queued order-created webhook, settings save (no Sandbox mode field, stored value kept), the Overview and Payments tabs, and that simulation is impossible even with `sandbox_mode = yes` in Sandbox with Stripe test mode.
 - `composer analyse` covers `staging/`; `composer analyse:production` checks core alone. `composer lint` covers `staging/`.
+
+## Step 4, as implemented
+
+The dashboard layout. Both builds show the same five tabs; the staging build adds its staging-only items and a "Preview production view" toggle. Option names, sanitizing and behaviour are unchanged, except where a Decision says otherwise (decisions 3 and 9).
+
+### Tabs and fields, production build (no `staging/`)
+
+| Tab | Shown (core) | Advanced (collapsed, in the same form) | Not in the form |
+|---|---|---|---|
+| **Overview** | Description, Open /.well-known/ucp, alerts, Production pre-flight, Merchant Center checklist, health checks (with a **Debug logging** row: Notice while on). | none | |
+| **Setup** | **Store and environment:** Environment, Merchant Center account ID. **Payments:** Stripe status and publishable key (read-only), Google Pay merchant ID. **Checkout:** Ship to countries, Privacy policy URL, Terms of service URL. | **Protocol:** UCP version (read-only), Profile cache, Platform version check, Trusted platform hosts, Require Idempotency-Key. **Capabilities:** Fulfillment, Discounts, Order webhooks (status only, locked on) and the capabilities table. **Checkout sessions:** Session lifetime, Complete lock timeout. **Security:** Access token lifetime, Request signature verification. | API key (status, encryption key source, Generate/Rotate), OAuth client (token endpoint, client ID, Create/Rotate/Remove), Google webhook API key. Each has its own form. |
+| **Products & feed** | **Product IDs and eligibility:** ID format, Ineligible categories (Google). **Merchant Center feed:** Feed. | **Product IDs and exclusions:** ID source, Custom meta key, Excluded product types, Excluded categories. **Feed contents:** Format, variant_option, item_group_id / item_group_title, cart_eligibility, Prices, Rebuild every. | ID preview; feed instructions, Fetch URL, last built, **Generate feed now**; **New feed URL** under its own collapsed Advanced (decision 7). |
+| **Orders & logs** | **Order webhooks:** endpoint (read-only), Tracking URL per carrier. | **Order webhooks:** Order webhook URL, Retry for, Events. **Logs and data retention:** Debug logging, Data retention. | Order webhook deliveries log (search, Retry Now), Recent checkout sessions (decision 11). |
+| **Tools** | Stuck sessions (Release, Payment handled), Flush rewrite rules, Run retention cleanup, Live profile, **Signing key** with **Rotate signing key** and its confirm dialog (decision 8). | none | |
+
+The production build has 37 settings fields (36 editable plus the read-only UCP version): 10 shown (decisions 5 and 6 moved Ineligible categories, Privacy and Terms to core) and 27 under Advanced. The staging build adds Sandbox mode, the 38th. The table in `tests/phpunit/test-dashboard-layout.php` (`test_core_fields_are_open_and_advanced_fields_collapsed_in_the_same_form`) is the reference.
+
+### Staging build (with `staging/`)
+
+The same tabs and sections, plus:
+
+| Item | Where |
+|---|---|
+| Sandbox mode | Setup > Payments (added to `cucp_payments` by `cucp_settings_fields`, placed in the group's first section) |
+| "Simulated payments: Active / Not active" | Setup > Payments status table |
+| Order webhooks as an on/off switch (decision 3) | Setup > Advanced > Capabilities |
+| Sandbox mode health row | Overview |
+| "Fix before switching to Production." pre-flight wording | Overview |
+| Simulated payments sentence in the Environment help | Setup |
+| Debug logging default `yes` (decision 9) | Orders & logs > Advanced (default only) |
+| **Preview production view** toggle | Above the tabs |
+| Sandbox ON / blocked admin notices | Every admin screen (shown in the preview too: simulation is still on) |
+
+**Preview production view** is view only. It is a URL argument (`cucp_preview=1`), carried by the tab links, the log search and the forms' return address, and never stored: no option, no user meta, no Environment change. In the preview the staging-only fields are not rendered, so saving a tab from the preview keeps their stored values (decision 2), and the Order webhooks lock is shown as status without posting anything.
+
+### How it works
+
+- **Layout:** `admin/class-layout.php` (`Admin\Layout`) lists the tabs, each tab's sections (core or Advanced) and their fields, the save order of each tab's option groups, and the old tab slugs. Field definitions and sanitizing stay in `Settings`.
+- **One save handler per tab** (decision 1): each settings tab is one form posting to `admin-post.php?action=cucp_save_tab` with the nonce `cucp_save_tab_<tab>`. `Settings::handle_save_tab()` checks `manage_woocommerce` and the nonce, then `Settings::save_tab()` saves each option group of the tab separately with `update_option()`, so each group's existing Settings API sanitize callback runs (present markers, only-submitted fields, every validation). Save order: Setup saves `cucp_payments`, `cucp_checkout`, `cucp_capabilities`, `cucp_auth`, then `cucp_general` (its Production checks read the merchant ID). Notices work as before and a notice raised by two groups shows once. The handler then returns to the tab with the notices, as `options.php` does. Option groups stay registered, so `options.php` still saves a single group.
+- **Order webhooks locked on** (decision 3): the field has `'locked' => true`. In the production build it renders as status and the form posts `yes` with its present marker, so saving Setup turns it back on if a staging site had turned it off. In the staging build it's the normal checkbox.
+- **Debug logging** (decision 9): `Options::GROUPS` now holds the production default (`no`). Every default is read through `Options::group_defaults()`, which `staging/` changes back to `yes` with `cucp_option_defaults`. Only unstored values and new installs are affected; a stored value is kept. The health row is shown outside the staging view.
+- **Old tab URLs:** `Layout::LEGACY_TABS` maps `general`, `capabilities`, `checkout`, `payments`, `security` → `setup`; `feed` → `products`; `webhooks`, `logs` → `orders`; `diagnostics` → `overview`. A GET to an old tab is redirected (`load-` hook of the page, `Settings::maybe_redirect_legacy_tab()`), keeping the log search. A POST to an old URL is not redirected: it's handled, then the new tab renders.
+- **Texts that named tabs** (risk 11) now name the new tabs.
+
+### Step 4 hooks (internal)
+
+| Hook | Type | Fired in | Default | `staging/` uses it for |
+|---|---|---|---|---|
+| `cucp_admin_view` | filter (string) | `Settings::view()` | `production` | `staging`, or `preview` while `cucp_preview=1` |
+| `cucp_admin_before_tabs` | action (active tab) | `Settings::render_page()`, above the tabs | nothing | The "Preview production view" toggle |
+| `cucp_option_defaults` | filter (defaults, group) | `Options::group_defaults()` | `Options::GROUPS` | Debug logging default `yes` |
+
+The step 3 hooks are unchanged. `staging/` reads the view with `Settings::shows_staging_items()` to hide its field, rows and wording in the preview.
+
+### Files
+
+New: `admin/class-layout.php`, `staging/admin/class-staging-view.php`, `tests/phpunit/test-dashboard-layout.php`. Changed: `admin/class-settings.php` (tabs, forms, save handler, redirect, view), `admin/class-diagnostics.php` (debug logging row, log links), `admin/class-preflight.php`, `admin/class-merchant-center-checklist.php` and `includes/*` (texts naming tabs), `includes/class-options.php` (`group_defaults()`, debug default), `staging/bootstrap.php`, `staging/admin/class-sandbox-admin.php`, the admin guide and summary.
 
 ## DECIDE list
 

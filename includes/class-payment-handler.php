@@ -1321,7 +1321,7 @@ class PaymentHandler {
 	 */
 	public static function is_sandbox_mode_active(): bool {
 		/**
-		 * Whether simulated payments are allowed (staging build only).
+		 * Whether simulated payments are allowed (internal: staging build only).
 		 *
 		 * @param bool $active False in core.
 		 */
@@ -1364,8 +1364,8 @@ class PaymentHandler {
 			return null;
 		}
 		/**
-		 * Adapter used when no real gateway is available and sandbox mode is active (staging
-		 * build: the simulated adapter). Never asked otherwise.
+		 * Adapter used when no real gateway is available and sandbox mode is active (internal:
+		 * the staging build's simulated adapter). Never asked otherwise.
 		 *
 		 * @param PaymentAdapterInterface|null $fallback   Null in core.
 		 * @param string                       $handler_id Payment handler id.
@@ -2168,7 +2168,7 @@ class PaymentHandler {
 		$order->delete_meta_data( '_cucp_payment_unknown' );
 		/**
 		 * Right before a paid order is saved and marked paid (payment_complete(), which sends the
-		 * order-created webhook). The staging build flags simulated payments here.
+		 * order-created webhook). Internal: the staging build flags simulated payments here.
 		 *
 		 * @param \WC_Order $order      Order.
 		 * @param string    $adapter_id Adapter id that took the payment.

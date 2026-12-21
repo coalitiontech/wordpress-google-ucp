@@ -60,7 +60,7 @@ final class Preflight {
 	public static function environment_check(): array {
 		$label       = __( 'Environment and Stripe mode', 'coalition-google-ucp' );
 		$environment = Environment::current();
-		$fix         = __( 'How to fix: set WooCommerce > Settings > Payments > Stripe to live mode with live keys, then choose Production on the General tab (Sandbox goes with Stripe test mode).', 'coalition-google-ucp' );
+		$fix         = __( 'How to fix: set WooCommerce > Settings > Payments > Stripe to live mode with live keys, then choose Production on the Setup tab (Sandbox goes with Stripe test mode).', 'coalition-google-ucp' );
 		if ( '' === $environment ) {
 			return self::row( $label, 'fail', __( 'No environment chosen: the UCP endpoints answer 503.', 'coalition-google-ucp' ) . ' ' . $fix );
 		}
@@ -88,7 +88,7 @@ final class Preflight {
 			$label,
 			'warning',
 			__( 'CUCP_ENCRYPTION_KEY is not defined in wp-config.php. The API key, OAuth secret, signing key and checkout sessions are encrypted with a key derived from the WordPress salts, so changing the salts (a common security step) makes them unreadable and Google requests fail.', 'coalition-google-ucp' ),
-			__( 'Add define( \'CUCP_ENCRYPTION_KEY\', \'...\' ); with at least 32 random characters to wp-config.php, before going live. Adding it changes the key: afterwards generate a new API key and OAuth client secret and rotate the signing key (Security tab), enter the Google webhook API key again (Webhooks tab), and update Merchant Center. Open checkouts are lost.', 'coalition-google-ucp' )
+			__( 'Add define( \'CUCP_ENCRYPTION_KEY\', \'...\' ); with at least 32 random characters to wp-config.php, before going live. Adding it changes the key: afterwards generate a new API key and OAuth client secret and rotate the signing key (Setup and Tools tabs), enter the Google webhook API key again (Setup tab), and update Merchant Center. Open checkouts are lost.', 'coalition-google-ucp' )
 		);
 	}
 
@@ -163,7 +163,7 @@ final class Preflight {
 			'warning',
 			/* translators: 1: number of countries, 2: country codes. */
 			sprintf( __( 'Google checkout ships to %1$d countries (%2$s). Google UCP checkout serves buyers in the United States, and every country here must have working shipping and tax.', 'coalition-google-ucp' ), count( $countries ), $list ),
-			__( 'On the Checkout tab set "Ship to countries" to United States (this limits Google checkout only), or in WooCommerce > Settings > General set "Shipping location(s)" to "Ship to specific countries only" with United States.', 'coalition-google-ucp' )
+			__( 'On the Setup tab set "Ship to countries" to United States (this limits Google checkout only), or in WooCommerce > Settings > General set "Shipping location(s)" to "Ship to specific countries only" with United States.', 'coalition-google-ucp' )
 		);
 	}
 
@@ -270,7 +270,7 @@ final class Preflight {
 	}
 
 	/**
-	 * Countries Google checkout ships to: "Ship to countries" (Checkout tab), or WooCommerce's
+	 * Countries Google checkout ships to: "Ship to countries" (Setup tab), or WooCommerce's
 	 * shipping countries when it is empty (as CartCalculator::country_allowed()).
 	 *
 	 * @return string[] Sorted ISO 3166-1 alpha-2 codes.
@@ -318,8 +318,8 @@ final class Preflight {
 		$row        = self::row( $label, $production ? $severity : 'warning', $message );
 
 		/**
-		 * Filter a pre-flight problem row (the staging/ add-on adds its "Fix before switching to
-		 * Production" wording here).
+		 * Filter a pre-flight problem row (internal: the staging/ add-on adds its "Fix before
+		 * switching to Production" wording here).
 		 *
 		 * @param array  $row      Row: label, status and message.
 		 * @param string $severity Status in Production: warning or fail.

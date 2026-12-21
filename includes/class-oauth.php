@@ -48,7 +48,7 @@ class OAuth {
 	}
 
 	/**
-	 * Access token lifetime in seconds (Security tab, 300 to 86400).
+	 * Access token lifetime in seconds (Setup tab, 300 to 86400).
 	 *
 	 * @return int
 	 */

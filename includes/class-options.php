@@ -30,6 +30,8 @@ final class Options {
 
 	/**
 	 * Option name => [ key => default ]. The option name is also the Settings API option group.
+	 * These are the production defaults; read them through group_defaults(), which lets the
+	 * staging/ add-on change a default (debug logging is on by default in staging).
 	 */
 	public const GROUPS = [
 		'cucp_general'  => [
@@ -81,10 +83,10 @@ final class Options {
 			'feed_interval_hours'  => 24,
 		],
 		'cucp_logs'     => [
-			'debug_logging'      => 'yes',
+			'debug_logging'      => 'no',
 			'log_retention_days' => 30,
 		],
-		// Security tab (the secrets themselves are in Secrets::OPTION, never in a settings group).
+		// Setup tab, Advanced (the secrets themselves are in Secrets::OPTION, never in a settings group).
 		'cucp_auth'     => [
 			'oauth_token_lifetime'   => 3600,
 			'signature_verification' => 'off',
@@ -116,7 +118,27 @@ final class Options {
 	 */
 	public static function value( string $key ) {
 		$group = self::group_of( $key );
-		return self::get( $key, null !== $group ? self::GROUPS[ $group ][ $key ] : null );
+		return self::get( $key, null !== $group ? ( self::group_defaults( $group )[ $key ] ?? null ) : null );
+	}
+
+	/**
+	 * Defaults of one group (GROUPS, then the cucp_option_defaults filter).
+	 *
+	 * @param string $group Option name.
+	 * @return array<string, mixed>
+	 */
+	public static function group_defaults( string $group ): array {
+		$defaults = self::GROUPS[ $group ] ?? [];
+
+		/**
+		 * Filter the defaults of a settings group (internal: used by the staging/ add-on).
+		 * Only known keys are kept, so the filter cannot add settings.
+		 *
+		 * @param array  $defaults Key => default.
+		 * @param string $group    Option name.
+		 */
+		$filtered = (array) apply_filters( 'cucp_option_defaults', $defaults, $group );
+		return array_merge( $defaults, array_intersect_key( $filtered, $defaults ) );
 	}
 
 	/**
@@ -163,7 +185,7 @@ final class Options {
 	 * @return array<string, mixed>
 	 */
 	public static function defaults(): array {
-		return array_merge( ...array_values( self::GROUPS ) );
+		return array_merge( ...array_map( [ self::class, 'group_defaults' ], array_keys( self::GROUPS ) ) );
 	}
 
 	/**
@@ -203,7 +225,8 @@ final class Options {
 	 * @param array<string, mixed> $overrides Defaults computed at runtime (e.g. privacy URL).
 	 */
 	public static function add_defaults( array $overrides = [] ): void {
-		foreach ( self::GROUPS as $group => $defaults ) {
+		foreach ( array_keys( self::GROUPS ) as $group ) {
+			$defaults = self::group_defaults( $group );
 			if ( false === get_option( $group ) ) {
 				add_option( $group, array_merge( $defaults, array_intersect_key( $overrides, $defaults ) ) );
 			}

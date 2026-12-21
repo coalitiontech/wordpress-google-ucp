@@ -2,7 +2,7 @@
 /**
  * Store environment (sandbox or production) and the checks that depend on it.
  *
- * There is no default: until the merchant picks an environment on the General tab, the UCP
+ * There is no default: until the merchant picks an environment on the Setup tab, the UCP
  * endpoints answer 503. The choice must match the Stripe mode (sandbox = Stripe test,
  * production = Stripe live), because the Google Pay environment in the profile follows it.
  * HTTPS is required in every environment, except when the site runs on localhost.

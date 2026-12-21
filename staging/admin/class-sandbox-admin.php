@@ -4,7 +4,9 @@
  *
  * Plugs into hooks fired by core (admin/class-settings.php, admin/class-diagnostics.php,
  * admin/class-preflight.php). Without this file the dashboard has no Sandbox mode field, no
- * sandbox notices or rows, and pre-flight rows always show their Production severity.
+ * sandbox notices or rows, and no "Fix before switching to Production." wording. In the
+ * "Preview production view" (StagingView) the field, rows and wording are hidden too; the
+ * admin notices stay, because simulated payments are still on.
  *
  * @package Coalition\GoogleUCP\Staging
  */
@@ -35,14 +37,14 @@ final class SandboxAdmin {
 	}
 
 	/**
-	 * Filter cucp_settings_fields: the Sandbox mode checkbox on the Payments tab, and the note on
+	 * Filter cucp_settings_fields: the Sandbox mode checkbox on the Setup tab, and the note on
 	 * simulated payments in the Environment help.
 	 *
 	 * @param mixed $fields Field definitions per option group.
 	 * @return mixed
 	 */
 	public static function fields( $fields ) {
-		if ( is_array( $fields ) && isset( $fields['cucp_general']['environment']['help'] ) ) {
+		if ( is_array( $fields ) && isset( $fields['cucp_general']['environment']['help'] ) && Settings::shows_staging_items() ) {
 			$fields['cucp_general']['environment']['help'] .= ' ' . __( 'Simulated payments are only possible in sandbox with Stripe in test mode.', 'coalition-google-ucp' );
 		}
 		if ( is_array( $fields ) && isset( $fields['cucp_payments'] ) && is_array( $fields['cucp_payments'] ) ) {
@@ -51,6 +53,8 @@ final class SandboxAdmin {
 				'type'     => 'checkbox',
 				'checkbox' => __( 'Simulate payments when no real gateway is available (TEST ONLY)', 'coalition-google-ucp' ),
 				'help'     => __( 'Off by default. When on and the Stripe gateway is not available, /complete skips the charge and marks the order as paid without taking money. When off, /complete returns payment_failed instead. Not allowed in Production. A real gateway is always used when available.', 'coalition-google-ucp' ),
+				// Staging-only: hidden in the production preview (not posted, so kept as stored).
+				'staging'  => true,
 			];
 		}
 		return $fields;
@@ -91,7 +95,7 @@ final class SandboxAdmin {
 			?>
 			<div class="notice notice-error">
 				<p><strong><?php esc_html_e( 'Google UCP: simulated payments are blocked.', 'coalition-google-ucp' ); ?></strong>
-				<?php esc_html_e( 'Sandbox mode is switched on, but it only works in the Sandbox environment with the WooCommerce Stripe Gateway in test mode, so it is ignored. Turn sandbox mode off (Payments tab).', 'coalition-google-ucp' ); ?></p>
+				<?php esc_html_e( 'Sandbox mode is switched on, but it only works in the Sandbox environment with the WooCommerce Stripe Gateway in test mode, so it is ignored. Turn sandbox mode off (Setup tab).', 'coalition-google-ucp' ); ?></p>
 			</div>
 			<?php
 			return;
@@ -109,6 +113,9 @@ final class SandboxAdmin {
 	 * Action cucp_payments_status_rows: whether simulated payments are active.
 	 */
 	public static function render_status_row(): void {
+		if ( ! Settings::shows_staging_items() ) {
+			return;
+		}
 		?>
 		<tr>
 			<th scope="row"><?php esc_html_e( 'Simulated payments', 'coalition-google-ucp' ); ?></th>
@@ -124,7 +131,7 @@ final class SandboxAdmin {
 	 * @return mixed
 	 */
 	public static function health_check( $checks ) {
-		if ( ! is_array( $checks ) ) {
+		if ( ! is_array( $checks ) || ! Settings::shows_staging_items() ) {
 			return $checks;
 		}
 		$label = __( 'Sandbox mode', 'coalition-google-ucp' );
@@ -158,7 +165,7 @@ final class SandboxAdmin {
 	 * @return mixed
 	 */
 	public static function preflight_problem( $row ) {
-		if ( ! is_array( $row ) || Environment::is_production() ) {
+		if ( ! is_array( $row ) || Environment::is_production() || ! Settings::shows_staging_items() ) {
 			return $row;
 		}
 		$row['message'] = '<em>' . esc_html__( 'Fix before switching to Production.', 'coalition-google-ucp' ) . '</em> ' . (string) ( $row['message'] ?? '' );
