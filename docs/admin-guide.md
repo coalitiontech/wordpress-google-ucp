@@ -54,7 +54,7 @@ The plugin also adds:
 
 - an **Origin: Google UCP** filter on **WooCommerce > Orders** ([section 8](#8-orders));
 - Google UCP order actions on each Google order ([section 8](#8-orders));
-- a **Google UCP** checkbox and a **Google ineligible category** list on each product's **Product data > General** panel ([section 3.2](#32-products--feed)).
+- a **Google UCP** checkbox (**Exclude from Google UCP checkout**) on each product's **Product data > General** panel ([section 3.2](#32-products--feed)).
 
 ### Requirements
 
@@ -350,7 +350,9 @@ Saving this tab reschedules and rebuilds the supplementary feed (in the backgrou
 - **Default:** none.
 - **Allowed values:** your product categories and tags, per kind.
 - **Recommended:** fill in every kind that applies to your catalogue.
-- **Notes:** you can also mark a single product on its edit screen (**Product data > General > Google ineligible category**), or exclude it entirely with the **Google UCP** checkbox there. Both apply to all of its variations. [Google: Merchant Center setup](https://developers.google.com/merchant/ucp/guides/overview/merchant-center)
+- **Notes:** to keep a single product out of Google checkout, tick **Exclude from Google UCP checkout** (**Product data > General > Google UCP**) on its edit screen. It applies to all of its variations.
+  - Earlier versions could also mark a single product with a Google ineligible category on its edit screen. That list is no longer shown. A product with stored categories stays ineligible in checkout and the feed. Its edit screen shows them on one line, **Marked ineligible: <reasons>**, and saving the product keeps them.
+  - [Google: Merchant Center setup](https://developers.google.com/merchant/ucp/guides/overview/merchant-center)
 
 #### Feed
 
@@ -940,7 +942,7 @@ The `CUCP_ENCRYPTION_KEY` or the WordPress salts changed, so stored secrets can'
 ### No products are eligible
 
 - The feed is off: turn on **Feed** (Products & feed tab).
-- The **Preview** on the Products & feed tab shows "No (reason)": check the excluded types, categories, Google ineligible categories, and the product's own **Google UCP** checkbox.
+- The **Preview** on the Products & feed tab shows "No (reason)": check the excluded types, categories, Google ineligible categories, the product's own **Google UCP** checkbox, and any **Marked ineligible** line on its edit screen.
 - The ids don't match Merchant Center: fix **ID format** / **ID source**.
 - **Fulfillment** is off and the products need shipping.
 
