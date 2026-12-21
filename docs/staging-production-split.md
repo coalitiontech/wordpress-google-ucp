@@ -308,6 +308,43 @@ Old tab URLs (`&tab=general`, `&tab=security` and so on) should redirect to the 
 10. **Old links.** Bookmarks and notices link to `&tab=general`, `security`, `webhooks` and so on (`Settings::tab_url()`). Production tabs need redirects, or the links land on Overview.
 11. **Overview messages that name tabs.** Health checks, alerts and pre-flight rows tell the merchant to open "the General tab", "the Payments tab" and so on. In production those texts must name the new tabs.
 
+## Decisions
+
+The answers to the DECIDE list below.
+
+| # | Decision |
+|---|---|
+| 1 | **Save approach:** one custom save handler per tab. It writes each option group separately, with that group's existing sanitize rules. |
+| 2 | **Hidden fields:** both. Advanced fields stay in the form (collapsed), **and** saving changes only the fields that were submitted. Each checkbox gets a hidden "present" marker, so an unticked box still saves as off. *Implemented first (see below).* |
+| 3 | **Order webhooks capability:** locked on in production, shown as status only. Switchable in staging. |
+| 4 | **ID source and Custom meta key:** Advanced. |
+| 5 | **Ineligible categories (Google):** visible on Products & feed (core). **Excluded product types and Excluded categories:** Advanced. |
+| 6 | **Privacy policy URL and Terms of service URL:** core. |
+| 7 | **New feed URL button:** Advanced. |
+| 8 | **Signing key rotation:** Tools tab, with a confirm dialog. |
+| 9 | **Debug logging:** the default changes to off in production only. A health check Notice shows while it's on in production. |
+| 10 | **Stored `sandbox_mode = yes` on a production build:** no extra work. The production ZIP has no simulation code, and the existing guard fails safely. |
+| 11 | **Recent checkouts viewer:** kept in production, under Orders & logs. |
+| 12 | **"Fix before switching to Production" wording and Sandbox pre-flight text:** move to `staging/`. |
+| 13 | **Staging ZIP:** the production files plus `staging/`. No tests or dev files. Folder `wordpress-google-ucp-main`. |
+| 14 | **Build script:** a PHP build script in the repository builds both ZIPs from a tag. |
+| 15 | **Staging plug-in mechanism:** hooks fired from core. |
+
+These change the classification above as follows. Step 2 updates the tables when it implements them.
+- Ineligible categories (Google), Privacy policy URL and Terms of service URL move from 3 Advanced to 1 Core, which makes 10 core settings fields.
+- New feed URL moves from 1 Core to 3 Advanced.
+- Signing key rotation moves to Tools (2 Safety).
+- Recent checkout sessions moves from 4 Staging to production (Orders & logs).
+
+### Decision 2, as implemented
+
+`Settings::sanitize()` changes only the fields that were submitted. A field counts as submitted when its key is in the posted values, or when the form's hidden marker `<group>[_present][]` names it. Every rendered field emits that marker. Text, number, select, URL and textarea inputs are always posted anyway; the marker matters for checkboxes, checkbox lists and multi-selects, which post nothing when empty.
+- **Submitted:** sanitized exactly as before. An unticked checkbox saves as `no`. An emptied list saves as empty.
+- **Not submitted:** the stored value is kept unchanged. A key that was never stored stays unstored, so readers keep using its default.
+- **Read-only UCP version:** always reset to the plugin's version, as before.
+- **Group rules after the fields** (environment and Stripe match, Production turning sandbox mode off, ID format check, sandbox mode allowed check, webhook HTTPS check, tracking-line clean-up) run as before. The webhook URL is re-cleaned only when it was submitted.
+- Option names and keys are unchanged.
+
 ## DECIDE list
 
 1. **Save approach for mixed tabs:** one form per option group on the same production tab, or one custom save handler (risk 2).

@@ -52,6 +52,13 @@ class Settings {
 	private const GOOGLE_DOCS = 'https://developers.google.com/merchant/ucp/';
 
 	/**
+	 * Hidden form key listing the fields a form rendered (`<group>[_present][]`). Checkboxes,
+	 * checkbox lists and multi-selects post nothing when empty; the marker tells sanitize() that
+	 * such a field was on the form (so it saves as off/empty) rather than absent (kept as stored).
+	 */
+	public const PRESENT_KEY = '_present';
+
+	/**
 	 * Settings tab slug => option group (option name).
 	 */
 	public const TAB_GROUPS = [
@@ -503,7 +510,26 @@ class Settings {
 	}
 
 	/**
+	 * Whether a field was submitted: its key is in the input, or the form's present marker
+	 * names it (an unticked checkbox or an empty multi-select posts no value of its own).
+	 *
+	 * @param string $key   Field key.
+	 * @param array  $input Submitted values.
+	 * @return bool
+	 */
+	private static function was_submitted( string $key, array $input ): bool {
+		if ( array_key_exists( $key, $input ) ) {
+			return true;
+		}
+		$present = $input[ self::PRESENT_KEY ] ?? [];
+		return is_array( $present ) && in_array( $key, array_map( 'strval', $present ), true );
+	}
+
+	/**
 	 * Sanitize callback of every group: known keys only, by field type, then group rules.
+	 *
+	 * Only submitted fields change (see was_submitted()). A field that was not submitted keeps
+	 * its stored value; one that was never stored stays unstored, so readers keep its default.
 	 *
 	 * @param string $group Option group.
 	 * @param mixed  $input Submitted (or programmatically saved) values.
@@ -515,8 +541,19 @@ class Settings {
 		$current  = is_array( $current ) ? $current : [];
 		$defaults = Options::GROUPS[ $group ] ?? [];
 		$clean    = [];
+		$unstored = [];
 
 		foreach ( self::fields()[ $group ] ?? [] as $key => $field ) {
+			if ( empty( $field['readonly'] ) && ! self::was_submitted( $key, $input ) ) {
+				// Not on the form: keep what is stored. The group rules below still see a value.
+				if ( array_key_exists( $key, $current ) ) {
+					$clean[ $key ] = $current[ $key ];
+				} else {
+					$clean[ $key ] = $defaults[ $key ] ?? '';
+					$unstored[]    = $key;
+				}
+				continue;
+			}
 			$value = $input[ $key ] ?? null;
 			switch ( $field['type'] ) {
 				case 'checkbox':
@@ -582,10 +619,13 @@ class Settings {
 				break;
 			case 'cucp_webhooks':
 				// HTTPS only. esc_url_raw() drops "{" and "}", so the placeholder is encoded around it.
-				$raw                  = str_replace( [ '{partner_id}', '%7Bpartner_id%7D', '%7bpartner_id%7d' ], '%7Bpartner_id%7D', trim( (string) ( $input['webhook_url'] ?? '' ) ) );
-				$clean['webhook_url'] = str_replace( '%7Bpartner_id%7D', '{partner_id}', esc_url_raw( $raw, [ 'https' ] ) );
-				if ( '' !== trim( (string) ( $input['webhook_url'] ?? '' ) ) && '' === $clean['webhook_url'] ) {
-					self::notice( $group, 'cucp_webhook_https', __( 'The webhook URL must use HTTPS. Google\'s endpoint is used.', 'coalition-google-ucp' ), 'error' );
+				// Only when submitted: a stored URL that is not on the form is kept as it is.
+				if ( self::was_submitted( 'webhook_url', $input ) ) {
+					$raw                  = str_replace( [ '{partner_id}', '%7Bpartner_id%7D', '%7bpartner_id%7d' ], '%7Bpartner_id%7D', trim( (string) ( $input['webhook_url'] ?? '' ) ) );
+					$clean['webhook_url'] = str_replace( '%7Bpartner_id%7D', '{partner_id}', esc_url_raw( $raw, [ 'https' ] ) );
+					if ( '' !== trim( (string) ( $input['webhook_url'] ?? '' ) ) && '' === $clean['webhook_url'] ) {
+						self::notice( $group, 'cucp_webhook_https', __( 'The webhook URL must use HTTPS. Google\'s endpoint is used.', 'coalition-google-ucp' ), 'error' );
+					}
 				}
 				// Keep only well-formed "Carrier | https://...{tracking_number}..." lines.
 				[ $templates, $dropped ]         = OrderWebhooks::parse_tracking_templates( (string) $clean['tracking_url_templates'] );
@@ -595,6 +635,11 @@ class Settings {
 					self::notice( $group, 'cucp_tracking_templates', sprintf( __( '%d tracking URL line(s) were ignored: each line needs a carrier, "|", and an HTTPS URL containing {tracking_number}.', 'coalition-google-ucp' ), $dropped ), 'error' );
 				}
 				break;
+		}
+
+		// Fields that were neither submitted nor stored stay unstored (their default applies).
+		foreach ( $unstored as $key ) {
+			unset( $clean[ $key ] );
 		}
 
 		/**
@@ -694,6 +739,9 @@ class Settings {
 		$id    = $group . '_' . $key;
 		$name  = $group . '[' . $key . ']';
 		$value = Options::get( $key, Options::GROUPS[ $group ][ $key ] ?? '' );
+
+		// Present marker: this field is on the form, so saving it empty (unticked) means off.
+		echo '<input type="hidden" name="' . esc_attr( $group . '[' . self::PRESENT_KEY . '][]' ) . '" value="' . esc_attr( $key ) . '" />';
 
 		switch ( $field['type'] ) {
 			case 'select':
